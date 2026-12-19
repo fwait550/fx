@@ -8066,7 +8066,7 @@ fn reportBlockedRefold(deps: *const AgentRuntimeDeps, arena: Allocator, model: [
 fn blockedRefoldReason(arena: Allocator, model: []const u8, stopped_by_changed_hook: bool) ![]u8 {
     const shown = text_utils.terminalSafe(model);
     if (stopped_by_changed_hook) {
-        return arena.print("This session needs a new summary before {f} can continue; fx stopped it because a PreCompact hook changed since you trusted this folder.", .{shown});
+        return arena.print("This session needs a new summary before {f} can continue; fx stopped it because a PreCompact hook changed since approval.", .{shown});
     }
     return arena.print("This session needs a new summary before {f} can continue; a PreCompact hook blocked it.", .{shown});
 }
@@ -8077,7 +8077,7 @@ test "a refold a changed PreCompact hook stopped says fx stopped it" {
     const arena = arena_state.allocator();
 
     try std.testing.expectEqualStrings(
-        "This session needs a new summary before example/model-a can continue; fx stopped it because a PreCompact hook changed since you trusted this folder.",
+        "This session needs a new summary before example/model-a can continue; fx stopped it because a PreCompact hook changed since approval.",
         try blockedRefoldReason(arena, "example/model-a", true),
     );
     try std.testing.expectEqualStrings(
@@ -10873,7 +10873,7 @@ test "an unconfigured skill description is cut to the catalog's 200 characters i
 
     // A configured limit replaces the default.
     var configured: context_limits.Values = .{};
-    configured.skill_description_bytes = .{ .value = .{ .bytes = 50 }, .source = .user_workspace };
+    configured.skill_description_bytes = .{ .value = .{ .bytes = 50 }, .source = .user_global };
     var configured_entries: std.ArrayList(toolbox.Entry) = .empty;
     try std.testing.expectEqual(@as(usize, 1), try appendSkillEntries(arena, &configured_entries, &section, configured, false));
     try std.testing.expectEqual(@as(usize, 50), configured_entries.items[0].description.len);
@@ -14614,10 +14614,10 @@ fn processQueuedPromptLoop(
                     evidence.cause == .unnamed_os_error
                 else
                     false;
-                // Its name says nothing; /trace has the errno (`os_errors.zig`).
+                // An unnamed OS error has no useful symbolic name (`os_errors.zig`).
                 const named_wait = if (gateway_attempt_evidence.expired_wait) |expired| agent_stream_provider.expiredWaitDiagnostic(expired) else null;
                 const named_failure = named_wait orelse if (gateway_attempt_evidence.unreachable_text) |text| types.ModelFailureDiagnostic.init(text) else null;
-                const failure_diagnostic = named_failure orelse types.ModelFailureDiagnostic.init(if (unnamed_os_error) "OS error, see /trace" else @errorName(err));
+                const failure_diagnostic = named_failure orelse types.ModelFailureDiagnostic.init(if (unnamed_os_error) "OS error" else @errorName(err));
                 // The retry status names the wait, or the connection fx could not make, in the same words.
                 var cause_text_buf: [runtime_request_recovery.max_cause_text_bytes]u8 = undefined;
                 const cause_text = if (gateway_attempt_evidence.expired_wait) |expired| agent_stream_provider.expiredWaitCause(&cause_text_buf, expired) else gateway_attempt_evidence.unreachable_text;

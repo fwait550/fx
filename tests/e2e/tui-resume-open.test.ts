@@ -1250,10 +1250,10 @@ test.skipIf(!tmuxAvailable())(
       await active.sendKeys("Tab");
       await active.waitForPane((pane) => {
         const text = stripAnsi(pane);
-        return !text.includes(folderQuestion(fixture.first)) && text.includes("[Current workspace]");
+        return !text.includes(folderQuestion(fixture.first)) && text.includes("[Current folder]");
       }, TIMEOUT);
       await active.sendKeys("Tab");
-      await active.waitForPane((pane) => stripAnsi(pane).includes("[All workspaces]") && stripAnsi(pane).includes("FOLDER_START"), TIMEOUT);
+      await active.waitForPane((pane) => stripAnsi(pane).includes("[All folders]") && stripAnsi(pane).includes("FOLDER_START"), TIMEOUT);
 
       await active.sendKeys("Enter");
       await active.waitForPane((pane) => stripAnsi(pane).includes(folderQuestion(fixture.first)), TIMEOUT);

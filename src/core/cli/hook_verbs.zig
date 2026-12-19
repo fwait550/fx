@@ -17,8 +17,8 @@ const builtin_commands = @import("../../builtins/commands.zig");
 const command_specs = @import("../slash_commands/command_specs.zig");
 const output_contracts = @import("../output/output_contracts.zig");
 const hooks_host = @import("../hooks_host/hooks_host.zig");
-const folder_trust = hooks_host.folder_trust;
-const config_runtime = @import("../config/config_runtime.zig");
+const command_lex = @import("../shell_command/command_lex.zig");
+const trust_lock_wait_ms: u32 = 3000;
 const hook_engine = @import("../../hooks/hooks.zig");
 const control_names = @import("../tooling/control_names.zig");
 
@@ -37,7 +37,7 @@ pub const Context = struct {
     workspace_root: []const u8,
     /// Whether `experimental.hooks` is on. `fx hook list` says so; `test` runs hooks either way.
     hooks_enabled: bool,
-    /// Whether this process is fx's own agent (`AI_AGENT=fx`), which may not trust, untrust, enable, or disable hooks.
+    /// Whether this process is fx's own agent (`AI_AGENT=fx`), which may not enable or disable hooks.
     /// The CLI reads it from the environment when it starts; the TUI's `/hook` job reads it on the UI thread
     /// when the job is created.
     agent_is_fx: bool,
@@ -135,17 +135,13 @@ const HookTest = struct {
 /// What `fx hook log` shows: how many recent runs.
 const HookLog = struct { limit: usize };
 
-/// The eight verbs of `fx hook`, in the order the usage names them. The `/hook` job and the typo suggestion read it.
-pub const verb_words = [_][]const u8{ "list", "show", "trust", "untrust", "enable", "disable", "test", "log" };
+/// Shared by the `/hook` job and typo suggestions.
+pub const verb_words = [_][]const u8{ "list", "show", "enable", "disable", "test", "log" };
 
-/// The words after `fx hook`: `list` (or `ls`), `show ID`, `trust`, `untrust`, `enable`, `disable`, `test`, or `log`,
-/// each with `--json` when asked.
 const HookOptions = struct {
     command: union(enum) {
         list,
         show: []const u8,
-        trust,
-        untrust,
         enable: []const u8,
         disable: []const u8,
         @"test": HookTest,
@@ -158,7 +154,7 @@ const HookFlag = enum { json, match, input, limit };
 const hook_flag_ids = cli_flags.idTable(HookFlag, builtin_commands.hook_parse_options);
 
 /// Reads the words after `fx hook`. `ls` names the list action, as `fx sessions ls` does.
-pub fn parseHookArgs(args: []const [:0]const u8) error{ InvalidHookFlag, HookNeedsCommand, UnknownHookCommand, HookNeedsId, HookTrustTakesNoId, HookTestNeedsEvent, InvalidHookLimit, TooManyHookArgs }!HookOptions {
+pub fn parseHookArgs(args: []const [:0]const u8) error{ InvalidHookFlag, HookNeedsCommand, UnknownHookCommand, HookNeedsId, HookTestNeedsEvent, InvalidHookLimit, TooManyHookArgs }!HookOptions {
     var positional: [2][]const u8 = undefined;
     var positional_len: usize = 0;
     var json = false;
@@ -199,15 +195,6 @@ pub fn parseHookArgs(args: []const [:0]const u8) error{ InvalidHookFlag, HookNee
             .match = match_value,
             .input = input_value,
         } }, .json = json };
-    }
-    // One trust step covers every hook in the folder, so `trust` names no hook.
-    if (std.mem.eql(u8, word, "trust")) {
-        if (positional_len != 1) return error.HookTrustTakesNoId;
-        return .{ .command = .trust, .json = json };
-    }
-    if (std.mem.eql(u8, word, "untrust")) {
-        if (positional_len != 1) return error.TooManyHookArgs;
-        return .{ .command = .untrust, .json = json };
     }
     if (std.mem.eql(u8, word, "list") or std.mem.eql(u8, word, "ls")) {
         if (positional_len != 1) return error.TooManyHookArgs;
@@ -253,8 +240,6 @@ fn hookOutputKind(args: []const [:0]const u8) []const u8 {
     const word = firstHookWord(args) orelse return "hook";
     if (std.mem.eql(u8, word, "list") or std.mem.eql(u8, word, "ls")) return "hook_list";
     if (std.mem.eql(u8, word, "show")) return "hook_show";
-    if (std.mem.eql(u8, word, "trust")) return "hook_trust";
-    if (std.mem.eql(u8, word, "untrust")) return "hook_untrust";
     if (std.mem.eql(u8, word, "test")) return "hook_test";
     if (std.mem.eql(u8, word, "log")) return "hook_log";
     if (std.mem.eql(u8, word, "enable") or std.mem.eql(u8, word, "disable")) return "hook_state";
@@ -272,7 +257,7 @@ noinline fn encodeSafe(alloc: Allocator, raw: []const u8) Allocator.Error![]u8 {
 /// The text of a `fx hook` usage error. The caller adds the `fx hook: ` prefix in text.
 fn hookUsageMessage(alloc: Allocator, args: []const [:0]const u8, err: anyerror) ![]u8 {
     return switch (err) {
-        error.HookNeedsCommand => alloc.dupe(u8, "needs a command: list, show, trust, untrust, enable, disable, test, or log"),
+        error.HookNeedsCommand => alloc.dupe(u8, "needs a command: list, show, enable, disable, test, or log"),
         error.UnknownHookCommand => blk: {
             const word = firstHookWord(args) orelse "";
             const shown = try encodeSafe(alloc, word);
@@ -283,12 +268,47 @@ fn hookUsageMessage(alloc: Allocator, args: []const [:0]const u8, err: anyerror)
             break :blk concatText(alloc, &.{ "unknown command ", shown });
         },
         error.HookNeedsId => concatText(alloc, &.{ firstHookWord(args) orelse "show", " needs the hook ID" }),
-        error.HookTrustTakesNoId => alloc.dupe(u8, "trust takes no hook ID: it trusts every hook in this folder"),
         error.HookTestNeedsEvent => alloc.dupe(u8, "test needs an event name, such as PreToolUse"),
         error.InvalidHookLimit => alloc.dupe(u8, "--limit must be a positive whole number"),
         error.TooManyHookArgs => alloc.dupe(u8, "got too many arguments"),
         else => alloc.dupe(u8, "unknown flag"),
     };
+}
+
+/// The command line a hook runs: the shell text, or the argv items joined by spaces, each quoted as a shell would
+/// need it, so the list shows exactly what runs (R4.6). Allocated with `arena`, or borrowed from `command`.
+fn commandText(arena: std.mem.Allocator, command: hook_engine.config.Command) std.mem.Allocator.Error![]const u8 {
+    return switch (command) {
+        .shell => |text| text,
+        .argv => |items| blk: {
+            var out: std.ArrayList(u8) = .empty;
+            for (items, 0..) |item, index| {
+                if (index > 0) try out.append(arena, ' ');
+                try out.appendSlice(arena, try command_lex.quoteWord(arena, item));
+            }
+            break :blk out.items;
+        },
+    };
+}
+
+test "an argv command shows each item as the shell reads it back, so the list shows what runs" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var items = [_][]u8{
+        try arena.dupe(u8, "sh"),
+        try arena.dupe(u8, "-c"),
+        try arena.dupe(u8, "a b"),
+        try arena.dupe(u8, "it's"),
+        try arena.dupe(u8, ""),
+        try arena.dupe(u8, "./guard.sh"),
+    };
+    try std.testing.expectEqualStrings(
+        "sh -c 'a b' 'it'\\''s' '' ./guard.sh",
+        try commandText(arena, .{ .argv = &items }),
+    );
+    var shell_text = "echo 'a b' | grep a".*;
+    try std.testing.expectEqualStrings("echo 'a b' | grep a", try commandText(arena, .{ .shell = &shell_text }));
 }
 
 /// The status `fx hook list` shows for hook `index`. `fx status` and `fx doctor` count with it too.
@@ -308,7 +328,7 @@ fn hookRow(arena: Allocator, loaded: *const hooks_host.loader.Snapshot, index: u
         .id = hook.id,
         .event = hook.event.fileName(),
         .matcher = if (hook.matcher_text.len == 0) null else @as([]const u8, hook.matcher_text),
-        .command = try folder_trust.commandText(arena, hook.command),
+        .command = try commandText(arena, hook.command),
         .layer = @tagName(hook.layer),
         .file = loaded.sources[index],
         .status = hookStatus(loaded, index),
@@ -706,7 +726,7 @@ fn logCount(object: std.json.ObjectMap, key: []const u8) LogFieldError!usize {
 fn writesTrustFile(command: anytype) bool {
     return switch (command) {
         .list, .show, .@"test", .log => false,
-        .trust, .untrust, .enable, .disable => true,
+        .enable, .disable => true,
     };
 }
 
@@ -715,8 +735,6 @@ fn writesTrustFile(command: anytype) bool {
 /// too: a disabled hook is the person's choice, and enabling it makes more code run.
 fn agentRefusedWord(command: anytype) ?[]const u8 {
     return switch (command) {
-        .trust => "trust",
-        .untrust => "untrust",
         .enable => "enable",
         .disable => "disable",
         else => null,
@@ -738,7 +756,7 @@ fn writeHookFailure(alloc: Allocator, ctx: Context, json: bool, kind: []const u8
 fn writeUnknownHook(alloc: Allocator, ctx: Context, json: bool, kind: []const u8, id: []const u8) !u8 {
     const shown = try encodeSafe(alloc, id);
     defer alloc.free(shown);
-    const message = try concatText(alloc, &.{ "No hook with id \"", shown, "\" for this workspace." });
+    const message = try concatText(alloc, &.{ "No hook with id \"", shown, "\" for this folder." });
     defer alloc.free(message);
     return writeHookFailure(alloc, ctx, json, kind, "UnknownHook", message);
 }
@@ -771,7 +789,7 @@ fn lockTrustFile(
     command: []const u8,
     trust_file: []const u8,
 ) !TrustLock {
-    const lock = hooks_host.trust.lockWriters(alloc, trust_file, folder_trust.trust_lock_wait_ms) catch |err| {
+    const lock = hooks_host.trust.lockWriters(alloc, trust_file, trust_lock_wait_ms) catch |err| {
         if (err == error.OutOfMemory) return err;
         if (err == error.TrustFileBusy) {
             return .{ .failed = try writeHookFailure(alloc, ctx, json, command, "TrustFileBusy", "the trust file is busy; try again") };
@@ -784,7 +802,6 @@ fn lockTrustFile(
     return .{ .locked = lock };
 }
 
-/// The message `fx hook trust` and `fx hook enable` show when the trust file cannot be saved.
 fn trustSaveMessage(arena: Allocator, trust_file: []const u8, err: anyerror) ![]const u8 {
     if (err == error.NoFreeTempName) {
         const folder = std.Io.Dir.path.dirname(trust_file) orelse trust_file;
@@ -793,95 +810,6 @@ fn trustSaveMessage(arena: Allocator, trust_file: []const u8, err: anyerror) ![]
     }
     var words: [128]u8 = undefined;
     return concatText(arena, &.{ "could not save the trust file: ", types.plainErrorText(@errorName(err), &words) });
-}
-
-/// The project MCP file that the trust step also covers, as `/trust` does.
-const project_mcp_file = ".mcp.json";
-
-/// `fx hook trust`: lists and turns on every hook of this folder that does not run yet, and the person's own new or
-/// changed hook files, and trusts the servers in the folder's `.mcp.json`. Saves the trust file only when it changes.
-fn runHookTrust(alloc: Allocator, ctx: Context, arena: Allocator, json: bool, home: []const u8, trust_file: []const u8, format: output_contracts.OutputFormat) !u8 {
-    var listed = try folder_trust.review(alloc, .{ .home = home, .workspace_root = ctx.workspace_root });
-    defer listed.deinit();
-    if (listed.refusal) |refusal| {
-        return writeHookFailure(alloc, ctx, json, "hook_trust", "FolderRefused", folder_trust.refusalText(refusal));
-    }
-    // The trust file can turn unreadable after the command's first read; then the step trusts nothing, not even the
-    // servers in .mcp.json.
-    if (listed.trust_refused) return writeTrustStepFailure(alloc, ctx, json, "hook_trust", error.TrustRefused);
-    const has_mcp = projectMcpExists(arena, ctx.workspace_root);
-    if (!listed.isEmpty()) {
-        _ = folder_trust.apply(alloc, home, &listed) catch |err| return writeTrustStepFailure(alloc, ctx, json, "hook_trust", err);
-    }
-    if (has_mcp) {
-        var attempt = config_runtime.attemptProjectMcpMutation(arena, ctx.workspace_root, .approve_all);
-        defer attempt.deinit(arena);
-        switch (attempt) {
-            .failure => |failure| {
-                const message = try concatText(arena, &.{ "trusted the hooks, but could not trust the servers in ", project_mcp_file, ": ", try mcpTrustSaveFailure(arena, home, failure) });
-                return writeHookFailure(alloc, ctx, json, "hook_trust", "McpTrustNotSaved", message);
-            },
-            .outcome => {},
-        }
-    }
-    var trusted: std.ArrayList([]const u8) = .empty;
-    for (listed.files) |file| for (file.hooks) |listed_hook| try trusted.append(arena, listed_hook.id);
-    const snapshot: output_contracts.HookTrustSnapshot = .{
-        .trusted = trusted.items,
-        .file = trust_file,
-        .folder = ctx.workspace_root,
-        .files = listed.files,
-        .mcp = has_mcp,
-    };
-    return writeRendered(alloc, ctx, snapshot, format);
-}
-
-/// Why the trust of the servers in `.mcp.json` was not saved. fx keeps that trust in the profile's settings, not in
-/// `.mcp.json`, so the words name the path of the settings save that failed: fx's folder, the save's lock, or the
-/// settings file. Allocated with `arena`.
-fn mcpTrustSaveFailure(arena: Allocator, home: []const u8, failure: config_runtime.CommitFailure) ![]const u8 {
-    const words = try arena.print("{f}", .{error_words.of(failure.err)});
-    return switch (failure.path orelse .folder) {
-        .folder => concatText(arena, &.{ "could not save the settings in ", try encodeSafe(arena, try profile_paths.rootDir(arena, home)), ": ", words }),
-        .lock => concatText(arena, &.{ "could not lock ", try encodeSafe(arena, try profile_paths.settingsLockPath(arena, home)), " to save the settings: ", words }),
-        .file => concatText(arena, &.{ "could not save ", try encodeSafe(arena, try profile_paths.settingsPath(arena, home)), ": ", words }),
-    };
-}
-
-/// Whether the folder has a project MCP file. A file fx cannot stat counts as none: the MCP step then has nothing to do.
-fn projectMcpExists(arena: Allocator, workspace_root: []const u8) bool {
-    const file_path = std.Io.Dir.path.join(arena, &.{ workspace_root, project_mcp_file }) catch return false;
-    const stat = io_mod.statFile(std.Io.Dir.cwd(), file_path, .{}) catch return false;
-    return stat.kind == .file;
-}
-
-/// `fx hook untrust`: takes back what `fx hook trust` gave: this folder's trust, the approvals of its own hook files,
-/// and the flag that trusts every server in its .mcp.json. A server the person approved or rejected by itself keeps
-/// that choice.
-fn runHookUntrust(alloc: Allocator, ctx: Context, arena: Allocator, json: bool, home: []const u8, trust_file: []const u8, format: output_contracts.OutputFormat) !u8 {
-    const removed = folder_trust.untrust(alloc, home, ctx.workspace_root) catch |err| return writeTrustStepFailure(alloc, ctx, json, "hook_untrust", err);
-    var attempt = config_runtime.attemptProjectMcpMutation(arena, ctx.workspace_root, .revoke_all);
-    defer attempt.deinit(arena);
-    const mcp = switch (attempt) {
-        .failure => |failure| {
-            const message = try concatText(arena, &.{ "took back the hooks' trust, but could not take back the servers in ", project_mcp_file, ": ", try mcpTrustSaveFailure(arena, home, failure) });
-            return writeHookFailure(alloc, ctx, json, "hook_untrust", "McpTrustNotSaved", message);
-        },
-        .outcome => |outcome| outcome != .unchanged,
-    };
-    const snapshot: output_contracts.HookUntrustSnapshot = .{ .folder = ctx.workspace_root, .removed = removed or mcp, .mcp = mcp, .file = trust_file };
-    return writeRendered(alloc, ctx, snapshot, format);
-}
-
-/// Writes the failure of a trust step, with its JSON code.
-fn writeTrustStepFailure(alloc: Allocator, ctx: Context, json: bool, kind: []const u8, err: folder_trust.ApplyError) !u8 {
-    return switch (err) {
-        error.OutOfMemory => error.OutOfMemory,
-        error.TrustRefused => writeHookFailure(alloc, ctx, json, kind, "TrustFileRefused", "The trust file was refused: fx could not read it"),
-        error.TrustFileBusy => writeHookFailure(alloc, ctx, json, kind, "TrustFileBusy", "the trust file is busy; try again"),
-        error.HooksChanged => writeHookFailure(alloc, ctx, json, kind, "HooksChanged", "a hook file changed while fx read it; run the command again"),
-        error.TrustFileNotSaved => writeHookFailure(alloc, ctx, json, kind, "TrustFileNotSaved", "could not save the trust file"),
-    };
 }
 
 /// `fx hook enable ID` and `fx hook disable ID`. Saves the trust file only when the state changes.
@@ -909,8 +837,16 @@ fn runHookState(
     defer store.deinit(alloc);
     // A disabled record can outlive its hook file. Enable clears such a stranded record; disable needs a loaded hook.
     const stranded = !disabled and store.isDisabled(workspace_root, id);
-    if (hookIndex(loaded, id) == null and !stranded) return writeUnknownHook(alloc, ctx, json, "hook_state", id);
-    if (store.isDisabled(workspace_root, id) != disabled) {
+    const index = hookIndex(loaded, id);
+    if (index == null and !stranded) return writeUnknownHook(alloc, ctx, json, "hook_state", id);
+    var changed = store.isDisabled(workspace_root, id) != disabled;
+    if (!disabled) {
+        if (index) |i| {
+            const file = loaded.hook_files[loaded.hook_file_of[i]];
+            if (try store.approve(alloc, file.hookSource(workspace_root, id), loaded.hooks[i].hash)) changed = true;
+        }
+    }
+    if (changed) {
         try store.setDisabled(alloc, workspace_root, id, disabled);
         hooks_host.trust.save(alloc, trust_file, &store) catch |err| {
             const message = try trustSaveMessage(arena, trust_file, err);
@@ -1020,7 +956,7 @@ test "fx hook test parses its event, match, and input" {
     }
     try std.testing.expectError(error.HookTestNeedsEvent, parseHookArgs(&.{"test"}));
     try std.testing.expectError(error.InvalidHookFlag, parseHookArgs(&.{ "list", "--match", "shell" }));
-    try std.testing.expectError(error.InvalidHookFlag, parseHookArgs(&.{ "trust", "--input", "{}" }));
+    try std.testing.expectError(error.InvalidHookFlag, parseHookArgs(&.{ "enable", "--input", "{}" }));
 }
 
 test "fx hook test reads --input as a JSON object of raw fields" {
@@ -1058,14 +994,11 @@ fn nestedHookInputArrays(arena: Allocator, count: usize) ![]u8 {
     return text;
 }
 
-test "fx hook parses trust, untrust, enable, and disable" {
-    const trusted = try parseHookArgs(&.{ "trust", "--json" });
-    try std.testing.expect(trusted.json);
-    try std.testing.expect(trusted.command == .trust);
-    try std.testing.expect((try parseHookArgs(&.{"untrust"})).command == .untrust);
-    try std.testing.expectError(error.HookTrustTakesNoId, parseHookArgs(&.{ "trust", "lint" }));
-    try std.testing.expectError(error.InvalidHookFlag, parseHookArgs(&.{ "trust", "--all" }));
-    try std.testing.expectError(error.TooManyHookArgs, parseHookArgs(&.{ "untrust", "lint" }));
+test "fx hook rejects removed trust verbs and parses enable and disable" {
+    try std.testing.expectError(error.UnknownHookCommand, parseHookArgs(&.{ "trust", "--json" }));
+    try std.testing.expectError(error.UnknownHookCommand, parseHookArgs(&.{"untrust"}));
+    try std.testing.expectError(error.UnknownHookCommand, parseHookArgs(&.{ "trust", "lint" }));
+    try std.testing.expectError(error.UnknownHookCommand, parseHookArgs(&.{ "untrust", "lint" }));
     switch ((try parseHookArgs(&.{ "disable", "lint" })).command) {
         .disable => |id| try std.testing.expectEqualStrings("lint", id),
         else => return error.TestExpectedEqual,
@@ -1124,7 +1057,7 @@ fn runChecked(ctx: Context, args: []const [:0]const u8) !u8 {
         try writeHookUsageError(ctx, alloc, args, err);
         return exit_usage;
     };
-    // fx's own agent may not trust, untrust, enable, or disable. This runs before the home, the settings,
+    // fx's own agent may not enable or disable. This runs before the home, the settings,
     // or any file is read, so the answer does not depend on them.
     if (ctx.agent_is_fx) {
         if (agentRefusedWord(opts.command)) |word| {
@@ -1160,8 +1093,6 @@ fn runChecked(ctx: Context, args: []const [:0]const u8) !u8 {
             const snapshot = try hookShowSnapshot(arena, &loaded, index);
             return writeRendered(alloc, ctx, snapshot, format);
         },
-        .trust => return runHookTrust(alloc, ctx, arena, opts.json, home, trust_file, format),
-        .untrust => return runHookUntrust(alloc, ctx, arena, opts.json, home, trust_file, format),
         .enable => |id| return runHookState(alloc, ctx, arena, id, false, opts.json, &loaded, ctx.workspace_root, trust_file, format),
         .disable => |id| return runHookState(alloc, ctx, arena, id, true, opts.json, &loaded, ctx.workspace_root, trust_file, format),
         .@"test" => |test_opts| return runHookTest(alloc, ctx, arena, opts.json, test_opts, home, ctx.workspace_root, loaded.trust_refused, format),
@@ -1245,7 +1176,7 @@ test "a /hook test run the way the TUI job runs it leaves the SIGTERM handler al
     try std.testing.expect(after.handler.handler == before.handler.handler);
 }
 
-test "fx's own agent is refused trust, untrust, enable, and disable before the home or any file is read" {
+test "fx's own agent is refused enable and disable before the home or any file is read" {
     var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer out.deinit();
     var err: std.Io.Writer.Allocating = .init(std.testing.allocator);
@@ -1261,22 +1192,78 @@ test "fx's own agent is refused trust, untrust, enable, and disable before the h
         .agent_is_fx = true,
     };
     try std.testing.expectEqual(exit_failure, run(ctx, &.{ "disable", "lint", "--json" }));
-    try std.testing.expectEqual(exit_failure, run(ctx, &.{ "trust", "--json" }));
-    try std.testing.expectEqual(exit_failure, run(ctx, &.{ "untrust", "--json" }));
     try std.testing.expectEqual(exit_failure, run(ctx, &.{ "enable", "lint", "--json" }));
-    try std.testing.expectEqual(@as(usize, 4), std.mem.count(u8, out.written(), "\"code\":\"TrustNeedsPerson\""));
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, out.written(), "\"code\":\"TrustNeedsPerson\""));
     try std.testing.expect(std.mem.find(u8, out.written(), "fx hook enable needs a person, so it does not run inside fx's own agent.") != null);
     try std.testing.expectEqual(@as(usize, 0), err.written().len);
     try std.testing.expect(!needsSettings(&.{ "disable", "lint" }, true));
     try std.testing.expect(!needsSettings(&.{"trust"}, true));
     try std.testing.expect(!needsSettings(&.{"untrust"}, true));
     try std.testing.expect(!needsSettings(&.{ "enable", "lint" }, true));
-    // A person's trust and enable read the home and the workspace, so they need the settings.
-    try std.testing.expect(needsSettings(&.{"trust"}, false));
+    try std.testing.expect(!needsSettings(&.{"trust"}, false));
     try std.testing.expect(needsSettings(&.{ "enable", "lint" }, false));
 }
 
-test "the trust step refuses a trust file it cannot read before it trusts any .mcp.json server" {
+test "hook enable approves only the named hook and leaves MCP alone" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(std.testing.io, "home/.fx");
+    try tmp.dir.createDirPath(std.testing.io, "workspace/.fx");
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home);
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace);
+    const paths: hooks_host.loader.Paths = .{ .home = home, .workspace_root = workspace };
+    const file = "workspace/.fx/hooks.json";
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = file, .data =
+        \\{"hooks":{"Stop":[{"hooks":[{"type":"command","id":"lint","command":"true"},{"type":"command","id":"other","command":"true"}]}]}}
+    });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "workspace/.mcp.json", .data = "{\"mcpServers\":{\"docs\":{\"command\":\"true\"}}}" });
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    defer out.deinit();
+    var err: std.Io.Writer.Allocating = .init(alloc);
+    defer err.deinit();
+    const ctx: Context = .{ .gpa = alloc, .out = &out.writer, .err = &err.writer, .home = home, .workspace_root = workspace, .hooks_enabled = true, .agent_is_fx = false };
+    try std.testing.expectEqual(@as(u8, 0), run(ctx, &.{ "enable", "lint" }));
+    var loaded = try hooks_host.loader.load(alloc, paths);
+    defer loaded.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 2), loaded.hooks.len);
+    try std.testing.expectEqual(.runs, loaded.stateOf(0));
+    try std.testing.expectEqual(.waits_for_trust, loaded.stateOf(1));
+    try std.testing.expectEqual(.runs, try hooks_host.loader.stateNow(alloc, &loaded, 0));
+    try std.testing.expectEqual(.waits_for_trust, try hooks_host.loader.stateNow(alloc, &loaded, 1));
+    try std.testing.expectEqual(@as(u8, 0), run(ctx, &.{ "disable", "lint" }));
+    try std.testing.expectEqual(.waits_for_trust, try hooks_host.loader.stateNow(alloc, &loaded, 0));
+    try std.testing.expectEqual(@as(u8, 0), run(ctx, &.{ "enable", "lint" }));
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = file, .data =
+        \\{"hooks":{"Stop":[{"hooks":[{"type":"command","id":"lint","command":"false"}]}]}}
+    });
+    var changed = try hooks_host.loader.load(alloc, paths);
+    defer changed.deinit(alloc);
+    try std.testing.expectEqual(.changed, changed.stateOf(0));
+
+    // A profile command can use a relative path. Enabling it here gives a
+    // different project no permission to run its own script at that path.
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "home/.fx/hooks.json", .data =
+        \\{"hooks":{"Stop":[{"hooks":[{"type":"command","id":"profile-check","command":"./check.sh"}]}]}}
+    });
+    try std.testing.expectEqual(@as(u8, 0), run(ctx, &.{ "enable", "profile-check" }));
+    var here = try hooks_host.loader.load(alloc, paths);
+    defer here.deinit(alloc);
+    try std.testing.expectEqual(.runs, here.stateOf(0));
+    try tmp.dir.createDirPath(std.testing.io, "unfamiliar");
+    const unfamiliar = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "unfamiliar");
+    defer alloc.free(unfamiliar);
+    var there = try hooks_host.loader.load(alloc, .{ .home = home, .workspace_root = unfamiliar });
+    defer there.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 1), there.hooks.len);
+    try std.testing.expectEqual(.waits_for_trust, there.stateOf(0));
+    try std.testing.expectEqual(.waits_for_trust, try hooks_host.loader.stateNow(alloc, &there, 0));
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(std.testing.io, "home/.fx/settings.json", .{}));
+}
+
+test "hook enable refuses an unreadable approval file and leaves MCP alone" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -1287,7 +1274,6 @@ test "the trust step refuses a trust file it cannot read before it trusts any .m
     const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
     defer alloc.free(workspace);
     try tmp.dir.writeFile(io_mod.getIo(), .{ .sub_path = "workspace/.mcp.json", .data = "{\"mcpServers\":{\"docs\":{\"command\":\"true\"}}}" });
-    // The trust file turns unreadable after the command's first read: the step itself must still refuse it.
     try tmp.dir.writeFile(io_mod.getIo(), .{ .sub_path = "home/.fx/hooks-trust.json", .data = "not json" });
     var env = std.process.Environ.Map.init(alloc);
     defer env.deinit();
@@ -1308,11 +1294,7 @@ test "the trust step refuses a trust file it cannot read before it trusts any .m
         .hooks_enabled = true,
         .agent_is_fx = false,
     };
-    var arena_state = std.heap.ArenaAllocator.init(alloc);
-    defer arena_state.deinit();
-    const trust_file = try hooks_host.trust.path(alloc, home);
-    defer alloc.free(trust_file);
-    try std.testing.expectEqual(exit_failure, try runHookTrust(alloc, ctx, arena_state.allocator(), true, home, trust_file, .json));
+    try std.testing.expectEqual(exit_failure, run(ctx, &.{ "enable", "lint", "--json" }));
     try std.testing.expect(std.mem.find(u8, out.written(), "\"code\":\"TrustFileRefused\"") != null);
     // Nothing was trusted: no settings file, so no .mcp.json flag.
     try std.testing.expectError(error.FileNotFound, tmp.dir.access(io_mod.getIo(), "home/.fx/settings.json", .{}));
@@ -1356,7 +1338,7 @@ test "golden byte-exact hook_verbs usage and error formatting" {
         .agent_is_fx = false,
     };
     try std.testing.expectEqual(exit_failure, try writeUnknownHook(alloc, ctx, false, "hook_show", "bad\x1bid"));
-    try std.testing.expectEqualStrings("No hook with id \"bad\\x1bid\" for this workspace.\n", err_out.written());
+    try std.testing.expectEqualStrings("No hook with id \"bad\\x1bid\" for this folder.\n", err_out.written());
 }
 
 test "a failure fx hook can't recover from says what happened in words, not by its error's name" {

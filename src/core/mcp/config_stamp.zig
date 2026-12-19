@@ -45,9 +45,9 @@ pub fn file(read: anyerror!?[]const u8) u64 {
 }
 
 /// The project servers the user approved or rejected, as a read gave them.
-pub fn choices(enable_all: bool, approved: []const []const u8, rejected: []const []const u8) u64 {
+pub fn choices(approved: []const []const u8, rejected: []const []const u8) u64 {
     var h: std.hash.Wyhash = .init(0);
-    h.update(&.{ 1, @intFromBool(enable_all) });
+    h.update(&.{1});
     for ([_][]const []const u8{ approved, rejected }) |names| {
         h.update(std.mem.asBytes(&names.len));
         for (names) |name| {
@@ -75,6 +75,6 @@ test "a stamp tells apart a missing file, an empty one, its bytes, and a read er
     const one = file("x");
     try std.testing.expect((Parts{ .profile = one }).final() != (Parts{ .project = one }).final());
     try std.testing.expect((Parts{}).final() != (Parts{ .mods = 0 }).final());
-    try std.testing.expect(choices(false, &.{"a"}, &.{}) != choices(false, &.{}, &.{"a"}));
-    try std.testing.expect(choices(true, &.{}, &.{}) != choices(false, &.{}, &.{}));
+    try std.testing.expect(choices(&.{"a"}, &.{}) != choices(&.{}, &.{"a"}));
+    try std.testing.expect(choices(&.{"a"}, &.{}) != choices(&.{}, &.{}));
 }

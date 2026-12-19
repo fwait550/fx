@@ -13,7 +13,6 @@ const compactor = @import("../compactor/compactor.zig");
 const context_limits = @import("context_limits.zig");
 const project_config = @import("../mcp/project_config.zig");
 const model_provider = @import("model_provider.zig");
-const workspace_access = @import("../workspace/workspace_access.zig");
 const sort_utils = @import("../shared/sort_utils.zig");
 const update_target = @import("../upgrade/update_target.zig");
 const tool_placement = @import("tool_placement.zig");
@@ -44,57 +43,12 @@ pub const Availability = union(enum) {
 pub const StatuslineItem = enum {
     context,
     session,
-    workspace,
+    folder,
 };
 
 const StatuslineItemPatch = struct {
     item: StatuslineItem,
     enabled: bool,
-};
-
-pub const AllowlistResetScope = enum {
-    all,
-    commands,
-    tools,
-    urls,
-    web_fetch_domains,
-};
-
-const PermissionPatch = union(enum) {
-    add: struct {
-        category: []const u8,
-        pattern: []const u8,
-        action: types.PermissionAction,
-    },
-    remove: struct {
-        category: []const u8,
-        pattern: []const u8,
-    },
-    reset: AllowlistResetScope,
-};
-
-pub const PermissionScope = enum {
-    user,
-    local,
-};
-
-pub const PermissionMutation = struct {
-    scope: PermissionScope,
-    workspace_root: ?[]const u8,
-    patch: PermissionPatch,
-};
-
-const WorkspaceDirectoryPatch = union(enum) {
-    add: []const u8,
-    remove: []const u8,
-    clear,
-};
-
-pub const WorkspaceDirectoryMutation = struct {
-    workspace_root: []const u8,
-    patch: WorkspaceDirectoryPatch,
-    observed_sources: []const workspace_access.SavedSource = &.{},
-    command_line_directories: []const []const u8 = &.{},
 };
 
 const ProjectMcpMutation = struct {
@@ -105,12 +59,12 @@ const ProjectMcpMutation = struct {
 pub const UserSettingsPatch = struct {
     model_preference: ?ModelPreferencePatch = null,
     provider: ?model_provider.ProviderId = null,
+    /// Retained for older callers. The store ignores this field.
     permission_mode: ?types.PermissionMode = null,
     credential_source: ?types.CredentialSource = null,
     /// Removes the key entirely so resolution returns to plain precedence.
     /// Distinct from a null `credential_source`, which means "leave unchanged".
     clear_credential_source: bool = false,
-    yolo_acknowledged: ?bool = null,
     effort: ?types.ReasoningEffort = null,
     fast_mode: ?bool = null,
     ultrafast_mode: ?bool = null,
@@ -167,19 +121,14 @@ pub const UserSettingsPatch = struct {
     /// so it falls back to its default. Distinct from the fields above, where
     /// null means "leave unchanged".
     remove: ?[]const u8 = null,
-    /// Set by `fx config set` and `unset`, which change a preference for
-    /// every workspace: the save also removes the `sound` copies in workspace
-    /// entries, which `/sound` keeps (`configWrittenPaths`). Not a change by
-    /// itself.
+    /// Kept for callers that still mark patches from `fx config`.
     from_fx_config: bool = false,
 
     fn isEmpty(self: UserSettingsPatch) bool {
         return self.model_preference == null and
             self.provider == null and
-            self.permission_mode == null and
             self.credential_source == null and
             !self.clear_credential_source and
-            self.yolo_acknowledged == null and
             self.effort == null and
             self.fast_mode == null and
             self.ultrafast_mode == null and
@@ -276,7 +225,6 @@ pub const LegacyCleanup = struct {
 const CommittedSettings = struct {
     scope: SettingsScope,
     cleanup: LegacyCleanup = .{},
-    permission_rules_removed: usize = 0,
     authority_reduced: bool = false,
 };
 
@@ -319,74 +267,15 @@ const RawPrimary = union(enum) {
 const PatchApplication = struct {
     changed: bool = false,
     authority_reduced: bool = false,
-    permission_rules_removed: usize = 0,
-    legacy_fields_removed: usize = 0,
-    legacy_workspaces_changed: usize = 0,
-    migration_fields: u16 = 0,
-};
-
-const UserPreferenceField = enum(u4) {
-    model,
-    permission_mode,
-    effort,
-    fast_mode,
-    ultrafast_mode,
-    slash_menu_categories,
-    collapse_tool_calls,
-    update_channel,
-    prompt_history_enabled,
-    statusline_context,
-    statusline_session,
-    session_titles,
-
-    fn mask(self: UserPreferenceField) u16 {
-        return @as(u16, 1) << @backingInt(self);
-    }
-
-    fn snapshotName(self: UserPreferenceField) []const u8 {
-        return switch (self) {
-            .model => "settings.json.preference-migration.model.json",
-            .permission_mode => "settings.json.preference-migration.permission_mode.json",
-            .effort => "settings.json.preference-migration.effort.json",
-            .fast_mode => "settings.json.preference-migration.fast_mode.json",
-            .ultrafast_mode => "settings.json.preference-migration.ultrafast_mode.json",
-            .slash_menu_categories => "settings.json.preference-migration.slash_menu_categories.json",
-            .collapse_tool_calls => "settings.json.preference-migration.collapse_tool_calls.json",
-            .update_channel => "settings.json.preference-migration.update_channel.json",
-            .prompt_history_enabled => "settings.json.preference-migration.prompt_history_enabled.json",
-            .statusline_context => "settings.json.preference-migration.statusline_context.json",
-            .statusline_session => "settings.json.preference-migration.statusline_session.json",
-            .session_titles => "settings.json.preference-migration.session_titles.json",
-        };
-    }
-};
-
-const user_preference_fields = [_]UserPreferenceField{
-    .model,
-    .permission_mode,
-    .effort,
-    .fast_mode,
-    .ultrafast_mode,
-    .slash_menu_categories,
-    .collapse_tool_calls,
-    .update_channel,
-    .prompt_history_enabled,
-    .statusline_context,
-    .statusline_session,
-    .session_titles,
 };
 
 const SettingsMutation = union(enum) {
     user: UserSettingsPatch,
-    workspace_directory: WorkspaceDirectoryMutation,
-    permission: PermissionMutation,
     project_mcp: ProjectMcpMutation,
 
     fn operation(self: SettingsMutation) []const u8 {
         return switch (self) {
             .user => "user_patch",
-            .workspace_directory => "workspace_directory_patch",
-            .permission => "permission_patch",
             .project_mcp => "project_mcp_patch",
         };
     }
@@ -394,11 +283,6 @@ const SettingsMutation = union(enum) {
     fn scope(self: SettingsMutation) SettingsScope {
         return switch (self) {
             .user => .user,
-            .workspace_directory => .local,
-            .permission => |mutation| switch (mutation.scope) {
-                .user => .user,
-                .local => .local,
-            },
             .project_mcp => .local,
         };
     }
@@ -409,8 +293,6 @@ const SettingsMutation = union(enum) {
                 "commit_first"
             else
                 "runtime_first",
-            .workspace_directory => "commit_first",
-            .permission => "commit_first",
             .project_mcp => "commit_first",
         };
     }
@@ -418,8 +300,6 @@ const SettingsMutation = union(enum) {
     fn isEmpty(self: SettingsMutation) bool {
         return switch (self) {
             .user => |patch| patch.isEmpty(),
-            .workspace_directory => false,
-            .permission => false,
             .project_mcp => false,
         };
     }
@@ -452,8 +332,6 @@ pub const Store = struct {
     commit_count: usize = 0,
     forced_fingerprint_conflicts: usize = 0,
     fail_parent_sync_after_rename: bool = false,
-    fail_migration_snapshot: bool = false,
-    last_failure_cleanup: LegacyCleanup = .{},
     /// The path the last failed mutation could not use. A failed open is always the folder's, so the caller names it.
     last_failed_path: SavePath = .file,
 
@@ -543,7 +421,6 @@ pub const Store = struct {
     }
 
     pub fn deinit(self: *Store, alloc: Allocator) void {
-        self.last_failure_cleanup.deinit(alloc);
         if (self.durable_home) |*dir| dir.close();
         alloc.free(self.display_root);
         self.* = undefined;
@@ -579,22 +456,6 @@ pub const Store = struct {
         return self.applyMutation(alloc, .{ .user = patch });
     }
 
-    pub fn applyPermissionPatch(
-        self: *Store,
-        alloc: Allocator,
-        mutation: PermissionMutation,
-    ) !CommitOutcome {
-        return self.applyMutation(alloc, .{ .permission = mutation });
-    }
-
-    pub fn applyWorkspaceDirectoryPatch(
-        self: *Store,
-        alloc: Allocator,
-        mutation: WorkspaceDirectoryMutation,
-    ) !CommitOutcome {
-        return self.applyMutation(alloc, .{ .workspace_directory = mutation });
-    }
-
     pub fn applyProjectMcpMutation(
         self: *Store,
         alloc: Allocator,
@@ -608,8 +469,6 @@ pub const Store = struct {
         alloc: Allocator,
         mutation: SettingsMutation,
     ) !CommitOutcome {
-        self.last_failure_cleanup.deinit(alloc);
-        self.last_failure_cleanup = .{};
         self.last_failed_path = .file;
         const operation = mutation.operation();
         const mutation_mode = mutation.mutationMode();
@@ -694,17 +553,6 @@ pub const Store = struct {
             if (candidate.len > max_settings_bytes) return error.SettingsTooLarge;
             try validateCandidate(alloc, candidate, mutation);
 
-            const recovery_paths = self.writeMigrationSnapshots(
-                alloc,
-                application.migration_fields,
-                existing,
-            ) catch {
-                self.last_failed_path = .folder;
-                return error.SettingsMigrationSnapshotFailed;
-            };
-            var recovery_paths_owned = recovery_paths.len > 0;
-            defer if (recovery_paths_owned) freeRecoveryPaths(alloc, recovery_paths);
-
             if (self.forced_fingerprint_conflicts > 0) {
                 self.forced_fingerprint_conflicts -= 1;
                 continue;
@@ -743,41 +591,18 @@ pub const Store = struct {
                 candidate,
                 durable_ops,
             ) catch |err| switch (err) {
-                error.DurableReplacePostRenameFailed => {
-                    self.last_failure_cleanup = .{
-                        .fields_removed = application.legacy_fields_removed,
-                        .workspaces_changed = application.legacy_workspaces_changed,
-                        .recovery_paths = recovery_paths,
-                    };
-                    recovery_paths_owned = false;
-                    return error.SettingsCommitIndeterminate;
-                },
+                error.DurableReplacePostRenameFailed => return error.SettingsCommitIndeterminate,
                 error.DurableReplacePreRenameFailed => return error.SettingsCommitFailed,
                 else => return err,
             };
             self.commit_count += 1;
             debug_trace.logf(
                 "config",
-                "settings operation={s} path_category=user_settings scope={s} mutation_mode={s} outcome=committed legacy_fields_removed={d} legacy_workspaces_changed={d} migration_snapshots_written={d} permission_rules_removed={d} error=none",
-                .{
-                    operation,
-                    @tagName(mutation.scope()),
-                    mutation_mode,
-                    application.legacy_fields_removed,
-                    application.legacy_workspaces_changed,
-                    recovery_paths.len,
-                    application.permission_rules_removed,
-                },
+                "settings operation={s} path_category=user_settings scope={s} mutation_mode={s} outcome=committed error=none",
+                .{ operation, @tagName(mutation.scope()), mutation_mode },
             );
-            recovery_paths_owned = false;
             return .{ .committed = .{
                 .scope = mutation.scope(),
-                .cleanup = .{
-                    .fields_removed = application.legacy_fields_removed,
-                    .workspaces_changed = application.legacy_workspaces_changed,
-                    .recovery_paths = recovery_paths,
-                },
-                .permission_rules_removed = application.permission_rules_removed,
                 .authority_reduced = application.authority_reduced,
             } };
         }
@@ -788,10 +613,8 @@ pub const Store = struct {
         return self.last_failed_path;
     }
 
-    pub fn takeFailureCleanup(self: *Store) LegacyCleanup {
-        const cleanup = self.last_failure_cleanup;
-        self.last_failure_cleanup = .{};
-        return cleanup;
+    pub fn takeFailureCleanup(_: *Store) LegacyCleanup {
+        return .{};
     }
 
     pub fn readPrimaryForTest(self: *Store, alloc: Allocator) ![]u8 {
@@ -822,10 +645,6 @@ pub const Store = struct {
 
     pub fn failParentSyncAfterRenameForTest(self: *Store) void {
         self.fail_parent_sync_after_rename = true;
-    }
-
-    pub fn failMigrationSnapshotForTest(self: *Store) void {
-        self.fail_migration_snapshot = true;
     }
 
     pub fn newestValidBackupPath(self: *Store, alloc: Allocator) !?[]u8 {
@@ -954,41 +773,7 @@ pub const Store = struct {
         try io_mod.durableReplaceVerified(alloc, &backups, name, bytes);
         try pruneSequencedCopies(alloc, backups.dir, kind, keep_count);
     }
-
-    fn writeMigrationSnapshots(
-        self: *Store,
-        alloc: Allocator,
-        migration_fields: u16,
-        existing: ?[]const u8,
-    ) ![]const []const u8 {
-        if (migration_fields == 0) return &.{};
-        const bytes = existing orelse return error.InvalidSettingsFormat;
-        if (self.fail_migration_snapshot) return error.InjectedMigrationSnapshotFailure;
-        var paths: std.ArrayList([]const u8) = .empty;
-        errdefer {
-            for (paths.items) |path| alloc.free(path);
-            paths.deinit(alloc);
-        }
-
-        var backups = try io_mod.openOrCreateVerifiedPrivateDir(&self.durable_home.?, profile_paths.backups_dir_name);
-        defer backups.close();
-        for (user_preference_fields) |field| {
-            if (migration_fields & field.mask() == 0) continue;
-            const name = field.snapshotName();
-            try io_mod.durableReplaceVerified(alloc, &backups, name, bytes);
-            try paths.append(
-                alloc,
-                try std.Io.Dir.path.join(alloc, &.{ self.display_root, profile_paths.backups_dir_name, name }),
-            );
-        }
-        return paths.toOwnedSlice(alloc);
-    }
 };
-
-fn freeRecoveryPaths(alloc: Allocator, paths: []const []const u8) void {
-    for (paths) |path| alloc.free(path);
-    alloc.free(paths);
-}
 
 fn failStoreParentSync(_: ?*anyopaque, _: std.Io.Dir) anyerror!void {
     return error.InjectedParentSyncFailure;
@@ -1004,43 +789,6 @@ fn validateWorkspaceRoot(workspace_root: []const u8) !void {
 fn validateMutation(mutation: SettingsMutation) !void {
     switch (mutation) {
         .user => |patch| try validateUserPatch(patch),
-        .workspace_directory => |workspace| {
-            try validateWorkspaceRoot(workspace.workspace_root);
-            if (workspace.observed_sources.len > workspace_access.max_additional_directories) {
-                return error.InvalidDurableField;
-            }
-            for (workspace.observed_sources, 0..) |source, index| {
-                if (!validAdditionalDirectoryPath(source.source) or
-                    !validAdditionalDirectoryPath(source.identity))
-                {
-                    return error.InvalidDurableField;
-                }
-                for (workspace.observed_sources[0..index]) |previous| {
-                    if (std.mem.eql(u8, source.source, previous.source)) {
-                        return error.InvalidDurableField;
-                    }
-                }
-            }
-            if (workspace.command_line_directories.len > workspace_access.max_additional_directories) {
-                return error.InvalidDurableField;
-            }
-            for (workspace.command_line_directories) |path| {
-                if (!validAdditionalDirectoryPath(path)) return error.InvalidDurableField;
-            }
-            switch (workspace.patch) {
-                .add, .remove => |path| if (!validAdditionalDirectoryPath(path)) {
-                    return error.InvalidDurableField;
-                },
-                .clear => {},
-            }
-        },
-        .permission => |permission| switch (permission.scope) {
-            .user => if (permission.workspace_root != null) return error.InvalidDurableField,
-            .local => {
-                const workspace_root = permission.workspace_root orelse return error.InvalidDurableField;
-                try validateWorkspaceRoot(workspace_root);
-            },
-        },
         .project_mcp => |project_mcp| {
             try validateWorkspaceRoot(project_mcp.workspace_root);
             switch (project_mcp.action) {
@@ -1052,7 +800,7 @@ fn validateMutation(mutation: SettingsMutation) !void {
                         return error.InvalidDurableField;
                     }
                 },
-                .approve_all, .revoke_all, .reset => {},
+                .reset => {},
             }
         },
     }
@@ -1137,37 +885,15 @@ fn removePath(object: *std.json.ObjectMap, any_path: []const u8) bool {
     return removeChild(object, path[0..dot], path[dot + 1 ..]);
 }
 
-/// Removes the setting at `path` saved under its older name, such as
-/// `statusLine.context` for `status_line.context`, at the top level and in
-/// each workspace entry, and reports whether one was set. It runs before the
-/// rename, which drops a bad older switch that the removal must still clear
-/// and count. A workspace entry left empty goes too.
+/// Remove the old spelling before renaming the group so clearing an invalid
+/// switch still counts as a change.
 fn removeOlderSpelling(root: *std.json.ObjectMap, any_path: []const u8) bool {
     const path = settings_keys.currentPath(any_path);
     const dot = std.mem.findScalar(u8, path, '.');
     const older = settings_keys.olderName(path[0 .. dot orelse path.len]) orelse return false;
-    const child: ?[]const u8 = if (dot) |at| path[at + 1 ..] else null;
-    var removed = removeOlderIn(root, older, child);
-    const workspaces = root.getPtr("workspaces") orelse return removed;
-    if (workspaces.* != .object) return removed;
-    var index: usize = 0;
-    while (index < workspaces.object.count()) {
-        const entry = &workspaces.object.values()[index];
-        if (entry.* == .object and removeOlderIn(&entry.object, older, child)) {
-            removed = true;
-            if (entry.object.count() == 0) {
-                workspaces.object.orderedRemoveAt(index);
-                continue;
-            }
-        }
-        index += 1;
-    }
-    return removed;
-}
-
-fn removeOlderIn(object: *std.json.ObjectMap, older: []const u8, child: ?[]const u8) bool {
-    const name = child orelse return object.orderedRemove(older);
-    return removeChild(object, older, name);
+    const at = dot orelse return root.orderedRemove(older);
+    const removed = removeChild(root, older, path[at + 1 ..]);
+    return if (std.mem.eql(u8, path, "status_line.folder")) removeChild(root, older, "workspace") or removed else removed;
 }
 
 fn removeChild(object: *std.json.ObjectMap, parent_key: []const u8, child: []const u8) bool {
@@ -1273,12 +999,6 @@ fn applyShortcutPatch(arena: Allocator, root: *std.json.ObjectMap, patch: Shortc
     return true;
 }
 
-fn validAdditionalDirectoryPath(path: []const u8) bool {
-    return path.len > 0 and path.len <= std.Io.Dir.max_path_bytes and
-        std.Io.Dir.path.isAbsolute(path) and std.unicode.utf8ValidateSlice(path) and
-        std.mem.findScalar(u8, path, 0) == null;
-}
-
 test "plain preference patches write their keys and report no change when equal" {
     const alloc = std.testing.allocator;
     var arena = std.heap.ArenaAllocator.init(alloc);
@@ -1337,7 +1057,7 @@ test "removing a plain preference clears it and an emptied parent" {
 test "plain preference patches reject values the parser would refuse" {
     try validateUserPatch(.{ .theme = "light" });
     try validateUserPatch(.{ .theme = "my-theme.v2" });
-    try validateUserPatch(.{ .remove = "status_line.workspace" });
+    try validateUserPatch(.{ .remove = "status_line.folder" });
     const bad = [_]UserSettingsPatch{
         .{ .theme = "" },
         .{ .theme = "../escape" },
@@ -1345,6 +1065,12 @@ test "plain preference patches reject values the parser would refuse" {
         .{ .auto_compact_percent = 95 },
         .{ .remove = "models" },
         .{ .remove = "models.codex" },
+        .{ .remove = "workspaces" },
+        .{ .remove = "additional_directories" },
+        .{ .remove = "permission_mode" },
+        .{ .remove = "permission" },
+        .{ .remove = "review_model" },
+        .{ .remove = "yolo_acknowledged" },
         .{ .remove = "status_line.contxt" },
         .{ .remove = "fast_mdoe" },
     };
@@ -1476,12 +1202,6 @@ fn applyMutationToRoot(
     const retired_settings_removed = removeRetiredPresentationSettings(&root.object);
     var application = try switch (mutation) {
         .user => |patch| applyUserPatchToRoot(arena, root, patch),
-        .workspace_directory => |workspace| applyWorkspaceDirectoryMutationToRoot(
-            arena,
-            root,
-            workspace,
-        ),
-        .permission => |permission| applyPermissionMutationToRoot(arena, root, permission),
         .project_mcp => |project_mcp| applyProjectMcpMutationToRoot(arena, root, project_mcp),
     };
     application.changed = application.changed or retired_settings_removed or older_removed;
@@ -1507,13 +1227,11 @@ fn applyUserPatchToRootFor(
         application.changed = try putModelPreference(arena, &root.object, preference) or application.changed;
     }
     if (patch.provider) |value| application.changed = try putString(arena, &root.object, "provider", value.label()) or application.changed;
-    if (patch.permission_mode) |value| application.changed = try putString(arena, &root.object, "permission_mode", value.label()) or application.changed;
     if (patch.credential_source) |value| application.changed = try putString(arena, &root.object, "credential_source", @tagName(value)) or application.changed;
     if (patch.clear_credential_source and root.object.contains("credential_source")) {
         _ = root.object.orderedRemove("credential_source");
         application.changed = true;
     }
-    if (patch.yolo_acknowledged) |value| application.changed = try putBool(arena, &root.object, "yolo_acknowledged", value) or application.changed;
     if (patch.effort) |value| application.changed = try putString(arena, &root.object, "effort", value.label()) or application.changed;
     if (patch.fast_mode) |value| application.changed = try putBool(arena, &root.object, "fast_mode", value) or application.changed;
     if (patch.ultrafast_mode) |value| application.changed = try putBool(arena, &root.object, "ultrafast_mode", value) or application.changed;
@@ -1612,26 +1330,20 @@ fn applyUserPatchToRootFor(
     }
     if (patch.shortcut) |shortcut| application.changed = try applyShortcutPatch(arena, &root.object, shortcut) or application.changed;
     if (patch.remove) |path| application.changed = removePath(&root.object, path) or application.changed;
-    try cleanupLegacyWorkspacePreferencesFor(arena, root, patch, &application, include_experiments);
     return application;
 }
 
-/// Moves each setting saved under an older name, such as `statusLine`, to its
-/// current name, at the top level and in each workspace entry, so the file
-/// ends up as fx read it: a value the current group sets wins, and the older
-/// group fills the rest, except a bad switch, which fx ignored and drops here
-/// (`mergeOlderGroup`). A current value that isn't an object was ignored, so
-/// an older group replaces it.
-fn renameOlderSettings(arena: Allocator, root: *std.json.ObjectMap) !void {
-    try renameOlderSettingsIn(arena, root);
-    const workspaces = root.getPtr("workspaces") orelse return;
-    if (workspaces.* != .object) return;
-    for (workspaces.object.values()) |*entry| {
-        if (entry.* == .object) try renameOlderSettingsIn(arena, &entry.object);
+/// Rename profile settings as fx reads them. Current values win and the
+/// older group fills the gaps. An older group replaces a non-object value
+/// because fx ignored that value when loading the profile.
+fn renameOlderSettings(arena: Allocator, object: *std.json.ObjectMap) !void {
+    if (object.getPtr("status_line")) |group| {
+        if (group.* == .object) {
+            if (group.object.fetchOrderedRemove("workspace")) |older| {
+                if (!group.object.contains("folder")) try group.object.put(arena, "folder", older.value);
+            }
+        }
     }
-}
-
-fn renameOlderSettingsIn(arena: Allocator, object: *std.json.ObjectMap) !void {
     for (settings_keys.keys) |key| {
         const current = key.renamedTo() orelse continue;
         const older = (object.fetchOrderedRemove(key.name) orelse continue).value;
@@ -1665,12 +1377,12 @@ fn renameOlderSettingsIn(arena: Allocator, object: *std.json.ObjectMap) !void {
 fn mergeOlderGroup(arena: Allocator, key: settings_keys.Key, older: std.json.ObjectMap, group: *std.json.ObjectMap) !void {
     var children = older.iterator();
     while (children.next()) |child| {
-        if (group.contains(child.key_ptr.*)) continue;
-        if (settings_keys.badOlderSwitch(key, child.key_ptr.*, child.value_ptr.*)) {
+        const name = key.visibleChild(older, child.key_ptr.*, group.*) orelse continue;
+        if (settings_keys.badOlderSwitch(key, name, child.value_ptr.*)) {
             debug_trace.logf("config", "dropping {s}.{s} while renaming {s}: not true or false", .{ key.name, child.key_ptr.*, key.name });
             continue;
         }
-        try group.put(arena, child.key_ptr.*, child.value_ptr.*);
+        try group.put(arena, name, child.value_ptr.*);
     }
 }
 
@@ -1682,403 +1394,7 @@ fn removeRetiredPresentationSettings(root: *std.json.ObjectMap) bool {
             changed = true;
         }
     }
-
-    const workspaces = root.getPtr("workspaces") orelse return changed;
-    if (workspaces.* != .object) return changed;
-    var iterator = workspaces.object.iterator();
-    while (iterator.next()) |entry| {
-        if (entry.value_ptr.* != .object) continue;
-        inline for (&.{ "input_appearance", "maxxing_mode" }) |key| {
-            if (entry.value_ptr.object.contains(key)) {
-                _ = entry.value_ptr.object.orderedRemove(key);
-                changed = true;
-            }
-        }
-    }
     return changed;
-}
-
-fn cleanupLegacyWorkspacePreferencesFor(
-    arena: Allocator,
-    root: *std.json.Value,
-    patch: UserSettingsPatch,
-    application: *PatchApplication,
-    comptime include_experiments: bool,
-) !void {
-    const workspaces = root.object.getPtr("workspaces") orelse return;
-    if (workspaces.* != .object) return error.InvalidSettingsFormat;
-
-    var empty_workspaces: std.ArrayList([]const u8) = .empty;
-    defer empty_workspaces.deinit(arena);
-    var iterator = workspaces.object.iterator();
-    while (iterator.next()) |entry| {
-        if (entry.value_ptr.* != .object) continue;
-        const removed_before = application.legacy_fields_removed;
-
-        removeLegacyLeaf(
-            &entry.value_ptr.object,
-            "model",
-            .model,
-            patch.model_preference != null and patch.model_preference.?.provider == .gateway,
-            application,
-        );
-        removeLegacyLeaf(
-            &entry.value_ptr.object,
-            "permission_mode",
-            .permission_mode,
-            patch.permission_mode != null,
-            application,
-        );
-        removeLegacyLeaf(
-            &entry.value_ptr.object,
-            "effort",
-            .effort,
-            patch.effort != null,
-            application,
-        );
-        removeLegacyLeaf(
-            &entry.value_ptr.object,
-            "fast_mode",
-            .fast_mode,
-            patch.fast_mode != null,
-            application,
-        );
-        removeLegacyLeaf(
-            &entry.value_ptr.object,
-            "ultrafast_mode",
-            .ultrafast_mode,
-            patch.ultrafast_mode != null,
-            application,
-        );
-        if ((patch.model_preference != null or patch.fast_mode != null) and
-            entry.value_ptr.object.contains("fast_mode_model_bound"))
-        {
-            _ = entry.value_ptr.object.orderedRemove("fast_mode_model_bound");
-            application.legacy_fields_removed += 1;
-        }
-        removeLegacyLeaf(
-            &entry.value_ptr.object,
-            "slash_menu_categories",
-            .slash_menu_categories,
-            patch.slash_menu_categories != null,
-            application,
-        );
-        removeLegacyLeaf(
-            &entry.value_ptr.object,
-            "collapse_tool_calls",
-            .collapse_tool_calls,
-            patch.collapse_tool_calls != null,
-            application,
-        );
-        removeLegacyLeaf(
-            &entry.value_ptr.object,
-            "update_channel",
-            .update_channel,
-            patch.update_channel != null,
-            application,
-        );
-        removeLegacyLeaf(
-            &entry.value_ptr.object,
-            "session_titles",
-            .session_titles,
-            patch.session_titles != null,
-            application,
-        );
-        removeLegacyNestedLeaf(
-            &entry.value_ptr.object,
-            "prompt_history",
-            "enabled",
-            .prompt_history_enabled,
-            patch.prompt_history_enabled != null,
-            application,
-        );
-        if (patch.statusline_item) |item_patch| {
-            const legacy_field: ?UserPreferenceField = switch (item_patch.item) {
-                .context => .statusline_context,
-                .session => .statusline_session,
-                .workspace => null,
-            };
-            if (legacy_field) |field| {
-                inline for (.{"status_line"}) |name| {
-                    removeLegacyNestedLeaf(
-                        &entry.value_ptr.object,
-                        name,
-                        @tagName(item_patch.item),
-                        field,
-                        true,
-                        application,
-                    );
-                }
-            }
-        }
-        // A workspace entry can still hold the keys only fx config set writes,
-        // or the one fx config unset removes. Left there, the older copy
-        // would keep applying in that folder after the save reports success.
-        for (configWrittenPathsFor(patch, include_experiments)) |maybe_path| {
-            const path = maybe_path orelse continue;
-            if (removePath(&entry.value_ptr.object, path)) {
-                application.changed = true;
-                application.legacy_fields_removed += 1;
-            }
-        }
-        if (application.legacy_fields_removed != removed_before) {
-            application.legacy_workspaces_changed += 1;
-            if (entry.value_ptr.object.count() == 0) {
-                try empty_workspaces.append(arena, entry.key_ptr.*);
-            }
-        }
-    }
-    for (empty_workspaces.items) |workspace_root| {
-        _ = workspaces.object.orderedRemove(workspace_root);
-    }
-}
-
-/// The settings paths a patch writes whose workspace copies go too, beyond the
-/// `/settings` cleanup above. `sound` copies go only for `fx config`: `/sound`
-/// keeps a workspace's sound, and its notice says that value wins there.
-fn configWrittenPathsFor(patch: UserSettingsPatch, comptime include_experiments: bool) [17]?[]const u8 {
-    const fx_config = patch.from_fx_config;
-    return .{
-        if (fx_config and patch.notification_turn_end != null) "sound.turn_end" else null,
-        if (fx_config and patch.notification_attention_required != null) "sound.attention_required" else null,
-        if (fx_config and patch.notification_max != null) "sound.max" else null,
-        if (patch.theme != null) "theme" else null,
-        if (include_experiments and patch.sandbox_team != null) "sandbox_team" else null,
-        if (include_experiments and patch.sandbox_project != null) "sandbox_project" else null,
-        if (patch.auto_upgrade != null) "auto_upgrade" else null,
-        if (patch.rex_resume_rule != null) "rex_resume_rule" else null,
-        if (patch.max_agent_steps != null) "max_agent_steps" else null,
-        if (patch.max_tool_result_bytes != null) "max_tool_result_bytes" else null,
-        if (patch.auto_compact_percent != null) "auto_compact_percent" else null,
-        if (patch.provider_strict != null) "provider_strict" else null,
-        if (patch.context != null) "context" else null,
-        if (patch.cache_warming != null) "cache_warming" else null,
-        if (patch.rex_session_rename != null) "rex_session_rename" else null,
-        if (patch.message_background != null) "message_background" else null,
-        patch.remove,
-    };
-}
-
-fn removeLegacyLeaf(
-    object: *std.json.ObjectMap,
-    key: []const u8,
-    field: UserPreferenceField,
-    enabled: bool,
-    application: *PatchApplication,
-) void {
-    if (!enabled or !object.contains(key)) return;
-    _ = object.orderedRemove(key);
-    application.changed = true;
-    application.legacy_fields_removed += 1;
-    application.migration_fields |= field.mask();
-}
-
-fn removeLegacyNestedLeaf(
-    object: *std.json.ObjectMap,
-    container_key: []const u8,
-    leaf_key: []const u8,
-    field: UserPreferenceField,
-    enabled: bool,
-    application: *PatchApplication,
-) void {
-    if (!enabled) return;
-    const container = object.getPtr(container_key) orelse return;
-    if (container.* != .object or !container.object.contains(leaf_key)) return;
-    _ = container.object.orderedRemove(leaf_key);
-    if (container.object.count() == 0) _ = object.orderedRemove(container_key);
-    application.changed = true;
-    application.legacy_fields_removed += 1;
-    application.migration_fields |= field.mask();
-}
-
-fn applyWorkspaceDirectoryMutationToRoot(
-    arena: Allocator,
-    root: *std.json.Value,
-    mutation: WorkspaceDirectoryMutation,
-) !PatchApplication {
-    const workspace = try workspaceObject(arena, root, mutation.workspace_root);
-    const existing = workspace.getPtr("additional_directories");
-    var changed = false;
-    var unseen_sources = switch (mutation.patch) {
-        .add, .remove => try unseenWorkspaceSourceStrings(
-            arena,
-            existing,
-            mutation.observed_sources,
-        ),
-        .clear => std.ArrayList([]const u8).empty,
-    };
-    defer unseen_sources.deinit(arena);
-
-    switch (mutation.patch) {
-        .add => |path| {
-            var identities: std.ArrayList([]const u8) = .empty;
-            defer identities.deinit(arena);
-            var saved_contains_path = containsWorkspaceIdentity(unseen_sources.items, path);
-
-            if (existing) |directories| {
-                var index: usize = 0;
-                while (index < directories.array.items.len) {
-                    const entry = directories.array.items[index];
-                    const observed = observedWorkspaceSource(mutation.observed_sources, entry.string) orelse {
-                        index += 1;
-                        continue;
-                    };
-                    saved_contains_path = saved_contains_path or std.mem.eql(u8, observed.identity, path);
-                    if (containsWorkspaceIdentity(unseen_sources.items, observed.identity)) {
-                        _ = directories.array.orderedRemove(index);
-                        changed = true;
-                        continue;
-                    }
-                    if (!try appendUniqueWorkspaceIdentity(arena, &identities, observed.identity)) {
-                        _ = directories.array.orderedRemove(index);
-                        changed = true;
-                        continue;
-                    }
-                    if (!std.mem.eql(u8, entry.string, observed.identity)) {
-                        directories.array.items[index] = .{
-                            .string = try arena.dupe(u8, observed.identity),
-                        };
-                        changed = true;
-                    }
-                    index += 1;
-                }
-            }
-            for (mutation.command_line_directories) |command_line_path| {
-                if (containsWorkspaceIdentity(unseen_sources.items, command_line_path)) continue;
-                _ = try appendUniqueWorkspaceIdentity(arena, &identities, command_line_path);
-            }
-            if (!saved_contains_path) {
-                _ = try appendUniqueWorkspaceIdentity(arena, &identities, path);
-            }
-            const effective_count = std.math.add(usize, identities.items.len, unseen_sources.items.len) catch {
-                return error.TooManyDirectories;
-            };
-            if (effective_count > workspace_access.max_additional_directories) {
-                return error.TooManyDirectories;
-            }
-
-            if (saved_contains_path) {
-                removeWorkspaceIfEmpty(root, mutation.workspace_root);
-                return .{ .changed = changed };
-            }
-            if (existing) |directories| {
-                try directories.array.append(.{ .string = try arena.dupe(u8, path) });
-            } else {
-                var directories = std.json.Array.init(arena);
-                try directories.append(.{ .string = try arena.dupe(u8, path) });
-                try workspace.put(arena, "additional_directories", .{ .array = directories });
-            }
-            changed = true;
-        },
-        .remove => |path| {
-            var target_was_saved = false;
-            for (mutation.observed_sources) |source| {
-                if (std.mem.eql(u8, source.identity, path)) {
-                    target_was_saved = true;
-                    break;
-                }
-            }
-            if (!target_was_saved) {
-                removeWorkspaceIfEmpty(root, mutation.workspace_root);
-                return .{};
-            }
-            const directories = existing orelse {
-                removeWorkspaceIfEmpty(root, mutation.workspace_root);
-                return .{};
-            };
-            if (directories.* != .array) return error.InvalidSettingsFormat;
-            var survivor_identities: std.ArrayList([]const u8) = .empty;
-            defer survivor_identities.deinit(arena);
-            var index: usize = 0;
-            while (index < directories.array.items.len) {
-                const entry = directories.array.items[index];
-                if (entry != .string) return error.InvalidSettingsFormat;
-                const observed = observedWorkspaceSource(mutation.observed_sources, entry.string) orelse {
-                    if (std.mem.eql(u8, entry.string, path)) {
-                        _ = directories.array.orderedRemove(index);
-                        changed = true;
-                        continue;
-                    }
-                    index += 1;
-                    continue;
-                };
-                if (std.mem.eql(u8, observed.identity, path)) {
-                    _ = directories.array.orderedRemove(index);
-                    changed = true;
-                    continue;
-                }
-                if (containsWorkspaceIdentity(unseen_sources.items, observed.identity)) {
-                    _ = directories.array.orderedRemove(index);
-                    changed = true;
-                    continue;
-                }
-                if (!try appendUniqueWorkspaceIdentity(arena, &survivor_identities, observed.identity)) {
-                    _ = directories.array.orderedRemove(index);
-                    changed = true;
-                    continue;
-                }
-                if (!std.mem.eql(u8, entry.string, observed.identity)) {
-                    directories.array.items[index] = .{
-                        .string = try arena.dupe(u8, observed.identity),
-                    };
-                    changed = true;
-                }
-                index += 1;
-            }
-            if (directories.array.items.len == 0) _ = workspace.orderedRemove("additional_directories");
-        },
-        .clear => {
-            changed = workspace.orderedRemove("additional_directories");
-        },
-    }
-
-    removeWorkspaceIfEmpty(root, mutation.workspace_root);
-    return .{ .changed = changed };
-}
-
-fn unseenWorkspaceSourceStrings(
-    arena: Allocator,
-    existing: ?*std.json.Value,
-    observed_sources: []const workspace_access.SavedSource,
-) !std.ArrayList([]const u8) {
-    var unseen_sources: std.ArrayList([]const u8) = .empty;
-    errdefer unseen_sources.deinit(arena);
-    const directories = existing orelse return unseen_sources;
-    if (directories.* != .array) return error.InvalidSettingsFormat;
-    for (directories.array.items) |entry| {
-        if (entry != .string) return error.InvalidSettingsFormat;
-        if (observedWorkspaceSource(observed_sources, entry.string) == null) {
-            try unseen_sources.append(arena, entry.string);
-        }
-    }
-    return unseen_sources;
-}
-
-fn observedWorkspaceSource(
-    observed_sources: []const workspace_access.SavedSource,
-    source_path: []const u8,
-) ?workspace_access.SavedSource {
-    for (observed_sources) |source| {
-        if (std.mem.eql(u8, source.source, source_path)) return source;
-    }
-    return null;
-}
-
-fn containsWorkspaceIdentity(identities: []const []const u8, identity: []const u8) bool {
-    for (identities) |existing| {
-        if (std.mem.eql(u8, existing, identity)) return true;
-    }
-    return false;
-}
-
-fn appendUniqueWorkspaceIdentity(
-    arena: Allocator,
-    identities: *std.ArrayList([]const u8),
-    identity: []const u8,
-) !bool {
-    if (containsWorkspaceIdentity(identities.items, identity)) return false;
-    try identities.append(arena, identity);
-    return true;
 }
 
 fn removeWorkspaceIfEmpty(root: *std.json.Value, workspace_root: []const u8) void {
@@ -2088,18 +1404,6 @@ fn removeWorkspaceIfEmpty(root: *std.json.Value, workspace_root: []const u8) voi
     if (workspace != .object or workspace.object.count() != 0) return;
     _ = workspaces.object.orderedRemove(workspace_root);
     if (workspaces.object.count() == 0) _ = root.object.orderedRemove("workspaces");
-}
-
-fn applyPermissionMutationToRoot(
-    arena: Allocator,
-    root: *std.json.Value,
-    mutation: PermissionMutation,
-) !PatchApplication {
-    const target = switch (mutation.scope) {
-        .user => &root.object,
-        .local => try workspaceObject(arena, root, mutation.workspace_root.?),
-    };
-    return applyPermissionPatch(arena, target, mutation.patch);
 }
 
 fn applyProjectMcpMutationToRoot(
@@ -2142,11 +1446,6 @@ fn applyProjectMcpMutationToRoot(
             project_config.disabled_servers_key,
             transition.choices.rejected,
         ) or changed;
-    }
-    if (transition.choices.enable_all) {
-        changed = try putBool(arena, workspace, project_config.enable_all_key, true) or changed;
-    } else {
-        changed = workspace.orderedRemove(project_config.enable_all_key) or changed;
     }
     removeWorkspaceIfEmpty(root, mutation.workspace_root);
     return .{
@@ -2292,129 +1591,6 @@ fn putBool(arena: Allocator, object: *std.json.ObjectMap, key: []const u8, value
     return true;
 }
 
-fn applyPermissionPatch(
-    arena: Allocator,
-    workspace: *std.json.ObjectMap,
-    patch: PermissionPatch,
-) !PatchApplication {
-    return switch (patch) {
-        .add => |add| blk: {
-            var permission = try permissionObject(arena, workspace, true) orelse {
-                return error.InvalidSettingsFormat;
-            };
-            var category = if (permission.object.getPtr(add.category)) |value| category_blk: {
-                if (value.* == .object) break :category_blk value;
-                var replacement = std.json.Value{ .object = .empty };
-                try replacement.object.put(arena, "*", value.*);
-                try permission.object.put(arena, try arena.dupe(u8, add.category), replacement);
-                break :category_blk permission.object.getPtr(add.category).?;
-            } else category_blk: {
-                try permission.object.put(arena, try arena.dupe(u8, add.category), .{ .object = .empty });
-                break :category_blk permission.object.getPtr(add.category).?;
-            };
-            const action = @tagName(add.action);
-            if (category.object.get(add.pattern)) |existing| {
-                if (existing == .string and std.mem.eql(u8, existing.string, action)) break :blk .{};
-            }
-            try category.object.put(arena, try arena.dupe(u8, add.pattern), .{ .string = action });
-            break :blk .{ .changed = true };
-        },
-        .remove => |remove| blk: {
-            const permission = try permissionObject(arena, workspace, false) orelse break :blk .{};
-            const category_key = canonicalPermissionKey(&permission.object, remove.category) orelse break :blk .{};
-            const category = permission.object.getPtr(category_key) orelse break :blk .{};
-            if (category.* != .object) break :blk .{};
-            const pattern_key = canonicalPermissionKey(&category.object, remove.pattern) orelse break :blk .{};
-            _ = category.object.orderedRemove(pattern_key);
-            if (category.object.count() == 0) _ = permission.object.orderedRemove(category_key);
-            break :blk .{ .changed = true, .permission_rules_removed = 1 };
-        },
-        .reset => |scope| blk: {
-            const permission = try permissionObject(arena, workspace, false) orelse break :blk .{};
-            var removed: usize = 0;
-            while (removeOneAllowlistRule(&permission.object, scope)) removed += 1;
-            if (permission.object.count() == 0) _ = workspace.orderedRemove("permission");
-            break :blk .{
-                .changed = removed > 0,
-                .permission_rules_removed = removed,
-            };
-        },
-    };
-}
-
-fn permissionObject(
-    arena: Allocator,
-    workspace: *std.json.ObjectMap,
-    create: bool,
-) !?*std.json.Value {
-    if (workspace.getPtr("permission")) |value| {
-        if (value.* != .object) return error.InvalidSettingsFormat;
-        return value;
-    }
-    if (!create) return null;
-    try workspace.put(arena, "permission", .{ .object = .empty });
-    return workspace.getPtr("permission").?;
-}
-
-fn removeOneAllowlistRule(permission: *std.json.ObjectMap, scope: AllowlistResetScope) bool {
-    var it = permission.iterator();
-    while (it.next()) |entry| {
-        if (!scopeMatchesCategory(scope, entry.key_ptr.*)) continue;
-        switch (entry.value_ptr.*) {
-            .string => |action| {
-                if (!std.ascii.eqlIgnoreCase(action, "allow")) continue;
-                _ = permission.orderedRemove(entry.key_ptr.*);
-                return true;
-            },
-            .object => |*category| {
-                var category_it = category.iterator();
-                while (category_it.next()) |rule| {
-                    if (rule.value_ptr.* != .string or
-                        !std.ascii.eqlIgnoreCase(rule.value_ptr.string, "allow"))
-                    {
-                        continue;
-                    }
-                    _ = category.orderedRemove(rule.key_ptr.*);
-                    if (category.count() == 0) _ = permission.orderedRemove(entry.key_ptr.*);
-                    return true;
-                }
-            },
-            else => {},
-        }
-    }
-    return false;
-}
-
-fn scopeMatchesCategory(scope: AllowlistResetScope, category: []const u8) bool {
-    const canonical = std.mem.trim(u8, category, " \t\r\n");
-    const is_url = std.mem.eql(u8, canonical, "url") or
-        std.mem.eql(u8, canonical, "open_url") or
-        std.mem.eql(u8, canonical, "browser_navigate");
-    const is_fetch = std.mem.eql(u8, canonical, "web_fetch");
-    return switch (scope) {
-        .all => true,
-        .commands => std.mem.eql(u8, canonical, "bash"),
-        .urls => is_url,
-        .web_fetch_domains => is_fetch,
-        .tools => !std.mem.eql(u8, canonical, "bash") and !is_url and !is_fetch and
-            !std.mem.eql(u8, canonical, "*"),
-    };
-}
-
-fn canonicalPermissionKey(object: *const std.json.ObjectMap, expected: []const u8) ?[]const u8 {
-    var iterator = object.iterator();
-    while (iterator.next()) |entry| {
-        if (std.mem.eql(
-            u8,
-            std.mem.trim(u8, entry.key_ptr.*, " \t\r\n"),
-            expected,
-        )) {
-            return entry.key_ptr.*;
-        }
-    }
-    return null;
-}
-
 fn serializeJson(alloc: Allocator, root: std.json.Value) ![]u8 {
     var out: std.Io.Writer.Allocating = .init(alloc);
     errdefer out.deinit();
@@ -2476,46 +1652,31 @@ fn validateCandidate(
     defer parsed.deinit();
     if (parsed.value != .object) return error.InvalidSettingsFormat;
     try validateKnownSettingsObject(parsed.value.object, false);
-    const workspace_root = switch (mutation) {
+    const project_mcp = switch (mutation) {
         .user => return,
-        .workspace_directory => |workspace| workspace.workspace_root,
-        .permission => |permission| switch (permission.scope) {
-            .user => return,
-            .local => permission.workspace_root.?,
-        },
-        .project_mcp => |project_mcp| project_mcp.workspace_root,
+        .project_mcp => |project_mcp| project_mcp,
     };
-    const workspace_may_be_absent = switch (mutation) {
-        .workspace_directory => |workspace| workspace.patch != .add,
-        // An action that only takes choices away can leave the workspace entry empty, and an empty entry is removed
-        // (removeWorkspaceIfEmpty), so its absence is the valid result.
-        .project_mcp => |project_mcp| switch (project_mcp.action) {
-            .reset, .revoke_all => true,
-            .approve, .reject, .approve_all => false,
-        },
-        else => false,
-    };
+    // Resetting the last choice removes the empty workspace entry.
+    const workspace_may_be_absent = project_mcp.action == .reset;
     const workspaces = parsed.value.object.get("workspaces") orelse {
         if (workspace_may_be_absent) return;
         return error.InvalidSettingsFormat;
     };
     if (workspaces != .object) return error.InvalidSettingsFormat;
-    const workspace = workspaces.object.get(workspace_root) orelse {
+    const workspace = workspaces.object.get(project_mcp.workspace_root) orelse {
         if (workspace_may_be_absent) return;
         return error.InvalidSettingsFormat;
     };
     if (workspace != .object) return error.InvalidSettingsFormat;
     try validateKnownSettingsObject(workspace.object, true);
-    if (mutation == .project_mcp) {
-        var diagnostics: std.ArrayList(project_config.WorkspaceDiagnostic) = .empty;
-        defer {
-            for (diagnostics.items) |*diagnostic| diagnostic.deinit(alloc);
-            diagnostics.deinit(alloc);
-        }
-        var choices = project_config.parseChoices(alloc, workspace, &diagnostics) catch
-            return error.InvalidSettingsFormat;
-        choices.deinit(alloc);
+    var diagnostics: std.ArrayList(project_config.WorkspaceDiagnostic) = .empty;
+    defer {
+        for (diagnostics.items) |*diagnostic| diagnostic.deinit(alloc);
+        diagnostics.deinit(alloc);
     }
+    var choices = project_config.parseChoices(alloc, workspace, &diagnostics) catch
+        return error.InvalidSettingsFormat;
+    choices.deinit(alloc);
 }
 
 fn validateKnownSettingsObject(
@@ -2553,11 +1714,6 @@ fn validateKnownSettingsObject(
             try validateModel(entry.value_ptr.string);
         }
     }
-    if (object.get("permission_mode")) |value| {
-        if (value != .string or types.PermissionMode.parse(value.string) == null) {
-            return error.InvalidSettingsFormat;
-        }
-    }
     if (object.get("theme")) |value| {
         if (value != .string) return error.InvalidSettingsFormat;
     }
@@ -2588,7 +1744,7 @@ fn validateKnownSettingsObject(
     if (object.get("provider_order")) |value| {
         if (!provider_order.checkJson(value)) return error.InvalidSettingsFormat;
     }
-    inline for (&.{ "context", "fast_mode", "ultrafast_mode", "auto_upgrade", "rex_resume_rule", "slash_menu_categories", "yolo_acknowledged", "provider_strict" }) |key| {
+    inline for (&.{ "context", "fast_mode", "ultrafast_mode", "auto_upgrade", "rex_resume_rule", "slash_menu_categories", "provider_strict" }) |key| {
         if (object.get(key)) |value| {
             if (value != .bool) return error.InvalidSettingsFormat;
         }
@@ -2603,21 +1759,6 @@ fn validateKnownSettingsObject(
             .null => {},
             .string => |raw| if (types.ReasoningEffort.parse(raw) == null) return error.InvalidSettingsFormat,
             else => return error.InvalidSettingsFormat,
-        }
-    }
-    if (object.get("additional_directories")) |value| {
-        if (value != .array or value.array.items.len > workspace_access.max_additional_directories) {
-            return error.InvalidSettingsFormat;
-        }
-        for (value.array.items, 0..) |item, index| {
-            if (item != .string) return error.InvalidSettingsFormat;
-            const path = item.string;
-            if (!validAdditionalDirectoryPath(path)) return error.InvalidSettingsFormat;
-            for (value.array.items[0..index]) |previous| {
-                if (previous == .string and std.mem.eql(u8, path, previous.string)) {
-                    return error.InvalidSettingsFormat;
-                }
-            }
         }
     }
     if (object.get("prompt_history")) |value| {
@@ -2637,7 +1778,7 @@ fn validateKnownSettingsObject(
                 }
             }
             if (!tolerate_non_object_user_containers) {
-                if (value.object.get("workspace")) |enabled| {
+                if (settings_keys.statuslineFolder(value.object)) |enabled| {
                     if (enabled != .bool) return error.InvalidSettingsFormat;
                 }
             }
@@ -2782,26 +1923,30 @@ fn writeStoreFixture(dir: std.Io.Dir, sub_path: []const u8, text: []const u8) !v
     try file.writeStreamingAll(io_mod.getIo(), text);
 }
 
-test "user patch accepts existing full access aliases and preserves their spelling" {
+test "user patch preserves the retired permission mode without validating it" {
     const alloc = std.testing.allocator;
-    for ([_][]const u8{ "full-access", "Full Access", "yolo" }) |mode| {
+    for ([_][]const u8{ "\"full-access\"", "\"Full Access\"", "\"yolo\"", "\"unknown\"", "[7]" }) |mode| {
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
         try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
-        const original = try alloc.print("{{\"permission_mode\":\"{s}\"}}\n", .{mode});
+        const original = try alloc.print("{{\"permission_mode\":{s}}}\n", .{mode});
         defer alloc.free(original);
         try writeStoreFixture(tmp.dir, "home/.fx/settings.json", original);
         const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
         defer alloc.free(home);
         var store = try Store.initFromHome(alloc, home, .writable);
         defer store.deinit(alloc);
-        var outcome = try store.applyUserPatch(alloc, .{ .yolo_acknowledged = true });
+        var unchanged = try store.applyUserPatch(alloc, .{ .permission_mode = .auto });
+        defer unchanged.deinit(alloc);
+        try std.testing.expect(unchanged == .unchanged);
+        var outcome = try store.applyUserPatch(alloc, .{ .fast_mode = true });
         defer outcome.deinit(alloc);
         try std.testing.expect(outcome == .committed);
         const bytes = try store.readPrimaryForTest(alloc);
         defer alloc.free(bytes);
-        try std.testing.expect(std.mem.find(u8, bytes, mode) != null);
-        try std.testing.expect(std.mem.find(u8, bytes, "\"yolo_acknowledged\":true") != null);
+        const expected = try alloc.print("{{\"permission_mode\":{s},\"fast_mode\":true}}\n", .{mode});
+        defer alloc.free(expected);
+        try std.testing.expectEqualStrings(expected, bytes);
     }
 }
 
@@ -2820,7 +1965,6 @@ test "user patch writes user preferences at top level" {
     var outcome = try store.applyUserPatch(alloc, .{
         .model_preference = .{ .provider = .gateway, .model = "openai/gpt-5.4" },
         .permission_mode = .yolo,
-        .yolo_acknowledged = true,
         .effort = types.ReasoningEffort.literal("high"),
         .fast_mode = true,
         .slash_menu_categories = false,
@@ -2841,8 +1985,8 @@ test "user patch writes user preferences at top level" {
     const bytes = try store.readPrimaryForTest(alloc);
     defer alloc.free(bytes);
     try std.testing.expect(std.mem.find(u8, bytes, "\"models\":{\"gateway\":\"openai/gpt-5.4\"}") != null);
-    try std.testing.expect(std.mem.find(u8, bytes, "\"permission_mode\":\"full-access\"") != null);
-    try std.testing.expect(std.mem.find(u8, bytes, "\"yolo_acknowledged\":true") != null);
+    try std.testing.expect(std.mem.find(u8, bytes, "\"permission_mode\"") == null);
+    try std.testing.expect(std.mem.find(u8, bytes, "\"yolo_acknowledged\"") == null);
     try std.testing.expect(std.mem.find(u8, bytes, "\"effort\":\"high\"") != null);
     try std.testing.expect(std.mem.find(u8, bytes, "\"fast_mode\":true") != null);
     try std.testing.expect(std.mem.find(u8, bytes, "\"slash_menu_categories\":false") != null);
@@ -2880,13 +2024,18 @@ test "user patch retires presentation settings without rejecting their values" {
 
     const bytes = try store.readPrimaryForTest(alloc);
     defer alloc.free(bytes);
-    try std.testing.expect(std.mem.find(u8, bytes, "input_appearance") == null);
-    try std.testing.expect(std.mem.find(u8, bytes, "maxxing_mode") == null);
-    try std.testing.expect(std.mem.find(u8, bytes, "\"future\":{\"profile\":1}") != null);
-    try std.testing.expect(std.mem.find(u8, bytes, "\"future\":{\"workspace\":2}") != null);
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, bytes, .{});
+    defer parsed.deinit();
+    const root = parsed.value.object;
+    try std.testing.expect(!root.contains("input_appearance") and !root.contains("maxxing_mode"));
+    try std.testing.expectEqual(@as(i64, 1), root.get("future").?.object.get("profile").?.integer);
+    const legacy = root.get("workspaces").?.object.get("/workspace").?.object;
+    try std.testing.expect(legacy.get("input_appearance").? == .array);
+    try std.testing.expect(legacy.get("maxxing_mode").? == .object);
+    try std.testing.expectEqual(@as(i64, 2), legacy.get("future").?.object.get("workspace").?.integer);
 }
 
-test "workspace statusline patch writes globally and preserves nested leaf" {
+test "folder statusline patch writes globally and preserves the legacy nested key" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -2894,7 +2043,7 @@ test "workspace statusline patch writes globally and preserves nested leaf" {
     try writeStoreFixture(
         tmp.dir,
         "home/.fx/settings.json",
-        "{\"status_line\":{\"future\":7},\"workspaces\":{\"/workspace\":{\"status_line\":{\"workspace\":false,\"future\":8}}}}\n",
+        "{\"status_line\":{\"workspace\":false,\"future\":7},\"workspaces\":{\"/workspace\":{\"status_line\":{\"workspace\":false,\"future\":8}}}}\n",
     );
 
     const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
@@ -2903,7 +2052,7 @@ test "workspace statusline patch writes globally and preserves nested leaf" {
     defer store.deinit(alloc);
 
     var outcome = try store.applyUserPatch(alloc, .{
-        .statusline_item = .{ .item = .workspace, .enabled = true },
+        .statusline_item = .{ .item = .folder, .enabled = true },
     });
     defer outcome.deinit(alloc);
 
@@ -2919,13 +2068,15 @@ test "workspace statusline patch writes globally and preserves nested leaf" {
     // Saving writes the status line under its current name.
     try std.testing.expect(parsed.value.object.get("statusLine") == null);
     const root_statusline = parsed.value.object.get("status_line").?.object;
-    try std.testing.expectEqual(true, root_statusline.get("workspace").?.bool);
+    try std.testing.expectEqual(true, root_statusline.get("folder").?.bool);
+    try std.testing.expect(!root_statusline.contains("workspace"));
     try std.testing.expectEqual(@as(i64, 7), root_statusline.get("future").?.integer);
 
-    // A workspace copy keeps its name; workspace preferences are not saved.
+    // Saving a profile preference leaves the legacy override untouched.
     const nested_statusline = parsed.value.object.get("workspaces").?.object
         .get("/workspace").?.object.get("status_line").?.object;
     try std.testing.expectEqual(false, nested_statusline.get("workspace").?.bool);
+    try std.testing.expect(!nested_statusline.contains("folder"));
     try std.testing.expectEqual(@as(i64, 8), nested_statusline.get("future").?.integer);
 }
 
@@ -2978,14 +2129,15 @@ test "a save drops an older group's bad switch, so the renamed file still loads"
     try std.testing.expectEqual(@as(i64, 1), status.get("future").?.integer);
     // A group left with nothing is not written.
     try std.testing.expect(!root.object.contains("sound"));
-    // In a workspace entry, the current value wins and the bad one is dropped.
     const workspace = root.object.get("workspaces").?.object.get("/w").?.object;
-    try std.testing.expect(!workspace.contains("statusLine"));
+    const older = workspace.get("statusLine").?.object;
+    try std.testing.expectEqual(@as(i64, 7), older.get("session").?.integer);
+    try std.testing.expect(older.get("context").? == .array);
     try std.testing.expectEqual(@as(usize, 1), workspace.get("status_line").?.object.count());
     try std.testing.expect(!workspace.get("status_line").?.object.get("session").?.bool);
 }
 
-test "every save writes renamed settings under their current names, and the current value wins" {
+test "a save renames only profile settings and the current value wins" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -3024,8 +2176,8 @@ test "every save writes renamed settings under their current names, and the curr
     try std.testing.expectEqual(@as(i64, 1), status.get("future").?.integer);
     try std.testing.expect(root.get("sound").?.object.get("max").?.bool);
     const workspace = root.get("workspaces").?.object.get("/w").?.object;
-    try std.testing.expect(workspace.get("notifications") == null);
-    try std.testing.expect(workspace.get("sound").?.object.get("turn_end").?.bool);
+    try std.testing.expect(workspace.get("notifications").?.object.get("turn_end").?.bool);
+    try std.testing.expect(!workspace.get("sound").?.object.contains("turn_end"));
     try std.testing.expect(!workspace.get("sound").?.object.get("max").?.bool);
 
     // The backup holds the file as it was, old names and all.
@@ -3072,7 +2224,7 @@ test "removing a setting saved only as a bad older switch clears it and is a cha
     try std.testing.expect(child.changed);
     try std.testing.expect(!root.object.contains("statusLine") and !root.object.contains("status_line"));
     const workspace = root.object.get("workspaces").?.object.get("/w").?.object;
-    try std.testing.expectEqual(@as(usize, 1), workspace.count());
+    try std.testing.expectEqual(@as(i64, 1), workspace.get("statusLine").?.object.get("context").?.integer);
     try std.testing.expect(workspace.get("fast_mode").?.bool);
 
     var only_workspace = try std.json.parseFromSliceLeaky(
@@ -3082,11 +2234,12 @@ test "removing a setting saved only as a bad older switch clears it and is a cha
         .{},
     );
     const group = try applyMutationToRoot(arena.allocator(), &only_workspace, .{ .user = .{ .remove = "sound" } });
-    try std.testing.expect(group.changed);
-    try std.testing.expect(only_workspace.object.get("workspaces").?.object.get("/v") == null);
+    try std.testing.expect(!group.changed);
+    const legacy = only_workspace.object.get("workspaces").?.object.get("/v").?.object;
+    try std.testing.expectEqualStrings("on", legacy.get("notifications").?.object.get("max").?.string);
 }
 
-test "a /sound save keeps a workspace's sound, which still wins there" {
+test "a /sound save preserves legacy sound data under both spellings" {
     const alloc = std.testing.allocator;
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
@@ -3106,10 +2259,10 @@ test "a /sound save keeps a workspace's sound, which still wins there" {
     const workspaces = root.object.get("workspaces").?.object;
     const kept = workspaces.get("/w").?.object.get("sound").?.object;
     try std.testing.expect(kept.get("max").?.bool and kept.get("turn_end").?.bool);
-    try std.testing.expect(workspaces.get("/v").?.object.get("sound").?.object.get("max").?.bool);
+    try std.testing.expect(workspaces.get("/v").?.object.get("notifications").?.object.get("max").?.bool);
 }
 
-test "an fx config save removes the workspace copies of the sound switch it writes" {
+test "fx config writes a sound switch only at the top level" {
     const alloc = std.testing.allocator;
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
@@ -3124,8 +2277,8 @@ test "an fx config save removes the workspace copies of the sound switch it writ
     try std.testing.expect(!root.object.get("sound").?.object.get("max").?.bool);
     const workspaces = root.object.get("workspaces").?.object;
     const kept = workspaces.get("/w").?.object.get("sound").?.object;
-    try std.testing.expect(!kept.contains("max") and kept.get("turn_end").?.bool);
-    try std.testing.expect(workspaces.get("/v") == null);
+    try std.testing.expect(kept.get("max").?.bool and kept.get("turn_end").?.bool);
+    try std.testing.expect(workspaces.get("/v").?.object.get("notifications").?.object.get("max").?.bool);
 }
 
 test "the store removes a setting named by its older path" {
@@ -3144,10 +2297,35 @@ test "the store removes a setting named by its older path" {
     try std.testing.expect(application.changed);
     const status = root.object.get("status_line").?.object;
     try std.testing.expect(!status.contains("context") and status.get("session").?.bool);
-    try std.testing.expect(root.object.get("workspaces").?.object.get("/w") == null);
+    const legacy = root.object.get("workspaces").?.object.get("/w").?.object;
+    try std.testing.expect(!legacy.get("status_line").?.object.get("context").?.bool);
 }
 
-test "durable validation rejects malformed workspace statusline" {
+test "statusline folder saves and clears both older spellings" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    for ([_][]const u8{
+        "{\"status_line\":{\"workspace\":true}}",
+        "{\"statusLine\":{\"workspace\":true}}",
+        "{\"statusLine\":{\"workspace\":false},\"status_line\":{\"workspace\":true}}",
+        "{\"status_line\":{\"folder\":true,\"workspace\":false}}",
+    }) |text| {
+        var root = try std.json.parseFromSliceLeaky(std.json.Value, alloc, text, .{});
+        _ = try applyMutationToRoot(alloc, &root, .{ .user = .{ .fast_mode = true } });
+        try std.testing.expect(!root.object.contains("statusLine"));
+        const status = root.object.get("status_line").?.object;
+        try std.testing.expect(status.get("folder").?.bool);
+        try std.testing.expect(!status.contains("workspace"));
+
+        var original = try std.json.parseFromSliceLeaky(std.json.Value, alloc, text, .{});
+        const unset = try applyMutationToRoot(alloc, &original, .{ .user = .{ .remove = "status_line.folder" } });
+        try std.testing.expect(unset.changed);
+        try std.testing.expect(!original.object.contains("statusLine") and !original.object.contains("status_line"));
+    }
+}
+
+test "durable validation rejects malformed folder statusline" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -3155,7 +2333,7 @@ test "durable validation rejects malformed workspace statusline" {
     try writeStoreFixture(
         tmp.dir,
         "home/.fx/settings.json",
-        "{\"status_line\":{\"workspace\":\"yes\"}}\n",
+        "{\"status_line\":{\"folder\":\"yes\"}}\n",
     );
 
     const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
@@ -3169,7 +2347,7 @@ test "durable validation rejects malformed workspace statusline" {
     );
 }
 
-test "notification user patch preserves sibling fields and valid workspace overrides" {
+test "notification user patch preserves sibling fields and legacy sound data" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -3351,16 +2529,39 @@ test "the secret experiment switches are written and unset in the experimental g
     try std.testing.expect(after_experimental.get("mods") == null);
 }
 
-test "user patch snapshots and removes legacy workspace copies" {
+test "global settings preserve opaque legacy directory and permission data" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
-    const original =
-        "{\"model\":\"old/global\",\"future\":7,\"workspaces\":{" ++
-        "\"/workspace/a\":{\"model\":\"workspace/a\",\"permission_mode\":\"ask\",\"input_appearance\":\"lines\",\"sandbox\":\"none\"}," ++
+    const legacy = "\"workspaces\":[null,7],\"additional_directories\":false," ++
+        "\"permission\":{\"bash\":{\"git *\":\"allow\"}},\"review_model\":[],\"yolo_acknowledged\":7";
+    try writeStoreFixture(tmp.dir, "home/.fx/settings.json", "{" ++ legacy ++ "}\n");
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home);
+    var store = try Store.initFromHome(alloc, home, .writable);
+    defer store.deinit(alloc);
+
+    var outcome = try store.applyUserPatch(alloc, .{ .fast_mode = true });
+    defer outcome.deinit(alloc);
+    try std.testing.expect(outcome == .committed);
+    const bytes = try store.readPrimaryForTest(alloc);
+    defer alloc.free(bytes);
+    try std.testing.expectEqualStrings("{" ++ legacy ++ ",\"fast_mode\":true}\n", bytes);
+}
+
+test "user patch preserves legacy workspace data without migration snapshots" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
+    const legacy =
+        "\"workspaces\":{" ++
+        "\"/workspace/a\":{\"model\":\"workspace/a\",\"permission_mode\":\"ask\",\"input_appearance\":\"lines\",\"additional_directories\":[\"/extra\"]}," ++
         "\"/workspace/b\":{\"model\":\"workspace/b\",\"permission_mode\":\"auto\",\"input_appearance\":\"lines\",\"effort\":\"low\"}," ++
-        "\"legacy-string\":\"preserve-me\"}}\n";
+        "\"/workspace/c\":{\"permission\":{\"bash\":{\"local *\":\"allow\"}}}," ++
+        "\"legacy-string\":\"preserve-me\"}";
+    const original = "{\"model\":\"old/global\",\"future\":7," ++ legacy ++ "}\n";
     try writeStoreFixture(tmp.dir, "home/.fx/settings.json", original);
 
     const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
@@ -3370,43 +2571,36 @@ test "user patch snapshots and removes legacy workspace copies" {
 
     var outcome = try store.applyUserPatch(alloc, .{
         .model_preference = .{ .provider = .gateway, .model = "openai/gpt-5.4" },
-        .permission_mode = .auto,
     });
     defer outcome.deinit(alloc);
 
     try std.testing.expect(outcome == .committed);
-    try std.testing.expectEqual(@as(usize, 4), outcome.committed.cleanup.fields_removed);
-    try std.testing.expectEqual(@as(usize, 2), outcome.committed.cleanup.workspaces_changed);
-    try std.testing.expectEqual(@as(usize, 2), outcome.committed.cleanup.recovery_paths.len);
+    try std.testing.expectEqual(@as(usize, 0), outcome.committed.cleanup.fields_removed);
+    try std.testing.expectEqual(@as(usize, 0), outcome.committed.cleanup.workspaces_changed);
+    try std.testing.expectEqual(@as(usize, 0), outcome.committed.cleanup.recovery_paths.len);
 
     const bytes = try store.readPrimaryForTest(alloc);
     defer alloc.free(bytes);
-    try std.testing.expect(std.mem.find(u8, bytes, "\"models\":{\"gateway\":\"openai/gpt-5.4\"}") != null);
-    try std.testing.expect(std.mem.find(u8, bytes, "\"permission_mode\":\"auto\"") != null);
-    try std.testing.expect(std.mem.find(u8, bytes, "input_appearance") == null);
-    try std.testing.expect(std.mem.find(u8, bytes, "\"model\":\"workspace/a\"") == null);
-    try std.testing.expect(std.mem.find(u8, bytes, "\"model\":\"workspace/b\"") == null);
-    try std.testing.expect(std.mem.find(u8, bytes, "\"permission_mode\":\"ask\"") == null);
-    try std.testing.expect(std.mem.find(u8, bytes, "\"input_appearance\":\"lines\"") == null);
-    try std.testing.expect(std.mem.find(u8, bytes, "\"sandbox\":\"none\"") != null);
-    try std.testing.expect(std.mem.find(u8, bytes, "\"effort\":\"low\"") != null);
-    try std.testing.expect(std.mem.find(u8, bytes, "\"legacy-string\":\"preserve-me\"") != null);
-    try std.testing.expect(std.mem.find(u8, bytes, "\"future\":7") != null);
+    try std.testing.expect(std.mem.find(u8, bytes, legacy) != null);
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, bytes, .{});
+    defer parsed.deinit();
+    const root = parsed.value.object;
+    try std.testing.expectEqualStrings("openai/gpt-5.4", root.get("models").?.object.get("gateway").?.string);
+    try std.testing.expect(!root.contains("permission_mode") and !root.contains("permission"));
+    try std.testing.expectEqual(@as(i64, 7), root.get("future").?.integer);
 
-    var recovery = try std.Io.Dir.openFileAbsolute(
-        io_mod.getIo(),
-        outcome.committed.cleanup.recovery_paths[0],
-        .{},
-    );
-    defer recovery.close(io_mod.getIo());
-    const recovery_stat = try recovery.stat(io_mod.getIo());
-    try std.testing.expectEqual(@as(std.posix.mode_t, 0o600), recovery_stat.permissions.toMode() & 0o777);
-    const recovered = try io_mod.readFileToEnd(alloc, &recovery, max_settings_bytes + 1);
-    defer alloc.free(recovered);
-    try std.testing.expectEqualStrings(original, recovered);
+    var backups = try store.durable_home.?.dir.openDir(io_mod.getIo(), profile_paths.backups_dir_name, .{
+        .iterate = true,
+        .follow_symlinks = false,
+    });
+    defer backups.close(io_mod.getIo());
+    var iterator = backups.iterate();
+    while (try iterator.next(io_mod.getIo())) |entry| {
+        try std.testing.expect(!std.mem.startsWith(u8, entry.name, "settings.json.preference-migration."));
+    }
 }
 
-test "fx config set and unset remove the workspace copy they would lose to" {
+test "fx config set and unset preserve legacy copies and ignore a missing profile key" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -3430,7 +2624,8 @@ test "fx config set and unset remove the workspace copy they would lose to" {
     try std.testing.expect(unset_effort == .committed);
     var unset_session = try store.applyUserPatch(alloc, .{ .remove = "status_line.session" });
     defer unset_session.deinit(alloc);
-    try std.testing.expect(unset_session == .committed);
+    try std.testing.expect(unset_session == .unchanged);
+    try std.testing.expectEqual(@as(usize, 2), store.commitCountForTest());
 
     const bytes = try store.readPrimaryForTest(alloc);
     defer alloc.free(bytes);
@@ -3438,11 +2633,13 @@ test "fx config set and unset remove the workspace copy they would lose to" {
     defer parsed.deinit();
     try std.testing.expectEqual(@as(i64, 12), parsed.value.object.get("max_agent_steps").?.integer);
     try std.testing.expect(parsed.value.object.get("effort") == null);
-    // Nothing is left in the workspace entry, so it goes.
-    if (parsed.value.object.get("workspaces")) |workspaces| try std.testing.expect(workspaces.object.get("/workspace") == null);
+    const legacy = parsed.value.object.get("workspaces").?.object.get("/workspace").?.object;
+    try std.testing.expectEqual(@as(i64, 5), legacy.get("max_agent_steps").?.integer);
+    try std.testing.expectEqualStrings("low", legacy.get("effort").?.string);
+    try std.testing.expect(legacy.get("status_line").?.object.get("session").?.bool);
 }
 
-test "update channel patch removes legacy workspace copies" {
+test "update channel patch preserves legacy workspace data" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -3450,7 +2647,7 @@ test "update channel patch removes legacy workspace copies" {
     try writeStoreFixture(
         tmp.dir,
         "home/.fx/settings.json",
-        "{\"update_channel\":\"stable\",\"workspaces\":{\"/workspace\":{\"update_channel\":\"dev\",\"sandbox\":\"none\"}}}\n",
+        "{\"update_channel\":\"stable\",\"workspaces\":{\"/workspace\":{\"update_channel\":\"stable\",\"sandbox\":\"none\"}}}\n",
     );
 
     const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
@@ -3461,9 +2658,7 @@ test "update channel patch removes legacy workspace copies" {
     var outcome = try store.applyUserPatch(alloc, .{ .update_channel = .dev });
     defer outcome.deinit(alloc);
     try std.testing.expect(outcome == .committed);
-    try std.testing.expectEqual(@as(usize, 1), outcome.committed.cleanup.fields_removed);
-    try std.testing.expectEqual(@as(usize, 1), outcome.committed.cleanup.workspaces_changed);
-    try std.testing.expectEqual(@as(usize, 1), outcome.committed.cleanup.recovery_paths.len);
+    try std.testing.expectEqual(@as(usize, 0), outcome.committed.cleanup.fields_removed);
 
     const bytes = try store.readPrimaryForTest(alloc);
     defer alloc.free(bytes);
@@ -3473,10 +2668,10 @@ test "update channel patch removes legacy workspace copies" {
     var parsed = try std.json.parseFromSlice(std.json.Value, alloc, bytes, .{});
     defer parsed.deinit();
     const workspace = parsed.value.object.get("workspaces").?.object.get("/workspace").?.object;
-    try std.testing.expect(workspace.get("update_channel") == null);
+    try std.testing.expectEqualStrings("stable", workspace.get("update_channel").?.string);
 }
 
-test "slash menu category patch removes legacy workspace copies" {
+test "slash menu category patch preserves legacy workspace data" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -3496,76 +2691,13 @@ test "slash menu category patch removes legacy workspace copies" {
     defer outcome.deinit(alloc);
 
     try std.testing.expect(outcome == .committed);
-    try std.testing.expectEqual(@as(usize, 1), outcome.committed.cleanup.fields_removed);
-    try std.testing.expectEqual(@as(usize, 1), outcome.committed.cleanup.workspaces_changed);
+    try std.testing.expectEqual(@as(usize, 0), outcome.committed.cleanup.fields_removed);
 
     const bytes = try store.readPrimaryForTest(alloc);
     defer alloc.free(bytes);
     try std.testing.expect(std.mem.find(u8, bytes, "\"slash_menu_categories\":true") != null);
-    try std.testing.expect(std.mem.find(u8, bytes, "\"slash_menu_categories\":false") == null);
+    try std.testing.expect(std.mem.find(u8, bytes, "\"slash_menu_categories\":false") != null);
     try std.testing.expect(std.mem.find(u8, bytes, "\"sandbox\":\"none\"") != null);
-}
-
-test "later migration refreshes the bounded field recovery snapshot" {
-    const alloc = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
-    const first_original =
-        "{\"workspaces\":{\"/workspace/a\":{\"model\":\"legacy/one\"}}}\n";
-    try writeStoreFixture(tmp.dir, "home/.fx/settings.json", first_original);
-
-    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
-    defer alloc.free(home);
-    var store = try Store.initFromHome(alloc, home, .writable);
-    defer store.deinit(alloc);
-
-    var first = try store.applyUserPatch(alloc, .{ .model_preference = .{ .provider = .gateway, .model = "user/one" } });
-    defer first.deinit(alloc);
-    const first_path = try alloc.dupe(
-        u8,
-        first.committed.cleanup.recovery_paths[0],
-    );
-    defer alloc.free(first_path);
-
-    const second_original =
-        "{\"model\":\"user/one\",\"workspaces\":{\"/workspace/b\":{\"model\":\"legacy/two\"}}}\n";
-    try writeStoreFixture(tmp.dir, "home/.fx/settings.json", second_original);
-    var second = try store.applyUserPatch(alloc, .{ .model_preference = .{ .provider = .gateway, .model = "user/two" } });
-    defer second.deinit(alloc);
-
-    try std.testing.expect(std.mem.eql(
-        u8,
-        first_path,
-        second.committed.cleanup.recovery_paths[0],
-    ));
-    var recovery = try std.Io.Dir.openFileAbsolute(
-        io_mod.getIo(),
-        second.committed.cleanup.recovery_paths[0],
-        .{},
-    );
-    defer recovery.close(io_mod.getIo());
-    const recovered = try io_mod.readFileToEnd(
-        alloc,
-        &recovery,
-        max_settings_bytes + 1,
-    );
-    defer alloc.free(recovered);
-    try std.testing.expectEqualStrings(second_original, recovered);
-
-    var backups = try store.durable_home.?.dir.openDir(io_mod.getIo(), "backups", .{
-        .iterate = true,
-        .follow_symlinks = false,
-    });
-    defer backups.close(io_mod.getIo());
-    var iterator = backups.iterate();
-    var migration_count: usize = 0;
-    while (try iterator.next(io_mod.getIo())) |entry| {
-        if (std.mem.startsWith(u8, entry.name, "settings.json.preference-migration.model")) {
-            migration_count += 1;
-        }
-    }
-    try std.testing.expectEqual(@as(usize, 1), migration_count);
 }
 
 test "user patch preserves unknown fields in unrelated workspaces" {
@@ -3604,34 +2736,7 @@ test "user patch preserves unknown fields in unrelated workspaces" {
     );
 }
 
-test "migration snapshot failure leaves primary byte identical" {
-    const alloc = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
-    const original =
-        "{\"model\":\"old/global\",\"workspaces\":{" ++
-        "\"/workspace/a\":{\"model\":\"workspace/a\",\"sandbox\":\"none\"}}}\n";
-    try writeStoreFixture(tmp.dir, "home/.fx/settings.json", original);
-
-    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
-    defer alloc.free(home);
-    var store = try Store.initFromHome(alloc, home, .writable);
-    defer store.deinit(alloc);
-    store.failMigrationSnapshotForTest();
-
-    try std.testing.expectError(
-        error.SettingsMigrationSnapshotFailed,
-        store.applyUserPatch(alloc, .{ .model_preference = .{ .provider = .gateway, .model = "openai/gpt-5.4" } }),
-    );
-
-    const bytes = try store.readPrimaryForTest(alloc);
-    defer alloc.free(bytes);
-    try std.testing.expectEqualStrings(original, bytes);
-    try std.testing.expectEqual(@as(usize, 0), store.commitCountForTest());
-}
-
-test "nested user cleanup preserves siblings and skips non-object containers" {
+test "nested profile patches preserve siblings and legacy containers of any type" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -3656,9 +2761,8 @@ test "nested user cleanup preserves siblings and skips non-object containers" {
     });
     defer outcome.deinit(alloc);
 
-    try std.testing.expectEqual(@as(usize, 3), outcome.committed.cleanup.fields_removed);
-    try std.testing.expectEqual(@as(usize, 2), outcome.committed.cleanup.workspaces_changed);
-    try std.testing.expectEqual(@as(usize, 2), outcome.committed.cleanup.recovery_paths.len);
+    try std.testing.expect(outcome == .committed);
+    try std.testing.expectEqual(@as(usize, 0), outcome.committed.cleanup.fields_removed);
 
     const bytes = try store.readPrimaryForTest(alloc);
     defer alloc.free(bytes);
@@ -3684,22 +2788,22 @@ test "nested user cleanup preserves siblings and skips non-object containers" {
         return error.TestMissingWorkspaceA).object;
     const workspace_prompt_history = workspace_a.get("prompt_history") orelse
         return error.TestMissingWorkspacePromptHistory;
-    try std.testing.expect(workspace_prompt_history.object.get("enabled") == null);
+    try std.testing.expect(workspace_prompt_history.object.get("enabled").?.bool);
     try std.testing.expectEqual(@as(i64, 3), (workspace_prompt_history.object.get("future") orelse
         return error.TestMissingWorkspacePromptHistoryFuture).integer);
     const workspace_statusline = workspace_a.get("status_line") orelse
         return error.TestMissingWorkspaceStatusline;
     try std.testing.expectEqual(false, (workspace_statusline.object.get("sandbox") orelse
         return error.TestMissingLegacySandbox).bool);
-    try std.testing.expect(workspace_statusline.object.get("context") == null);
+    try std.testing.expect(!workspace_statusline.object.get("context").?.bool);
     try std.testing.expectEqual(@as(i64, 4), (workspace_statusline.object.get("future") orelse
         return error.TestMissingWorkspaceStatuslineFuture).integer);
     try std.testing.expectEqualStrings("preserve", workspaces.get("/workspace/b").?.object.get("prompt_history").?.string);
     try std.testing.expectEqual(@as(i64, 7), workspaces.get("/workspace/b").?.object.get("status_line").?.integer);
-    try std.testing.expect(workspaces.get("/workspace/c") == null);
+    try std.testing.expect(!workspaces.get("/workspace/c").?.object.get("prompt_history").?.object.get("enabled").?.bool);
 }
 
-test "oversized migration candidate fails before creating recovery snapshot" {
+test "oversized profile patch preserves legacy data and creates no backup" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -3735,189 +2839,6 @@ test "oversized migration candidate fails before creating recovery snapshot" {
         error.FileNotFound,
         tmp.dir.statFile(io_mod.getIo(), "home/.fx/backups", .{}),
     );
-}
-
-test "user permission mutation preserves local rules" {
-    const alloc = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
-    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
-    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
-    defer alloc.free(workspace);
-    const fixture = try alloc.print(
-        "{{\"permission\":{{\"bash\":{{\"global *\":\"allow\"}}}},\"workspaces\":{{\"{s}\":{{\"permission\":{{\"bash\":{{\"local *\":\"allow\"}}}}}}}}}}\n",
-        .{workspace},
-    );
-    defer alloc.free(fixture);
-    try writeStoreFixture(tmp.dir, "home/.fx/settings.json", fixture);
-
-    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
-    defer alloc.free(home);
-    var store = try Store.initFromHome(alloc, home, .writable);
-    defer store.deinit(alloc);
-
-    var outcome = try store.applyPermissionPatch(alloc, .{
-        .scope = .user,
-        .workspace_root = null,
-        .patch = .{ .add = .{
-            .category = "bash",
-            .pattern = "user *",
-            .action = .allow,
-        } },
-    });
-    defer outcome.deinit(alloc);
-
-    try std.testing.expect(outcome == .committed);
-    try std.testing.expectEqual(SettingsScope.user, outcome.committed.scope);
-    const bytes = try store.readPrimaryForTest(alloc);
-    defer alloc.free(bytes);
-    try std.testing.expect(std.mem.find(u8, bytes, "\"global *\":\"allow\"") != null);
-    try std.testing.expect(std.mem.find(u8, bytes, "\"user *\":\"allow\"") != null);
-    try std.testing.expect(std.mem.find(u8, bytes, "\"local *\":\"allow\"") != null);
-}
-
-test "permission mutation validates scope paths and isolates remove and reset" {
-    const alloc = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
-    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
-    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
-    defer alloc.free(workspace);
-    const fixture = try alloc.print(
-        "{{\"permission\":{{\"bash\":{{\"user *\":\"allow\"}}}},\"workspaces\":{{\"{s}\":{{\"permission\":{{\"bash\":{{\"local *\":\"allow\",\"deny *\":\"deny\"}},\"read\":{{\"*\":\"allow\"}}}}}}}}}}\n",
-        .{workspace},
-    );
-    defer alloc.free(fixture);
-    try writeStoreFixture(tmp.dir, "home/.fx/settings.json", fixture);
-
-    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
-    defer alloc.free(home);
-    var store = try Store.initFromHome(alloc, home, .writable);
-    defer store.deinit(alloc);
-
-    try std.testing.expectError(error.InvalidDurableField, store.applyPermissionPatch(alloc, .{
-        .scope = .user,
-        .workspace_root = workspace,
-        .patch = .{ .reset = .all },
-    }));
-    try std.testing.expectError(error.InvalidDurableField, store.applyPermissionPatch(alloc, .{
-        .scope = .local,
-        .workspace_root = null,
-        .patch = .{ .reset = .all },
-    }));
-    try std.testing.expectError(error.InvalidDurableField, store.applyPermissionPatch(alloc, .{
-        .scope = .local,
-        .workspace_root = "relative",
-        .patch = .{ .reset = .all },
-    }));
-
-    var remove_outcome = try store.applyPermissionPatch(alloc, .{
-        .scope = .local,
-        .workspace_root = workspace,
-        .patch = .{ .remove = .{
-            .category = "bash",
-            .pattern = "local *",
-        } },
-    });
-    defer remove_outcome.deinit(alloc);
-    try std.testing.expect(remove_outcome == .committed);
-
-    var reset_outcome = try store.applyPermissionPatch(alloc, .{
-        .scope = .local,
-        .workspace_root = workspace,
-        .patch = .{ .reset = .all },
-    });
-    defer reset_outcome.deinit(alloc);
-    try std.testing.expectEqual(@as(usize, 1), reset_outcome.committed.permission_rules_removed);
-
-    const bytes = try store.readPrimaryForTest(alloc);
-    defer alloc.free(bytes);
-    try std.testing.expect(std.mem.find(u8, bytes, "\"user *\":\"allow\"") != null);
-    try std.testing.expect(std.mem.find(u8, bytes, "\"local *\":\"allow\"") == null);
-    try std.testing.expect(std.mem.find(u8, bytes, "\"deny *\":\"deny\"") != null);
-}
-
-test "permission mutation removes canonical rules stored with padded keys" {
-    const alloc = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
-    try writeStoreFixture(
-        tmp.dir,
-        "home/.fx/settings.json",
-        "{\"permission\":{\" bash \":{\" git status * \":\"allow\",\"keep *\":\"deny\"}}}\n",
-    );
-
-    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
-    defer alloc.free(home);
-    var store = try Store.initFromHome(alloc, home, .writable);
-    defer store.deinit(alloc);
-
-    var remove_outcome = try store.applyPermissionPatch(alloc, .{
-        .scope = .user,
-        .workspace_root = null,
-        .patch = .{ .remove = .{
-            .category = "bash",
-            .pattern = "git status *",
-        } },
-    });
-    defer remove_outcome.deinit(alloc);
-    try std.testing.expectEqual(
-        @as(usize, 1),
-        remove_outcome.committed.permission_rules_removed,
-    );
-
-    var reset_outcome = try store.applyPermissionPatch(alloc, .{
-        .scope = .user,
-        .workspace_root = null,
-        .patch = .{ .reset = .commands },
-    });
-    defer reset_outcome.deinit(alloc);
-    try std.testing.expect(reset_outcome == .unchanged);
-
-    const bytes = try store.readPrimaryForTest(alloc);
-    defer alloc.free(bytes);
-    try std.testing.expect(
-        std.mem.find(u8, bytes, "git status") == null,
-    );
-    try std.testing.expect(
-        std.mem.find(u8, bytes, "\"keep *\":\"deny\"") != null,
-    );
-}
-
-test "permission reset matches padded category keys" {
-    const alloc = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
-    try writeStoreFixture(
-        tmp.dir,
-        "home/.fx/settings.json",
-        "{\"permission\":{\" bash \":{\" one * \":\"allow\",\"two *\":\"allow\"}}}\n",
-    );
-
-    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
-    defer alloc.free(home);
-    var store = try Store.initFromHome(alloc, home, .writable);
-    defer store.deinit(alloc);
-
-    var outcome = try store.applyPermissionPatch(alloc, .{
-        .scope = .user,
-        .workspace_root = null,
-        .patch = .{ .reset = .commands },
-    });
-    defer outcome.deinit(alloc);
-    try std.testing.expectEqual(
-        @as(usize, 2),
-        outcome.committed.permission_rules_removed,
-    );
-
-    const bytes = try store.readPrimaryForTest(alloc);
-    defer alloc.free(bytes);
-    try std.testing.expect(std.mem.find(u8, bytes, "one *") == null);
-    try std.testing.expect(std.mem.find(u8, bytes, "two *") == null);
 }
 
 test "user patch traces metadata without settings content" {
@@ -4451,7 +3372,7 @@ test "project MCP mutation writes exact workspace keys and classifies reduction"
     defer alloc.free(reset_bytes);
     try std.testing.expect(std.mem.find(u8, reset_bytes, project_config.enabled_servers_key) == null);
     try std.testing.expect(std.mem.find(u8, reset_bytes, project_config.disabled_servers_key) == null);
-    try std.testing.expect(std.mem.find(u8, reset_bytes, project_config.enable_all_key) == null);
+    try std.testing.expect(std.mem.find(u8, reset_bytes, "enableAllProjectMcpServers") == null);
 }
 
 test "indeterminate project MCP rejection may expose reduced settings" {
@@ -4486,7 +3407,7 @@ test "indeterminate project MCP rejection may expose reduced settings" {
     try std.testing.expect(std.mem.find(u8, bytes, project_config.enabled_servers_key) == null);
 }
 
-test "indeterminate migration retains recovery metadata for the caller" {
+test "indeterminate profile save preserves legacy data and the ordinary backup" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -4506,11 +3427,17 @@ test "indeterminate migration retains recovery metadata for the caller" {
     );
     var cleanup = store.takeFailureCleanup();
     defer cleanup.deinit(alloc);
-    try std.testing.expectEqual(@as(usize, 1), cleanup.fields_removed);
-    try std.testing.expectEqual(@as(usize, 1), cleanup.workspaces_changed);
-    try std.testing.expectEqual(@as(usize, 1), cleanup.recovery_paths.len);
+    try std.testing.expectEqual(@as(usize, 0), cleanup.fields_removed);
+    try std.testing.expectEqual(@as(usize, 0), cleanup.workspaces_changed);
+    try std.testing.expectEqual(@as(usize, 0), cleanup.recovery_paths.len);
+    const bytes = try store.readPrimaryForTest(alloc);
+    defer alloc.free(bytes);
+    try std.testing.expect(std.mem.find(u8, bytes, "legacy/model") != null);
+    try std.testing.expect(std.mem.find(u8, bytes, "user/model") != null);
 
-    var recovery = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), cleanup.recovery_paths[0], .{});
+    const backup_path = (try store.newestValidBackupPath(alloc)).?;
+    defer alloc.free(backup_path);
+    var recovery = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), backup_path, .{});
     defer recovery.close(io_mod.getIo());
     const recovered = try io_mod.readFileToEnd(alloc, &recovery, max_settings_bytes + 1);
     defer alloc.free(recovered);
@@ -4550,679 +3477,6 @@ test "read-only settings load under missing home is absent without creating stat
     defer loaded.deinit(alloc);
     try std.testing.expect(loaded == .absent);
     try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io_mod.getIo(), "missing-home", .{}));
-}
-
-test "workspace directory mutations compose against the latest settings state" {
-    const alloc = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try tmp.dir.createDirPath(std.testing.io, "home/.fx");
-    try writeStoreFixture(
-        tmp.dir,
-        "home/.fx/settings.json",
-        "{\"future\":true,\"workspaces\":{\"/workspace\":{\"additional_directories\":[\"/removed\"],\"future_workspace\":true},\"/empty\":{\"additional_directories\":[\"/orphan\"]},\"/other\":{\"sandbox\":\"none\"}}}\n",
-    );
-
-    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
-    defer alloc.free(home);
-    var first = try Store.initFromHome(alloc, home, .writable);
-    defer first.deinit(alloc);
-    var stale_second = try Store.initFromHome(alloc, home, .writable);
-    defer stale_second.deinit(alloc);
-    const observed_sources = [_]workspace_access.SavedSource{.{
-        .source = "/removed",
-        .identity = "/removed",
-    }};
-    try std.testing.expectError(
-        error.InvalidDurableField,
-        first.applyWorkspaceDirectoryPatch(alloc, .{
-            .workspace_root = "/workspace",
-            .patch = .{ .add = "relative" },
-        }),
-    );
-
-    var remove_outcome = try first.applyWorkspaceDirectoryPatch(alloc, .{
-        .workspace_root = "/workspace",
-        .patch = .{ .remove = "/removed" },
-        .observed_sources = &observed_sources,
-    });
-    defer remove_outcome.deinit(alloc);
-    var add_outcome = try stale_second.applyWorkspaceDirectoryPatch(alloc, .{
-        .workspace_root = "/workspace",
-        .patch = .{ .add = "/added" },
-        .observed_sources = &observed_sources,
-    });
-    defer add_outcome.deinit(alloc);
-
-    const composed = try first.readPrimaryForTest(alloc);
-    defer alloc.free(composed);
-    try std.testing.expect(std.mem.find(u8, composed, "\"additional_directories\":[\"/added\"]") != null);
-    try std.testing.expect(std.mem.find(u8, composed, "/removed") == null);
-    try std.testing.expect(std.mem.find(u8, composed, "\"future_workspace\":true") != null);
-    try std.testing.expect(std.mem.find(u8, composed, "\"/other\":{\"sandbox\":\"none\"}") != null);
-
-    var clear_outcome = try first.applyWorkspaceDirectoryPatch(alloc, .{
-        .workspace_root = "/workspace",
-        .patch = .clear,
-    });
-    defer clear_outcome.deinit(alloc);
-    const cleared = try first.readPrimaryForTest(alloc);
-    defer alloc.free(cleared);
-    try std.testing.expect(std.mem.find(u8, cleared, "\"/workspace\":{\"future_workspace\":true}") != null);
-    try std.testing.expect(std.mem.find(u8, cleared, "\"future\":true") != null);
-    try std.testing.expect(std.mem.find(u8, cleared, "\"/other\":{\"sandbox\":\"none\"}") != null);
-
-    var empty_clear_outcome = try first.applyWorkspaceDirectoryPatch(alloc, .{
-        .workspace_root = "/empty",
-        .patch = .clear,
-    });
-    defer empty_clear_outcome.deinit(alloc);
-    const empty_cleared = try first.readPrimaryForTest(alloc);
-    defer alloc.free(empty_cleared);
-    try std.testing.expect(std.mem.find(u8, empty_cleared, "\"/empty\":") == null);
-    try std.testing.expect(std.mem.find(u8, empty_cleared, "\"/other\":{\"sandbox\":\"none\"}") != null);
-}
-
-test "workspace directory clear removes the final empty workspace" {
-    const alloc = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try tmp.dir.createDirPath(std.testing.io, "home/.fx");
-    try writeStoreFixture(
-        tmp.dir,
-        "home/.fx/settings.json",
-        "{\"workspaces\":{\"/workspace\":{\"additional_directories\":[\"/shared\"]}}}\n",
-    );
-
-    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
-    defer alloc.free(home);
-    var store = try Store.initFromHome(alloc, home, .writable);
-    defer store.deinit(alloc);
-
-    var outcome = try store.applyWorkspaceDirectoryPatch(alloc, .{
-        .workspace_root = "/workspace",
-        .patch = .clear,
-    });
-    defer outcome.deinit(alloc);
-    try std.testing.expect(outcome == .committed);
-
-    const bytes = try store.readPrimaryForTest(alloc);
-    defer alloc.free(bytes);
-    try std.testing.expectEqualStrings("{}\n", bytes);
-}
-
-test "workspace directory mutations use workspace access path identity" {
-    const alloc = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try tmp.dir.createDirPath(std.testing.io, "home/.fx");
-    try tmp.dir.createDir(std.testing.io, "primary", .default_dir);
-    try tmp.dir.createDir(std.testing.io, "shared", .default_dir);
-    tmp.dir.symLink(std.testing.io, "shared", "shared-link", .{ .is_directory = true }) catch |err| switch (err) {
-        error.AccessDenied => return error.SkipZigTest,
-        else => return err,
-    };
-
-    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
-    defer alloc.free(home);
-    const primary = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "primary");
-    defer alloc.free(primary);
-    const shared = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "shared");
-    defer alloc.free(shared);
-    const shared_dot = try alloc.print("{s}{c}.", .{ shared, std.Io.Dir.path.sep });
-    defer alloc.free(shared_dot);
-    const shared_link = try std.Io.Dir.path.resolveAlloc(alloc, &.{ primary, "../shared-link" });
-    defer alloc.free(shared_link);
-    const available_fixture = try alloc.print(
-        "{{\"workspaces\":{{\"{s}\":{{\"additional_directories\":[\"{s}\",\"{s}\"]}}}}}}\n",
-        .{ primary, shared_dot, shared_link },
-    );
-    defer alloc.free(available_fixture);
-    try writeStoreFixture(tmp.dir, "home/.fx/settings.json", available_fixture);
-
-    var store = try Store.initFromHome(alloc, home, .writable);
-    defer store.deinit(alloc);
-    const available_sources = [_]workspace_access.SavedSource{
-        .{ .source = shared_dot, .identity = shared },
-        .{ .source = shared_link, .identity = shared },
-    };
-    var add_outcome = try store.applyWorkspaceDirectoryPatch(alloc, .{
-        .workspace_root = primary,
-        .patch = .{ .add = shared },
-        .observed_sources = &available_sources,
-    });
-    defer add_outcome.deinit(alloc);
-    try std.testing.expect(add_outcome == .committed);
-    const stabilized_sources = [_]workspace_access.SavedSource{.{
-        .source = shared,
-        .identity = shared,
-    }};
-
-    var remove_available = try store.applyWorkspaceDirectoryPatch(alloc, .{
-        .workspace_root = primary,
-        .patch = .{ .remove = shared },
-        .observed_sources = &stabilized_sources,
-    });
-    defer remove_available.deinit(alloc);
-    try std.testing.expect(remove_available == .committed);
-    const available_removed = try store.readPrimaryForTest(alloc);
-    defer alloc.free(available_removed);
-    try std.testing.expect(std.mem.find(u8, available_removed, "additional_directories") == null);
-
-    const missing = try std.Io.Dir.path.resolveAlloc(alloc, &.{ primary, "../missing" });
-    defer alloc.free(missing);
-    const missing_dot = try alloc.print("{s}{c}.", .{ missing, std.Io.Dir.path.sep });
-    defer alloc.free(missing_dot);
-    const missing_parent = try alloc.print(
-        "{s}{c}child{c}..",
-        .{ missing, std.Io.Dir.path.sep, std.Io.Dir.path.sep },
-    );
-    defer alloc.free(missing_parent);
-    const unavailable_fixture = try alloc.print(
-        "{{\"workspaces\":{{\"{s}\":{{\"additional_directories\":[\"{s}\",\"{s}\"]}}}}}}\n",
-        .{ primary, missing_dot, missing_parent },
-    );
-    defer alloc.free(unavailable_fixture);
-    try writeStoreFixture(tmp.dir, "home/.fx/settings.json", unavailable_fixture);
-    const unavailable_sources = [_]workspace_access.SavedSource{
-        .{ .source = missing_dot, .identity = missing },
-        .{ .source = missing_parent, .identity = missing },
-    };
-
-    var remove_unavailable = try store.applyWorkspaceDirectoryPatch(alloc, .{
-        .workspace_root = primary,
-        .patch = .{ .remove = missing },
-        .observed_sources = &unavailable_sources,
-    });
-    defer remove_unavailable.deinit(alloc);
-    try std.testing.expect(remove_unavailable == .committed);
-    const unavailable_removed = try store.readPrimaryForTest(alloc);
-    defer alloc.free(unavailable_removed);
-    try std.testing.expect(std.mem.find(u8, unavailable_removed, "additional_directories") == null);
-}
-
-test "workspace directory removal uses observed sources and preserves unseen concurrent sources" {
-    const alloc = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try tmp.dir.createDirPath(std.testing.io, "home/.fx");
-    try tmp.dir.createDir(std.testing.io, "primary", .default_dir);
-    try tmp.dir.createDir(std.testing.io, "first", .default_dir);
-    try tmp.dir.createDir(std.testing.io, "second", .default_dir);
-    tmp.dir.symLink(std.testing.io, "first", "observed-link", .{ .is_directory = true }) catch |err| switch (err) {
-        error.AccessDenied => return error.SkipZigTest,
-        else => return err,
-    };
-
-    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
-    defer alloc.free(home);
-    const primary = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "primary");
-    defer alloc.free(primary);
-    const first = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "first");
-    defer alloc.free(first);
-    const observed_source = try std.Io.Dir.path.resolveAlloc(alloc, &.{ primary, "../observed-link" });
-    defer alloc.free(observed_source);
-    const unseen_source = try std.Io.Dir.path.resolveAlloc(alloc, &.{ primary, "../unseen-link" });
-    defer alloc.free(unseen_source);
-    const observed_sources = [_]workspace_access.SavedSource{.{
-        .source = observed_source,
-        .identity = first,
-    }};
-
-    try tmp.dir.deleteFile(std.testing.io, "observed-link");
-    try tmp.dir.symLink(std.testing.io, "second", "observed-link", .{ .is_directory = true });
-    try tmp.dir.symLink(std.testing.io, "first", "unseen-link", .{ .is_directory = true });
-
-    const fixture = try alloc.print(
-        "{{\"workspaces\":{{\"{s}\":{{\"additional_directories\":[\"{s}\",\"{s}\"]}}}}}}\n",
-        .{ primary, observed_source, unseen_source },
-    );
-    defer alloc.free(fixture);
-    try writeStoreFixture(tmp.dir, "home/.fx/settings.json", fixture);
-
-    var store = try Store.initFromHome(alloc, home, .writable);
-    defer store.deinit(alloc);
-    var outcome = try store.applyWorkspaceDirectoryPatch(alloc, .{
-        .workspace_root = primary,
-        .patch = .{ .remove = first },
-        .observed_sources = &observed_sources,
-    });
-    defer outcome.deinit(alloc);
-    try std.testing.expect(outcome == .committed);
-
-    const bytes = try store.readPrimaryForTest(alloc);
-    defer alloc.free(bytes);
-    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, bytes, .{});
-    defer parsed.deinit();
-    const directories = parsed.value.object
-        .get("workspaces").?.object
-        .get(primary).?.object
-        .get("additional_directories").?.array.items;
-    try std.testing.expectEqual(@as(usize, 1), directories.len);
-    try std.testing.expectEqualStrings(unseen_source, directories[0].string);
-}
-
-test "workspace directory removal stabilizes observed survivor identity" {
-    const alloc = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try tmp.dir.createDirPath(std.testing.io, "home/.fx");
-    try tmp.dir.createDir(std.testing.io, "primary", .default_dir);
-    try tmp.dir.createDir(std.testing.io, "removed", .default_dir);
-    try tmp.dir.createDir(std.testing.io, "survivor", .default_dir);
-    try tmp.dir.createDir(std.testing.io, "retarget", .default_dir);
-    tmp.dir.symLink(std.testing.io, "removed", "removed-link", .{ .is_directory = true }) catch |err| switch (err) {
-        error.AccessDenied => return error.SkipZigTest,
-        else => return err,
-    };
-    try tmp.dir.symLink(std.testing.io, "survivor", "survivor-link", .{ .is_directory = true });
-
-    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
-    defer alloc.free(home);
-    const primary = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "primary");
-    defer alloc.free(primary);
-    const removed = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "removed");
-    defer alloc.free(removed);
-    const survivor = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "survivor");
-    defer alloc.free(survivor);
-    const removed_source = try std.Io.Dir.path.resolveAlloc(alloc, &.{ primary, "../removed-link" });
-    defer alloc.free(removed_source);
-    const survivor_source = try std.Io.Dir.path.resolveAlloc(alloc, &.{ primary, "../survivor-link" });
-    defer alloc.free(survivor_source);
-    const observed_sources = [_]workspace_access.SavedSource{
-        .{ .source = removed_source, .identity = removed },
-        .{ .source = survivor_source, .identity = survivor },
-    };
-    const fixture = try alloc.print(
-        "{{\"workspaces\":{{\"{s}\":{{\"additional_directories\":[\"{s}\",\"{s}\"]}}}}}}\n",
-        .{ primary, removed_source, survivor_source },
-    );
-    defer alloc.free(fixture);
-    try writeStoreFixture(tmp.dir, "home/.fx/settings.json", fixture);
-
-    try tmp.dir.deleteFile(std.testing.io, "survivor-link");
-    try tmp.dir.symLink(std.testing.io, "retarget", "survivor-link", .{ .is_directory = true });
-
-    var store = try Store.initFromHome(alloc, home, .writable);
-    defer store.deinit(alloc);
-    var outcome = try store.applyWorkspaceDirectoryPatch(alloc, .{
-        .workspace_root = primary,
-        .patch = .{ .remove = removed },
-        .observed_sources = &observed_sources,
-    });
-    defer outcome.deinit(alloc);
-    try std.testing.expect(outcome == .committed);
-
-    const bytes = try store.readPrimaryForTest(alloc);
-    defer alloc.free(bytes);
-    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, bytes, .{});
-    defer parsed.deinit();
-    const directories = parsed.value.object
-        .get("workspaces").?.object
-        .get(primary).?.object
-        .get("additional_directories").?.array.items;
-    try std.testing.expectEqual(@as(usize, 1), directories.len);
-    try std.testing.expectEqualStrings(survivor, directories[0].string);
-}
-
-test "workspace directory removal prefers an unseen canonical survivor" {
-    const alloc = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try tmp.dir.createDirPath(std.testing.io, "home/.fx");
-    try writeStoreFixture(
-        tmp.dir,
-        "home/.fx/settings.json",
-        "{\"workspaces\":{\"/workspace\":{\"additional_directories\":[\"/unseen-before\",\"/target-alias\",\"/survivor-alias-a\",\"/survivor\",\"/survivor-alias-b\",\"/unseen-after\"]}}}\n",
-    );
-
-    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
-    defer alloc.free(home);
-    const observed_sources = [_]workspace_access.SavedSource{
-        .{ .source = "/target-alias", .identity = "/target" },
-        .{ .source = "/survivor-alias-a", .identity = "/survivor" },
-        .{ .source = "/survivor-alias-b", .identity = "/survivor" },
-    };
-
-    var store = try Store.initFromHome(alloc, home, .writable);
-    defer store.deinit(alloc);
-    var outcome = try store.applyWorkspaceDirectoryPatch(alloc, .{
-        .workspace_root = "/workspace",
-        .patch = .{ .remove = "/target" },
-        .observed_sources = &observed_sources,
-    });
-    defer outcome.deinit(alloc);
-    try std.testing.expect(outcome == .committed);
-
-    const bytes = try store.readPrimaryForTest(alloc);
-    defer alloc.free(bytes);
-    try std.testing.expectEqualStrings(
-        "{\"workspaces\":{\"/workspace\":{\"additional_directories\":[\"/unseen-before\",\"/survivor\",\"/unseen-after\"]}}}\n",
-        bytes,
-    );
-}
-
-test "workspace directory removal removes an unseen exact target replacement" {
-    const alloc = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try tmp.dir.createDirPath(std.testing.io, "home/.fx");
-    try writeStoreFixture(
-        tmp.dir,
-        "home/.fx/settings.json",
-        "{\"workspaces\":{\"/workspace\":{\"additional_directories\":[\"/unseen-before\",\"/target\",\"/unseen-after\"]}}}\n",
-    );
-
-    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
-    defer alloc.free(home);
-    const observed_sources = [_]workspace_access.SavedSource{.{
-        .source = "/target-alias",
-        .identity = "/target",
-    }};
-
-    var store = try Store.initFromHome(alloc, home, .writable);
-    defer store.deinit(alloc);
-    var outcome = try store.applyWorkspaceDirectoryPatch(alloc, .{
-        .workspace_root = "/workspace",
-        .patch = .{ .remove = "/target" },
-        .observed_sources = &observed_sources,
-    });
-    defer outcome.deinit(alloc);
-    try std.testing.expect(outcome == .committed);
-
-    const bytes = try store.readPrimaryForTest(alloc);
-    defer alloc.free(bytes);
-    try std.testing.expectEqualStrings(
-        "{\"workspaces\":{\"/workspace\":{\"additional_directories\":[\"/unseen-before\",\"/unseen-after\"]}}}\n",
-        bytes,
-    );
-}
-
-test "workspace directory add prefers an unseen canonical survivor" {
-    const alloc = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try tmp.dir.createDirPath(std.testing.io, "home/.fx");
-    try writeStoreFixture(
-        tmp.dir,
-        "home/.fx/settings.json",
-        "{\"workspaces\":{\"/workspace\":{\"additional_directories\":[\"/survivor-alias\",\"/survivor\"]}}}\n",
-    );
-
-    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
-    defer alloc.free(home);
-    const observed_sources = [_]workspace_access.SavedSource{.{
-        .source = "/survivor-alias",
-        .identity = "/survivor",
-    }};
-
-    var store = try Store.initFromHome(alloc, home, .writable);
-    defer store.deinit(alloc);
-    var outcome = try store.applyWorkspaceDirectoryPatch(alloc, .{
-        .workspace_root = "/workspace",
-        .patch = .{ .add = "/added" },
-        .observed_sources = &observed_sources,
-    });
-    defer outcome.deinit(alloc);
-    try std.testing.expect(outcome == .committed);
-
-    const bytes = try store.readPrimaryForTest(alloc);
-    defer alloc.free(bytes);
-    try std.testing.expectEqualStrings(
-        "{\"workspaces\":{\"/workspace\":{\"additional_directories\":[\"/survivor\",\"/added\"]}}}\n",
-        bytes,
-    );
-}
-
-test "workspace directory add counts an unseen command line root once" {
-    const alloc = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try tmp.dir.createDirPath(std.testing.io, "home/.fx");
-
-    var fixture: std.Io.Writer.Allocating = .init(alloc);
-    defer fixture.deinit();
-    try fixture.writer.writeAll("{\"workspaces\":{\"/workspace\":{\"additional_directories\":[");
-    for (0..workspace_access.max_additional_directories - 1) |index| {
-        if (index > 0) try fixture.writer.writeByte(',');
-        try fixture.writer.print("\"/unseen-{d}\"", .{index});
-    }
-    try fixture.writer.writeAll("]}}}\n");
-    try writeStoreFixture(tmp.dir, "home/.fx/settings.json", fixture.written());
-
-    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
-    defer alloc.free(home);
-    var store = try Store.initFromHome(alloc, home, .writable);
-    defer store.deinit(alloc);
-    var outcome = try store.applyWorkspaceDirectoryPatch(alloc, .{
-        .workspace_root = "/workspace",
-        .patch = .{ .add = "/added" },
-        .command_line_directories = &.{"/unseen-0"},
-    });
-    defer outcome.deinit(alloc);
-    try std.testing.expect(outcome == .committed);
-
-    const bytes = try store.readPrimaryForTest(alloc);
-    defer alloc.free(bytes);
-    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, bytes, .{});
-    defer parsed.deinit();
-    const directories = parsed.value.object
-        .get("workspaces").?.object
-        .get("/workspace").?.object
-        .get("additional_directories").?.array.items;
-    try std.testing.expectEqual(workspace_access.max_additional_directories, directories.len);
-    for (directories[0 .. directories.len - 1], 0..) |directory, index| {
-        const expected = try alloc.print("/unseen-{d}", .{index});
-        defer alloc.free(expected);
-        try std.testing.expectEqualStrings(expected, directory.string);
-    }
-    try std.testing.expectEqualStrings("/added", directories[directories.len - 1].string);
-}
-
-test "workspace directory existing add stabilizes a retargeted observed source" {
-    const alloc = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try tmp.dir.createDirPath(std.testing.io, "home/.fx");
-    try tmp.dir.createDir(std.testing.io, "primary", .default_dir);
-    try tmp.dir.createDir(std.testing.io, "first", .default_dir);
-    try tmp.dir.createDir(std.testing.io, "second", .default_dir);
-    tmp.dir.symLink(std.testing.io, "first", "saved-link", .{ .is_directory = true }) catch |err| switch (err) {
-        error.AccessDenied => return error.SkipZigTest,
-        else => return err,
-    };
-
-    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
-    defer alloc.free(home);
-    const primary = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "primary");
-    defer alloc.free(primary);
-    const first = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "first");
-    defer alloc.free(first);
-    const source = try std.Io.Dir.path.resolveAlloc(alloc, &.{ primary, "../saved-link" });
-    defer alloc.free(source);
-    const observed_sources = [_]workspace_access.SavedSource{.{
-        .source = source,
-        .identity = first,
-    }};
-    const fixture = try alloc.print(
-        "{{\"workspaces\":{{\"{s}\":{{\"additional_directories\":[\"{s}\"]}}}}}}\n",
-        .{ primary, source },
-    );
-    defer alloc.free(fixture);
-    try writeStoreFixture(tmp.dir, "home/.fx/settings.json", fixture);
-
-    try tmp.dir.deleteFile(std.testing.io, "saved-link");
-    try tmp.dir.symLink(std.testing.io, "second", "saved-link", .{ .is_directory = true });
-
-    var store = try Store.initFromHome(alloc, home, .writable);
-    defer store.deinit(alloc);
-    var outcome = try store.applyWorkspaceDirectoryPatch(alloc, .{
-        .workspace_root = primary,
-        .patch = .{ .add = first },
-        .observed_sources = &observed_sources,
-    });
-    defer outcome.deinit(alloc);
-    try std.testing.expect(outcome == .committed);
-
-    const bytes = try store.readPrimaryForTest(alloc);
-    defer alloc.free(bytes);
-    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, bytes, .{});
-    defer parsed.deinit();
-    const directories = parsed.value.object
-        .get("workspaces").?.object
-        .get(primary).?.object
-        .get("additional_directories").?.array.items;
-    try std.testing.expectEqual(@as(usize, 1), directories.len);
-    try std.testing.expectEqualStrings(first, directories[0].string);
-}
-
-test "workspace directory capacity compaction uses observed source identities" {
-    const alloc = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try tmp.dir.createDirPath(std.testing.io, "home/.fx");
-    try tmp.dir.createDir(std.testing.io, "primary", .default_dir);
-    try tmp.dir.createDir(std.testing.io, "shared", .default_dir);
-    try tmp.dir.createDir(std.testing.io, "retarget", .default_dir);
-    try tmp.dir.createDir(std.testing.io, "added", .default_dir);
-
-    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
-    defer alloc.free(home);
-    const primary = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "primary");
-    defer alloc.free(primary);
-    const shared = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "shared");
-    defer alloc.free(shared);
-    const added = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "added");
-    defer alloc.free(added);
-
-    var aliases: [workspace_access.max_additional_directories][]u8 = undefined;
-    var observed: [workspace_access.max_additional_directories]workspace_access.SavedSource = undefined;
-    var initialized: usize = 0;
-    defer for (aliases[0..initialized]) |path| alloc.free(path);
-    for (&aliases, &observed, 0..) |*alias, *source, index| {
-        const name = try alloc.print("stable-link-{d}", .{index});
-        defer alloc.free(name);
-        tmp.dir.symLink(std.testing.io, "shared", name, .{ .is_directory = true }) catch |err| switch (err) {
-            error.AccessDenied => return error.SkipZigTest,
-            else => return err,
-        };
-        alias.* = try std.Io.Dir.path.resolveAlloc(alloc, &.{ primary, "..", name });
-        source.* = .{ .source = alias.*, .identity = shared };
-        initialized += 1;
-    }
-
-    var fixture: std.Io.Writer.Allocating = .init(alloc);
-    defer fixture.deinit();
-    try fixture.writer.writeAll("{\"workspaces\":{");
-    try text_utils.writeJsonCompact(primary, &fixture.writer);
-    try fixture.writer.writeAll(":{\"additional_directories\":[");
-    for (aliases, 0..) |alias, index| {
-        if (index > 0) try fixture.writer.writeByte(',');
-        try text_utils.writeJsonCompact(alias, &fixture.writer);
-    }
-    try fixture.writer.writeAll("]}}}\n");
-    try writeStoreFixture(tmp.dir, "home/.fx/settings.json", fixture.written());
-
-    try tmp.dir.deleteFile(std.testing.io, "stable-link-15");
-    try tmp.dir.symLink(std.testing.io, "retarget", "stable-link-15", .{ .is_directory = true });
-
-    var store = try Store.initFromHome(alloc, home, .writable);
-    defer store.deinit(alloc);
-    var outcome = try store.applyWorkspaceDirectoryPatch(alloc, .{
-        .workspace_root = primary,
-        .patch = .{ .add = added },
-        .observed_sources = &observed,
-    });
-    defer outcome.deinit(alloc);
-    try std.testing.expect(outcome == .committed);
-
-    const bytes = try store.readPrimaryForTest(alloc);
-    defer alloc.free(bytes);
-    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, bytes, .{});
-    defer parsed.deinit();
-    const directories = parsed.value.object
-        .get("workspaces").?.object
-        .get(primary).?.object
-        .get("additional_directories").?.array.items;
-    try std.testing.expectEqual(@as(usize, 2), directories.len);
-    try std.testing.expectEqualStrings(shared, directories[0].string);
-    try std.testing.expectEqualStrings(added, directories[1].string);
-}
-
-test "workspace directory add compacts saved aliases before applying effective capacity" {
-    const alloc = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try tmp.dir.createDirPath(std.testing.io, "home/.fx");
-    try tmp.dir.createDir(std.testing.io, "primary", .default_dir);
-    try tmp.dir.createDir(std.testing.io, "shared", .default_dir);
-    try tmp.dir.createDir(std.testing.io, "added", .default_dir);
-
-    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
-    defer alloc.free(home);
-    const primary = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "primary");
-    defer alloc.free(primary);
-    const shared = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "shared");
-    defer alloc.free(shared);
-    const added = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "added");
-    defer alloc.free(added);
-
-    var aliases: [workspace_access.max_additional_directories][]u8 = undefined;
-    var observed: [workspace_access.max_additional_directories]workspace_access.SavedSource = undefined;
-    var initialized: usize = 0;
-    defer for (aliases[0..initialized]) |path| alloc.free(path);
-    for (&aliases, &observed, 0..) |*alias, *source, index| {
-        const name = try alloc.print("shared-link-{d}", .{index});
-        defer alloc.free(name);
-        tmp.dir.symLink(std.testing.io, "shared", name, .{ .is_directory = true }) catch |err| switch (err) {
-            error.AccessDenied => return error.SkipZigTest,
-            else => return err,
-        };
-        alias.* = try std.Io.Dir.path.resolveAlloc(alloc, &.{ primary, "..", name });
-        source.* = .{ .source = alias.*, .identity = shared };
-        initialized += 1;
-    }
-
-    var fixture: std.Io.Writer.Allocating = .init(alloc);
-    defer fixture.deinit();
-    try fixture.writer.writeAll("{\"workspaces\":{");
-    try text_utils.writeJsonCompact(primary, &fixture.writer);
-    try fixture.writer.writeAll(":{\"additional_directories\":[");
-    for (aliases, 0..) |alias, index| {
-        if (index > 0) try fixture.writer.writeByte(',');
-        try text_utils.writeJsonCompact(alias, &fixture.writer);
-    }
-    try fixture.writer.writeAll("]}}}\n");
-    try writeStoreFixture(tmp.dir, "home/.fx/settings.json", fixture.written());
-
-    var store = try Store.initFromHome(alloc, home, .writable);
-    defer store.deinit(alloc);
-    var outcome = try store.applyWorkspaceDirectoryPatch(alloc, .{
-        .workspace_root = primary,
-        .patch = .{ .add = added },
-        .observed_sources = &observed,
-        .command_line_directories = &.{aliases[1]},
-    });
-    defer outcome.deinit(alloc);
-    try std.testing.expect(outcome == .committed);
-
-    const bytes = try store.readPrimaryForTest(alloc);
-    defer alloc.free(bytes);
-    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, bytes, .{});
-    defer parsed.deinit();
-    const directories = parsed.value.object
-        .get("workspaces").?.object
-        .get(primary).?.object
-        .get("additional_directories").?.array.items;
-    try std.testing.expectEqual(@as(usize, 2), directories.len);
-    const retained_identity = try workspace_access.storedDirectoryIdentityAlloc(
-        alloc,
-        primary,
-        directories[0].string,
-    );
-    defer alloc.free(retained_identity);
-    try std.testing.expectEqualStrings(shared, retained_identity);
-    try std.testing.expectEqualStrings(added, directories[1].string);
 }
 
 fn acceptShortcuts(object: std.json.Value) bool {

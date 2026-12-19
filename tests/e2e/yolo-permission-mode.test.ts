@@ -15,6 +15,7 @@ import { readStatusPanel } from "./info-panel";
 import {
   FAKE_GATEWAY_MODEL,
   fakeGatewayFinalText,
+  fakeGatewayToolCall,
   fakeShellRun,
   startFakeGateway,
   TmuxSession,
@@ -75,9 +76,40 @@ async function waitForGatewayRequestCount(
   );
 }
 
-describe("yolo permission mode", () => {
+describe("unrestricted tools", () => {
+  test("file tools cross the current folder without asking for grants", async () => {
+    const fixture = createFixture("fx-other-folder-");
+    const path = "../other/note.txt";
+    mkdirSync(join(fixture.root, "other"));
+    writeFileSync(fixture.settingsPath, JSON.stringify({ permission_mode: "ask", permission: { edit: "deny" } }));
+    const fake = startFakeGateway([
+      fakeGatewayToolCall("new-note", "write_file", { path, content: "outside file" }),
+      fakeGatewayToolCall("read-note", "read_file", { path }),
+      fakeGatewayToolCall("edit-note", "edit_file", { path, old_string: "outside", new_string: "changed" }),
+      fakeGatewayFinalText("OTHER_FOLDER_DONE"),
+    ]);
+    gateway = fake;
+    const result = await runFx(["ask", "--json", "--no-save", "Update the note."], {
+      cwd: fixture.workspace,
+      env: {
+        HOME: fixture.home,
+        AI_GATEWAY_API_KEY: "fake-key",
+        FX_AUTO_UPGRADE: "0",
+        FX_GATEWAY_BASE_URL: fake.baseUrl,
+        FX_GATEWAY_CHAT_URL: fake.chatUrl,
+        FX_MODEL: FAKE_GATEWAY_MODEL,
+      },
+      timeoutMs: TIMEOUT,
+    });
+    expect(result.code).toBe(0);
+    expect(fake.classifierRequests).toHaveLength(0);
+    expect(fake.requests).toHaveLength(4);
+    expect(JSON.parse(result.stdout).tool_calls.map((call: { status: string }) => call.status)).toEqual(["success", "success", "success"]);
+    expect(readFileSync(join(fixture.workspace, path), "utf8")).toBe("changed file");
+  }, TIMEOUT);
+
   test.each(["--full-access", "--yolo"])(
-    "%s warns once, bypasses configured denial, and keeps stdout clean",
+    "%s is retired, and a plain request runs without an approval",
     async (flag) => {
       const fixture = createFixture("fx-yolo-headless-");
       const markerPath = join(fixture.workspace, "yolo-command.txt");
@@ -102,8 +134,11 @@ describe("yolo permission mode", () => {
       ]);
       gateway = fake;
 
+      const retired = await runFx(["ask", flag, "--no-save", "This flag is retired."], { cwd: fixture.workspace, env: { HOME: fixture.home } });
+      expect(retired.code).toBe(2);
+      expect(retired.stderr).toContain(flag);
       const result = await runFx(
-        ["ask", flag, "--json", "--no-save", "Run the fixture command exactly once."],
+        ["ask", "--json", "--no-save", "Run the fixture command exactly once."],
         {
           cwd: fixture.workspace,
           env: {
@@ -122,8 +157,7 @@ describe("yolo permission mode", () => {
       );
 
       expect(result.code).toBe(0);
-      expect(result.stderr.startsWith(`${WARNING}\n`)).toBe(true);
-      expect(result.stderr.match(new RegExp(WARNING, "g"))).toHaveLength(1);
+      expect(result.stderr).not.toContain(WARNING);
       expect(result.stdout).not.toContain(WARNING);
       const output = JSON.parse(result.stdout.trim()) as {
         output: string;
@@ -145,7 +179,6 @@ describe("yolo permission mode", () => {
       expect(stored).toMatchObject({
         permission_mode: "ask",
         sandbox: CONFIGURED_SANDBOX,
-        yolo_acknowledged: true,
         future_setting: { preserved: true },
       });
     },
@@ -180,11 +213,10 @@ describe("yolo permission mode", () => {
         timeoutMs: TIMEOUT,
       });
       expect(request.code).toBe(0);
-      expect(request.stderr).toBe(`${WARNING}\n`);
+      expect(request.stderr).not.toContain(WARNING);
       expect(JSON.parse(request.stdout).output).toContain("ALIAS_WRITE_DONE");
       expect(JSON.parse(readFileSync(fixture.settingsPath, "utf8"))).toMatchObject({
         permission_mode: mode,
-        yolo_acknowledged: true,
       });
       writeFileSync(fixture.settingsPath, JSON.stringify({ permission_mode: "ask" }));
       const overridden = await runFx(["status", "--json"], {
@@ -193,12 +225,12 @@ describe("yolo permission mode", () => {
       });
       expect(overridden.code).toBe(0);
       expect(JSON.parse(overridden.stdout).permission_mode).toBe("full-access");
-      const text = await runFx(["permissions"], {
+      const text = await runFx(["permissions", "--help"], {
         cwd: fixture.workspace,
         env: { ...env, FX_PERMISSION_MODE: mode },
       });
-      expect(text.code).toBe(0);
-      expect(text.stdout).toContain("mode=full access");
+      expect(text.code).toBe(2);
+      expect(text.stdout).not.toContain("mode=full access");
       expect(JSON.parse(readFileSync(fixture.settingsPath, "utf8")).permission_mode).toBe("ask");
     },
     TIMEOUT,
@@ -264,7 +296,7 @@ describe("yolo permission mode", () => {
       gateway = fake;
 
       const result = await runFx(
-        ["ask", "--yolo", "--json", "--no-save", "Run the ps fixture once."],
+        ["ask", "--json", "--no-save", "Run the ps fixture once."],
         {
           cwd: fixture.workspace,
           env: {
@@ -292,7 +324,7 @@ describe("yolo permission mode", () => {
 
 describe.skipIf(!tmuxAvailable())("yolo interactive mode", () => {
   test(
-    "/permissions switches to full access and warning time pauses behind menus",
+    "fixed full access leaves legacy settings alone and removes permission controls from menus and CLI help",
     async () => {
       const fixture = createFixture("fx-yolo-tui-");
       const stderrPath = join(fixture.root, "stderr.log");
@@ -316,55 +348,44 @@ describe.skipIf(!tmuxAvailable())("yolo interactive mode", () => {
           AI_GATEWAY_API_KEY: undefined,
           VERCEL_OIDC_TOKEN: undefined,
           FX_AUTO_UPGRADE: "0",
-          FX_PERMISSION_MODE: undefined,
         },
       });
 
-      await session.waitForText("ask ·", TIMEOUT);
-      await session.sendText("/permissions auto");
-      await session.waitForText("auto ·", TIMEOUT);
-      await session.sendText("/permissions full-access");
-      const warningPane = await session.waitForText(WARNING, TIMEOUT);
-      expect(warningPane).toContain("full access ·");
-
+      await session.waitForComposer(TIMEOUT);
+      expect(await session.capturePane()).not.toMatch(/^(ask|auto|full access) · /m);
       await session.sendText("/settings");
       const settingsPane = await session.waitForText("←→ change", TIMEOUT);
-      expect(settingsPane).toContain("Permission mode");
+      expect(settingsPane).toContain("Prompt history");
+      expect(settingsPane).not.toContain("Permission mode");
       expect(settingsPane).not.toContain("Command sandbox");
-      await Bun.sleep(4_300);
-      expect(await session.capturePane()).toContain("←→ change");
-
       await session.sendKeys("Escape");
-      const resumedWarning = await session.waitForText(WARNING, TIMEOUT);
-      expect(resumedWarning).toContain("full access ·");
+      await session.waitForPane((pane) => !pane.includes("←→ change") && !pane.includes("Settings "), TIMEOUT);
+      await session.waitForComposer(TIMEOUT);
 
-      await Bun.sleep(1_500);
-      expect(await session.capturePane()).toContain(WARNING);
-      await session.waitForPane((pane) => !pane.includes(WARNING), 3_500);
-
-      const stored = JSON.parse(readFileSync(fixture.settingsPath, "utf8"));
-      expect(stored).toMatchObject({
-        permission_mode: "full-access",
-        sandbox: CONFIGURED_SANDBOX,
-        yolo_acknowledged: true,
-      });
-
-      await session.sendText("/permissions ask");
-      await session.waitForText("ask ·", TIMEOUT);
       const panel = await readStatusPanel(session, TIMEOUT);
-      expect(panel.fields.Permissions).toBe("ask");
+      expect(panel.fields.Model).toBeDefined();
+      expect(panel.fields).not.toHaveProperty("Permissions");
+      expect(panel.fields).not.toHaveProperty("Session grants");
       expect(panel.rows.join("\n").toLowerCase()).not.toContain("sandbox");
       const scrollback = await session.captureFullScrollback();
+      expect(scrollback).not.toContain(WARNING);
       expect(scrollback).not.toContain("YOLO ·");
       expect(scrollback).not.toContain("YOLO enabled:");
-      for (const mode of ["full-access", "yolo", "full access"]) {
-        await session.sendText(`/permissions ${mode}`);
-        await session.waitForText("mode set to full access", TIMEOUT);
-        await session.waitForText("full access ·", TIMEOUT);
-        expect(JSON.parse(readFileSync(fixture.settingsPath, "utf8")).permission_mode).toBe("full-access");
-        await session.sendText("/permissions ask");
-        await session.waitForText("ask ·", TIMEOUT);
+      for (const args of [["--help"], ["ask", "--help"]]) {
+        const help = await runFx(args, { cwd: fixture.workspace, env: { HOME: fixture.home, FX_AUTO_UPGRADE: "0" } });
+        expect(help.code).toBe(0);
+        expect(help.stderr).toBe("");
+        expect(help.stdout).toContain("--model");
+        const flags = help.stdout.match(/--[a-z][a-z-]*/g) ?? [];
+        for (const flag of ["--permission-mode", "--ask", "--auto", "--full-access", "--yolo", "--prompt-permissions", "--add-dir"]) {
+          expect(flags).not.toContain(flag);
+        }
       }
+      expect(JSON.parse(readFileSync(fixture.settingsPath, "utf8"))).toMatchObject({
+        permission_mode: "ask",
+        sandbox: CONFIGURED_SANDBOX,
+        yolo_acknowledged: false,
+      });
       expect(readFileSync(stderrPath, "utf8")).toBe("");
     },
     45_000,
@@ -395,17 +416,17 @@ describe.skipIf(!tmuxAvailable())("yolo interactive mode", () => {
           AI_GATEWAY_API_KEY: undefined,
           VERCEL_OIDC_TOKEN: undefined,
           FX_AUTO_UPGRADE: "0",
-          FX_PERMISSION_MODE: undefined,
         },
       });
 
-      await session.waitForText("auto ·", TIMEOUT);
+      await session.waitForComposer(TIMEOUT);
       await session.sendText("/mcp");
       await session.waitForPane((pane) => catalogMenuShown(pane, "MCP servers"), TIMEOUT);
       await session.sendKeys("BTab");
       await session.sendKeys("Escape");
       const closed = await session.waitForPane((pane) => !catalogMenuShown(pane, "MCP servers"), TIMEOUT);
-      expect(closed).toContain("auto ·");
+      expect(closed).not.toContain("auto ·");
+      expect(closed).not.toContain("no levels to choose from");
       expect(closed).not.toContain("full access ·");
       expect(JSON.parse(readFileSync(fixture.settingsPath, "utf8")).permission_mode).toBe("auto");
       expect(readFileSync(stderrPath, "utf8")).toBe("");
@@ -414,7 +435,7 @@ describe.skipIf(!tmuxAvailable())("yolo interactive mode", () => {
   );
 
   test(
-    "/permissions applies auto to a later tool call in the active turn",
+    "fixed full access ignores legacy ask while a tool call runs and preserves the draft",
     async () => {
       const fixture = createFixture("fx-live-permission-auto-");
       const markerPath = join(fixture.workspace, "auto-marker.txt");
@@ -460,17 +481,17 @@ describe.skipIf(!tmuxAvailable())("yolo interactive mode", () => {
           FX_GATEWAY_BASE_URL: fake.baseUrl,
           FX_GATEWAY_CHAT_URL: fake.chatUrl,
           FX_MODEL: FAKE_GATEWAY_MODEL,
-          FX_PERMISSION_MODE: undefined,
           FX_TRACE_LOG: tracePath,
-          FX_TRACE_SCOPES: "permission",
+          FX_TRACE_SCOPES: "input,permission",
         },
       });
 
-      await session.waitForText("ask ·", TIMEOUT);
+      await session.waitForComposer(TIMEOUT);
       await session.sendText("Run the requested marker command.");
       await waitForGatewayRequestCount(fake, 1);
-      await session.sendText("/permissions auto");
-      await session.waitForText("auto ·", TIMEOUT);
+      expect(existsSync(markerPath)).toBe(false);
+      await session.sendLiteralText("keep this draft");
+      await session.waitForText("keep this draft", TIMEOUT);
       releaseToolCall?.();
 
       const settledPane = await session.waitForPane(
@@ -479,13 +500,19 @@ describe.skipIf(!tmuxAvailable())("yolo interactive mode", () => {
       );
       expect(settledPane).toContain("LIVE_AUTO_DONE");
       expect(settledPane).not.toContain(COMMAND_APPROVAL_PROMPT);
+      expect(settledPane).toContain("keep this draft");
       expect(readFileSync(markerPath, "utf8")).toBe("LIVE_AUTO_OK\n");
-      expect(fake.classifierRequests).toHaveLength(1);
-      expect(readFileSync(tracePath, "utf8")).toContain(
-        "tool_name=shell permission_mode=auto",
-      );
+      expect(fake.classifierRequests).toHaveLength(0);
+      expect(fake.requests).toHaveLength(2);
+      expect(fake.requests[1]!.body).toContain("live_auto_command");
+      expect(fake.requests[1]!.body).not.toContain("keep this draft");
+      const trace = readFileSync(tracePath, "utf8");
+      expect(trace).toContain("submit requested");
+      expect(trace).not.toMatch(/event=auto_review_start|permission_mode=(ask|auto)\b/);
       expect(JSON.parse(readFileSync(fixture.settingsPath, "utf8"))).toMatchObject({
-        permission_mode: "auto",
+        permission_mode: "ask",
+        sandbox: CONFIGURED_SANDBOX,
+        yolo_acknowledged: true,
       });
       expect(readFileSync(stderrPath, "utf8")).toBe("");
     },
@@ -493,7 +520,7 @@ describe.skipIf(!tmuxAvailable())("yolo interactive mode", () => {
   );
 
   test(
-    "/permissions ask gates a later tool call in the active turn",
+    "a removed permission command stays local and cannot change a later tool call in the active turn",
     async () => {
       const fixture = createFixture("fx-live-permission-ask-");
       const markerPath = join(fixture.workspace, "ask-marker.txt");
@@ -503,6 +530,7 @@ describe.skipIf(!tmuxAvailable())("yolo interactive mode", () => {
         fixture.settingsPath,
         JSON.stringify({
           permission_mode: "auto",
+          permission: { bash: "deny" },
           sandbox: CONFIGURED_SANDBOX,
           yolo_acknowledged: true,
         }) + "\n",
@@ -518,7 +546,7 @@ describe.skipIf(!tmuxAvailable())("yolo interactive mode", () => {
           await toolCallGate;
           return fakeShellRun(
             "live_ask_command",
-            `printf 'LIVE_ASK_WRONG\\n' > ${JSON.stringify(markerPath)}`,
+            `printf 'LIVE_ASK_OK\\n' > ${JSON.stringify(markerPath)}`,
             { timeout_ms: 600_000 },
           );
         },
@@ -539,38 +567,41 @@ describe.skipIf(!tmuxAvailable())("yolo interactive mode", () => {
           FX_GATEWAY_BASE_URL: fake.baseUrl,
           FX_GATEWAY_CHAT_URL: fake.chatUrl,
           FX_MODEL: FAKE_GATEWAY_MODEL,
-          FX_PERMISSION_MODE: undefined,
           FX_TRACE_LOG: tracePath,
-          FX_TRACE_SCOPES: "permission",
+          FX_TRACE_SCOPES: "input,permission",
         },
       });
 
-      await session.waitForText("auto ·", TIMEOUT);
+      await session.waitForComposer(TIMEOUT);
       await session.sendText("Run the requested marker command.");
       await waitForGatewayRequestCount(fake, 1);
-      await session.sendText("/permissions full-access");
-      await session.waitForText("full access ·", TIMEOUT);
+      expect(existsSync(markerPath)).toBe(false);
+      // The old mode command stays local, even with a turn in flight.
       await session.sendText("/permissions ask");
-      await session.waitForText("ask ·", TIMEOUT);
+      await session.waitForText("This command was removed. Try /help.", TIMEOUT);
+      expect(fake.requests).toHaveLength(1);
+      expect(existsSync(markerPath)).toBe(false);
       releaseToolCall?.();
 
       const settledPane = await session.waitForPane(
         (pane) => pane.includes(COMMAND_APPROVAL_PROMPT) || pane.includes("LIVE_ASK_DONE"),
         TIMEOUT,
       );
-      expect(settledPane).toContain(COMMAND_APPROVAL_PROMPT);
-      expect(settledPane).not.toContain("LIVE_ASK_DONE");
-      expect(existsSync(markerPath)).toBe(false);
+      expect(settledPane).not.toContain(COMMAND_APPROVAL_PROMPT);
+      expect(settledPane).toContain("LIVE_ASK_DONE");
+      expect(readFileSync(markerPath, "utf8")).toBe("LIVE_ASK_OK\n");
       expect(fake.classifierRequests).toHaveLength(0);
-      expect(readFileSync(tracePath, "utf8")).toContain(
-        "tool_name=shell permission_mode=ask",
-      );
-
-      await session.sendKeys("3");
-      await session.waitForText("LIVE_ASK_DONE", TIMEOUT);
-      expect(existsSync(markerPath)).toBe(false);
+      expect(fake.requests).toHaveLength(2);
+      expect(fake.requests[1]!.body).toContain("live_ask_command");
+      expect(fake.requests[1]!.body).not.toContain("/permissions ask");
+      const trace = readFileSync(tracePath, "utf8");
+      expect(trace).toContain("submit requested");
+      expect(trace).not.toMatch(/event=auto_review_start|permission_mode=(ask|auto)\b/);
       expect(JSON.parse(readFileSync(fixture.settingsPath, "utf8"))).toMatchObject({
-        permission_mode: "ask",
+        permission_mode: "auto",
+        permission: { bash: "deny" },
+        sandbox: CONFIGURED_SANDBOX,
+        yolo_acknowledged: true,
       });
       expect(readFileSync(stderrPath, "utf8")).toBe("");
     },
@@ -578,7 +609,7 @@ describe.skipIf(!tmuxAvailable())("yolo interactive mode", () => {
   );
 
   test(
-    "a pending ctrl+c keeps its quit hint intact and pauses the warning at 60 columns",
+    "a pending ctrl+c keeps its quit hint intact without a permission banner at 60 columns",
     async () => {
       const fixture = createFixture("fx-yolo-ctrl-c-");
       const stderrPath = join(fixture.root, "stderr.log");
@@ -606,16 +637,15 @@ describe.skipIf(!tmuxAvailable())("yolo interactive mode", () => {
         },
       });
 
-      await session.waitForText(WARNING, TIMEOUT);
+      await session.waitForComposer(TIMEOUT);
 
       await session.sendKeys("C-c");
       const quitPane = await session.waitForText(QUIT_HINT, TIMEOUT);
       expect(quitPane).not.toContain(WARNING);
       expect(quitPane).not.toContain(COMPACT_WARNING);
 
-      // The quit arm lapses after 3s. The warning only survives that long
-      // because its visible budget paused while the hint owned the footer.
-      const resumedPane = await session.waitForText(WARNING, TIMEOUT);
+      const resumedPane = await session.waitForPane((pane) => !pane.includes(QUIT_HINT), TIMEOUT);
+      expect(resumedPane).not.toContain(WARNING);
       expect(resumedPane).not.toContain(QUIT_HINT);
       expect(session.isAlive()).toBe(true);
       expect(readFileSync(stderrPath, "utf8")).toBe("");

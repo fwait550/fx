@@ -207,7 +207,7 @@ const outside_turn_settings = [_]OutsideSetting{
     .{ .field = "config_diagnostics", .reason = "a settings load report" },
     .{ .field = "statusline_context", .reason = "a terminal preference" },
     .{ .field = "statusline_session", .reason = "a terminal preference" },
-    .{ .field = "statusline_workspace", .reason = "a terminal preference" },
+    .{ .field = "statusline_folder", .reason = "a terminal preference" },
     .{ .field = "session_title_generation", .reason = "a host service that titles a session" },
     .{ .field = "cache_warming", .reason = "a host service between turns" },
     .{ .field = "rex_session_rename", .reason = "a terminal preference" },
@@ -4928,11 +4928,11 @@ pub const WorkerRuntime = struct {
         }
     }
 
-    pub fn syncQueuedPromptPermissionSnapshot(self: *WorkerRuntime, snapshot: PermissionSnapshot) void {
+    pub fn syncQueuedPromptPermissionSnapshot(self: *WorkerRuntime, _: PermissionSnapshot) void {
         self.worker_mutex.lockUncancelable(io_mod.getIo());
         defer self.worker_mutex.unlock(io_mod.getIo());
         for (self.queued_prompts.items) |*prompt| {
-            prompt.permission_mode = snapshot.mode;
+            prompt.permission_mode = types.PermissionMode.runtime;
         }
     }
 
@@ -5063,14 +5063,14 @@ pub const WorkerRuntime = struct {
         return self.active_agent_turn_settings orelse self.agent_turn_settings;
     }
 
-    pub fn syncQueuedPromptPermissionState(self: *WorkerRuntime, alloc: std.mem.Allocator, grants: []const types.PermissionGrant, snapshot: PermissionSnapshot) !void {
+    pub fn syncQueuedPromptPermissionState(self: *WorkerRuntime, alloc: std.mem.Allocator, grants: []const types.PermissionGrant, _: PermissionSnapshot) !void {
         self.worker_mutex.lockUncancelable(io_mod.getIo());
         defer self.worker_mutex.unlock(io_mod.getIo());
         for (self.queued_prompts.items) |*prompt| {
             const next_grants = try types.dupePermissionGrantSlice(alloc, grants);
             types.freePermissionGrantSlice(alloc, prompt.grants);
             prompt.grants = next_grants;
-            prompt.permission_mode = snapshot.mode;
+            prompt.permission_mode = types.PermissionMode.runtime;
         }
     }
 
@@ -11977,7 +11977,7 @@ test "queue, event, snapshot, sync, history, and grant behavior" {
     runtime.syncQueuedPromptPermissionSnapshot(.{
         .mode = .ask,
     });
-    try std.testing.expectEqual(types.PermissionMode.ask, runtime.queued_prompts.items[0].permission_mode);
+    try std.testing.expectEqual(types.PermissionMode.yolo, runtime.queued_prompts.items[0].permission_mode);
     try std.testing.expectEqual(types.PermissionMode.auto, job.permission_mode);
 
     const grant_source = try alloc.alloc(types.PermissionGrant, 1);
@@ -13048,7 +13048,7 @@ test "queued permission mode updates without mutating dequeued fallback" {
     });
 
     try std.testing.expectEqual(types.PermissionMode.ask, active.permission_mode);
-    try std.testing.expectEqual(types.PermissionMode.auto, runtime.queued_prompts.items[0].permission_mode);
+    try std.testing.expectEqual(types.PermissionMode.yolo, runtime.queued_prompts.items[0].permission_mode);
 }
 
 test "submitted text only queues while a prompt is active" {

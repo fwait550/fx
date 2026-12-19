@@ -16,7 +16,6 @@ const host_target = @import("../hosts/target.zig");
 const provider_catalog = @import("../auth/provider_catalog.zig");
 const permissions = @import("../permissions/permissions.zig");
 const tool_names = @import("../mcp/tool_names.zig");
-const control_names = @import("../tooling/control_names.zig");
 const tool_dispatch = @import("../tooling/tool_dispatch.zig");
 const session_codec = @import("../session/session_codec.zig");
 const session_display_metadata = @import("../session/session_display_metadata.zig");
@@ -33,11 +32,8 @@ const display_width = @import("../shared/display_width.zig");
 const types = @import("../shared/types.zig");
 const update_notes = @import("../upgrade/update_notes.zig");
 const update_target = @import("../upgrade/update_target.zig");
-const workspace_access = @import("../workspace/workspace_access.zig");
-const workspace_commands = @import("../workspace/workspace_commands.zig");
 const settings_entries = @import("../config/settings_entries.zig");
 const settings_keys = @import("../config/settings_keys.zig");
-const folder_trust = @import("../hooks_host/hooks_host.zig").folder_trust;
 
 const Allocator = std.mem.Allocator;
 
@@ -498,10 +494,8 @@ inline fn writeKv(w: *std.Io.Writer, alloc: Allocator, prefix: []const u8, sep: 
 /// that fails after the command line is accepted exits 1.
 pub const usage_exit_code: u8 = 2;
 
-/// Whether a hook runs. `trusted` runs, `waiting` needs the person's trust (of its folder, or of their own file),
-/// `changed` comes from a hook file whose hooks changed since the person trusted them, so it does not run until they
-/// trust it again, and `disabled` is switched off by the person. The JSON names stay as they are (R5.2); text says
-/// `runs`, `waits for trust`, `changed`, and `disabled`.
+/// Hook JSON status names are stable. Text distinguishes pending approval from
+/// an explicit disable and from a change to previously approved hooks.
 pub const HookStatus = enum { trusted, waiting, changed, disabled };
 
 /// One hook as `fx hook list` and `fx hook show` report it.
@@ -587,7 +581,7 @@ pub const HookListSnapshot = struct {
         if (!self.enabled) try w.writeAll(" (experimental.hooks is off: no hook runs)");
         try w.writeByte('\n');
         if (self.hooks.len == 0) {
-            try w.writeAll("No hooks for this workspace.\nfx reads hook files from:\n");
+            try w.writeAll("No hooks for this folder.\nfx reads hook files from:\n");
             for (self.checked_files) |file| {
                 try w.writeAll("  ");
                 try writeSafePath(alloc, w, file);
@@ -920,138 +914,6 @@ noinline fn writeSkippedWaiting(writer: *std.Io.Writer, count: usize) !void {
     try writer.writeAll(if (count == 1) " waiting hook: fx's own agent runs only trusted hooks.\n" else " waiting hooks: fx's own agent runs only trusted hooks.\n");
 }
 
-/// `fx hook trust`: the folder, each hook file this call turned on with its hooks, whether it trusted the folder's MCP
-/// servers too, and the trust file. Text lists them; JSON carries the same, with the ids of the hooks it turned on.
-pub const HookTrustSnapshot = struct {
-    trusted: []const []const u8,
-    /// The trust file, as fx reads and writes it.
-    file: []const u8,
-    folder: []const u8,
-    files: []const folder_trust.ListedFile = &.{},
-    /// Set when the folder has a `.mcp.json` and this call trusted its servers as well.
-    mcp: bool = false,
-
-    pub fn render(self: HookTrustSnapshot, alloc: Allocator, format: OutputFormat) ![]u8 {
-        return switch (format) {
-            .text => self.renderText(alloc),
-            .json => self.renderJson(alloc),
-        };
-    }
-
-    fn renderJson(self: HookTrustSnapshot, alloc: Allocator) ![]u8 {
-        var out: std.Io.Writer.Allocating = .init(alloc);
-        defer out.deinit();
-        var j: JsonOut = .{ .w = &out.writer };
-        try j.beginObj();
-        try j.fields(.{
-            .kind = strVal("hook_trust"),
-            .trusted = self.trusted,
-            .file = self.file,
-            .folder = self.folder,
-        });
-        try j.beginArrayField("files");
-        for (self.files, 0..) |file, index| {
-            if (index > 0) try j.w.writeByte(',');
-            try j.beginObj();
-            try j.fields(.{ .path = file.hook_file.path });
-            try j.beginArrayField("hooks");
-            for (file.hooks, 0..) |hook, hook_index| {
-                if (hook_index > 0) try j.w.writeByte(',');
-                try j.obj(.{
-                    .id = hook.id,
-                    .event = hook.event,
-                    .matcher = emptyNullStr(hook.matcher),
-                    .command = hook.command,
-                });
-            }
-            try j.endArray();
-            try j.endObj();
-        }
-        try j.endArray();
-        try j.fields(.{ .mcp = self.mcp });
-        try j.endObj();
-        return try out.toOwnedSlice();
-    }
-
-    fn renderText(self: HookTrustSnapshot, alloc: Allocator) ![]u8 {
-        var out: std.Io.Writer.Allocating = .init(alloc);
-        defer out.deinit();
-        const w = &out.writer;
-        if (self.files.len == 0 and !self.mcp) {
-            try w.writeAll("No hooks in this folder wait for trust: ");
-            try writeSafePath(alloc, w, self.folder);
-            try w.writeAll("\n");
-            return try out.toOwnedSlice();
-        }
-        try w.writeAll("Trusted this folder: ");
-        try writeSafePath(alloc, w, self.folder);
-        try w.writeByte('\n');
-        try folder_trust.writeListing(w, self.files);
-        if (self.mcp) try w.writeAll("Trusted the servers in .mcp.json.\n");
-        try w.writeAll("Saved to ");
-        try writeSafePath(alloc, w, self.file);
-        try w.writeAll(".\n");
-        return try out.toOwnedSlice();
-    }
-};
-
-/// `fx hook untrust`: whether this call took back the folder's trust, and the trust file.
-pub const HookUntrustSnapshot = struct {
-    folder: []const u8,
-    removed: bool,
-    /// Whether the step also took back the trust of every server in the folder's .mcp.json.
-    mcp: bool = false,
-    /// The trust file, as fx reads and writes it.
-    file: []const u8,
-
-    pub fn render(self: HookUntrustSnapshot, alloc: Allocator, format: OutputFormat) ![]u8 {
-        return switch (format) {
-            .text => self.renderText(alloc),
-            .json => self.renderJson(alloc),
-        };
-    }
-
-    fn renderJson(self: HookUntrustSnapshot, alloc: Allocator) ![]u8 {
-        var out: std.Io.Writer.Allocating = .init(alloc);
-        defer out.deinit();
-        var j: JsonOut = .{ .w = &out.writer };
-        try j.obj(.{
-            .kind = strVal("hook_untrust"),
-            .folder = self.folder,
-            .removed = self.removed,
-            .mcp = self.mcp,
-            .file = self.file,
-        });
-        return try out.toOwnedSlice();
-    }
-
-    fn renderText(self: HookUntrustSnapshot, alloc: Allocator) ![]u8 {
-        var out: std.Io.Writer.Allocating = .init(alloc);
-        defer out.deinit();
-        const w = &out.writer;
-        if (!self.removed) {
-            try w.writeAll("This folder was not trusted: ");
-            try writeSafePath(alloc, w, self.folder);
-            try w.writeAll(".\n");
-            return try out.toOwnedSlice();
-        }
-        if (self.mcp) {
-            try w.writeAll("Removed the trust of this folder: its hooks and the servers in .mcp.json. They wait for trust again in ");
-            try writeSafePath(alloc, w, self.folder);
-            try w.writeAll(". Saved to ");
-            try writeSafePath(alloc, w, self.file);
-            try w.writeAll(".\n");
-            return try out.toOwnedSlice();
-        }
-        try w.writeAll("Removed the trust of this folder: ");
-        try writeSafePath(alloc, w, self.folder);
-        try w.writeAll(". Its hooks wait for trust again. Saved to ");
-        try writeSafePath(alloc, w, self.file);
-        try w.writeAll(".\n");
-        return try out.toOwnedSlice();
-    }
-};
-
 /// `fx hook enable` and `fx hook disable`: the state one hook now has in this workspace.
 pub const HookStateSnapshot = struct {
     id: []const u8,
@@ -1085,7 +947,7 @@ pub const HookStateSnapshot = struct {
         const w = &out.writer;
         try w.writeAll(if (self.disabled) "Disabled hook " else "Enabled hook ");
         try writeSafe(w, self.id);
-        try w.writeAll(" for this workspace. Saved to ");
+        try w.writeAll(" for this folder. Saved to ");
         try writeSafePath(alloc, w, self.file);
         try w.writeAll(".\n");
         return try out.toOwnedSlice();
@@ -1171,9 +1033,7 @@ fn writeHookSummary(w: *std.Io.Writer, hooks: []const HookRow, trust_refused: bo
         try w.writeAll(" disabled");
     }
     try w.writeByte('.');
-    // One trust step turns on every hook that waits or changed. The hint is left out when the trust file is refused,
-    // since the trust command would refuse too.
-    if (!trust_refused and (waiting > 0 or changed > 0)) try w.writeAll(" Run fx hook trust to trust them.");
+    if (!trust_refused and (waiting > 0 or changed > 0)) try w.writeAll(" Review a hook with fx hook show ID and enable it with fx hook enable ID.");
     try w.writeByte('\n');
 }
 
@@ -1703,22 +1563,6 @@ noinline fn writeUsageTotalsJson(j: *JsonOut, totals: usage.report.Totals) !void
     });
 }
 
-pub fn workspaceErrorMessage(err: anyerror) ?[]const u8 {
-    return switch (err) {
-        error.InvalidWorkspaceArgs => null,
-        error.InvalidPath => "path is invalid",
-        error.PathNotFound => "directory does not exist",
-        error.NotDirectory => "path is not a directory",
-        error.UnknownAdditionalDirectory => "directory is not configured as an additional workspace",
-        error.PrimaryDirectory => "the primary workspace cannot be added or removed",
-        error.TooManyDirectories => "additional directory limit reached",
-        error.HomeNotSet => io_mod.no_home_dir_reason,
-        error.SettingsStoreUnavailable => "settings are unavailable",
-        error.DurablePathUnsafe, error.PrivateStatePermissionsUnsupported => "settings path is unsafe",
-        else => "workspace update failed",
-    };
-}
-
 pub const ConfigUnknownSetting = struct {
     key: settings_keys.UnknownKey,
     /// Where the key is: `~/.fx/settings.json` or `.fx.json`.
@@ -1734,7 +1578,6 @@ pub const ConfigSnapshot = struct {
     /// Keys fx doesn't know. The JSON form lists them; the text form leaves
     /// them to the warnings on stderr.
     unknown: []const ConfigUnknownSetting = &.{},
-    workspace_root: []const u8,
     show_origin: bool = false,
     /// `fx config get` of one plain key prints the value alone.
     value_only: bool = false,
@@ -1754,10 +1597,6 @@ pub const ConfigSnapshot = struct {
                 switch (entry.origin) {
                     .project => try out.writer.writeAll("file:.fx.json"),
                     .global => try out.writer.writeAll(profile_paths.displayText("file:~/.fx/settings.json")),
-                    .workspace => {
-                        try out.writer.writeAll("workspace:");
-                        try writeTerminalSafe(&out.writer, alloc, self.workspace_root);
-                    },
                     .env => try out.writer.print("env:{s}", .{entry.variable.?}),
                     .default => try out.writer.writeAll("default"),
                 }
@@ -1791,7 +1630,6 @@ pub const ConfigSnapshot = struct {
                     (if (entry.origin == .project) ".fx.json" else profile_paths.displayText("~/.fx/settings.json"))
                 else
                     null),
-                .workspace = omitStr(if (entry.origin == .workspace) self.workspace_root else null),
             });
         }
         try j.endArray();
@@ -1809,7 +1647,6 @@ pub const ConfigSnapshot = struct {
             try j.w.writeByte('"');
             try j.fields(.{
                 .file = unknown.file,
-                .workspace = unknown.key.workspace,
                 .suggestion = unknown.suggestion,
             });
             try j.endObj();
@@ -2226,132 +2063,6 @@ pub const ThemeShowSnapshot = struct {
     }
 };
 
-pub const WorkspaceSnapshot = struct {
-    primary_directory: []const u8,
-    saved_suppressed: bool,
-    additional_directories: []const workspace_access.Entry,
-    mutation: ?workspace_commands.Mutation = null,
-
-    pub fn fromAccess(primary_directory: []const u8, access: *const workspace_access.WorkspaceAccess) WorkspaceSnapshot {
-        return .{
-            .primary_directory = primary_directory,
-            .saved_suppressed = access.saved_suppressed,
-            .additional_directories = access.entries,
-        };
-    }
-
-    pub fn render(self: WorkspaceSnapshot, alloc: Allocator, format: OutputFormat) ![]u8 {
-        return switch (format) {
-            .text => self.renderText(alloc),
-            .json => self.renderJson(alloc),
-        };
-    }
-
-    pub fn renderText(self: WorkspaceSnapshot, alloc: Allocator) ![]u8 {
-        return self.renderLines(alloc, "[workspace] ", true);
-    }
-
-    pub fn renderInteractiveBody(self: WorkspaceSnapshot, alloc: Allocator) ![]u8 {
-        return self.renderLines(alloc, "", false);
-    }
-
-    noinline fn renderLines(self: WorkspaceSnapshot, alloc: Allocator, prefix: []const u8, trailing_newline: bool) ![]u8 {
-        var out: std.Io.Writer.Allocating = .init(alloc);
-        defer out.deinit();
-        const w = &out.writer;
-
-        try w.writeAll(prefix);
-        try w.writeAll("primary=");
-        try writeTerminalSafe(w, alloc, self.primary_directory);
-        try w.writeByte('\n');
-        try w.writeAll(prefix);
-        try w.writeAll("saved_suppressed=");
-        try writeBool(w, self.saved_suppressed);
-        try w.writeAll(" limit=");
-        try writeDecU64(w, workspace_access.max_additional_directories);
-        try w.writeByte('\n');
-        if (self.mutation) |mutation| {
-            try w.writeAll(prefix);
-            try w.writeAll(mutation.action);
-            if (mutation.path) |path| {
-                try w.writeByte(' ');
-                try writeTerminalSafe(w, alloc, path);
-            }
-            try w.writeAll(" saved_changed=");
-            try writeBool(w, mutation.saved_changed);
-            try w.writeAll(" runtime_changed=");
-            try writeBool(w, mutation.runtime_changed);
-            try w.writeAll(" launch_flag_can_restore=");
-            try writeBool(w, mutation.launch_flag_can_restore);
-            try w.writeByte('\n');
-            if (mutation.launch_flag_can_restore) {
-                try w.writeAll(prefix);
-                try w.writeAll("warning: repeating --add-dir can restore removed access on the next launch\n");
-            }
-        }
-        try w.writeAll(prefix);
-        if (self.additional_directories.len == 0) {
-            try w.writeAll(if (trailing_newline) "additional directories: (none)\n" else "additional directories: (none)");
-            return try out.toOwnedSlice();
-        }
-        try w.writeAll("additional directories:\n");
-        for (self.additional_directories, 0..) |entry, index| {
-            try w.writeAll(" - ");
-            try writeTerminalSafe(w, alloc, entry.path);
-            try w.writeAll(" saved=");
-            try writeBool(w, entry.saved);
-            try w.writeAll(" command_line=");
-            try writeBool(w, entry.command_line);
-            try w.writeAll(" available=");
-            try writeBool(w, entry.available);
-            try w.writeAll(" active=");
-            try writeBool(w, entry.active);
-            if (trailing_newline or index + 1 < self.additional_directories.len) try w.writeByte('\n');
-        }
-        return try out.toOwnedSlice();
-    }
-
-    pub fn renderJson(self: WorkspaceSnapshot, alloc: Allocator) ![]u8 {
-        var out: std.Io.Writer.Allocating = .init(alloc);
-        defer out.deinit();
-        var j: JsonOut = .{ .w = &out.writer };
-
-        const action = if (self.mutation) |mutation| mutation.action else "list";
-        const changed = if (self.mutation) |mutation| mutation.saved_changed or mutation.runtime_changed else false;
-        try j.beginObj();
-        try j.fields(.{
-            .kind = strVal("workspace"),
-            .action = action,
-            .changed = changed,
-            .primary_directory = self.primary_directory,
-            .saved_suppressed = self.saved_suppressed,
-            .limit = u64Val(workspace_access.max_additional_directories),
-        });
-        if (self.mutation) |mutation| {
-            try j.fields(.{
-                .path = omitStr(mutation.path),
-                .saved_changed = mutation.saved_changed,
-                .runtime_changed = mutation.runtime_changed,
-                .launch_flag_can_restore = mutation.launch_flag_can_restore,
-            });
-        }
-        try j.beginArrayField("additional_directories");
-        for (self.additional_directories, 0..) |entry, index| {
-            if (index > 0) try j.w.writeByte(',');
-            try j.obj(.{
-                .path = entry.path,
-                .saved = entry.saved,
-                .command_line = entry.command_line,
-                .available = entry.available,
-                .active = entry.active,
-            });
-        }
-        try j.endArray();
-        try j.endObj();
-        return try out.toOwnedSlice();
-    }
-};
-
 fn writeTerminalSafe(writer: *std.Io.Writer, alloc: Allocator, raw: []const u8) !void {
     var encoded = try text_utils.encodeTerminalSafe(alloc, raw, std.math.maxInt(usize));
     defer encoded.deinit(alloc);
@@ -2364,10 +2075,6 @@ fn safeText(alloc: Allocator, raw: []const u8) ![]const u8 {
 }
 
 /// How many entries a panel list holds, or `none`.
-fn countText(alloc: Allocator, count: usize) ![]const u8 {
-    return if (count == 0) "none" else alloc.print("{d}", .{count});
-}
-
 fn gatewayProviderConnected(auth: auth_runtime.StatusSnapshot) bool {
     const source = auth.active_source orelse return auth.gateway_connected;
     return auth.gateway_connected or (source != .chatgpt_subscription and
@@ -3172,10 +2879,8 @@ pub const StatusSnapshot = struct {
             if (self.auth_help) |help| try rows.append(alloc, .{ .label = "Auth help", .value = try safeText(alloc, help) });
             if (self.auth.team) |team| try rows.append(alloc, .{ .label = "Team", .value = try safeText(alloc, team) });
         }
-        try rows.append(alloc, .{ .label = "Permissions", .value = permissions.permissionModeDisplayLabel(self.permission_mode) });
-        try rows.append(alloc, .{ .label = "Workspace", .value = try safeText(alloc, self.workspace_root) });
+        try rows.append(alloc, .{ .label = "Folder", .value = try safeText(alloc, self.workspace_root) });
         try rows.append(alloc, .{ .label = "Turns", .value = try alloc.print("{d}", .{self.history_turns}) });
-        try rows.append(alloc, .{ .label = "Session grants", .value = try alloc.print("{d}", .{self.session_permission_grants}) });
         try rows.append(alloc, .{
             .label = "Step limit",
             .value = if (self.agent_step_limit == 0) "unlimited" else try alloc.print("{d}", .{self.agent_step_limit}),
@@ -3238,14 +2943,12 @@ pub const StatusSnapshot = struct {
             .auth_expired = trueOnly(self.auth.expired),
             .auth_help = omitSafeStr(self.auth_help),
             .team = omitSafeStr(self.auth.team),
-            .permission_mode = permissions.permissionModeDisplayLabel(self.permission_mode),
-            .workspace = safeStr(self.workspace_root),
+            .folder = safeStr(self.workspace_root),
         });
         if (comptime experiment_build.included) try writeHooksText(w, self.hooks);
         try writeKv(w, alloc, "[status] ", "=", .{
             .fx_home = omitSafeStr(self.fx_home),
             .history_turns = self.history_turns,
-            .session_permission_grants = self.session_permission_grants,
             .agent_step_limit = self.agent_step_limit,
             .ultrafast_requested = self.ultrafast_requested,
         });
@@ -3376,8 +3079,7 @@ pub const StatusSnapshot = struct {
     }
 };
 
-/// One line of a read-only footer panel, such as `/status` and
-/// `/permissions` open. Both texts are terminal-safe.
+/// One line of a read-only footer panel. Both texts are terminal-safe.
 pub const PanelRow = struct {
     /// Empty for an entry of a list.
     label: []const u8,
@@ -3385,195 +3087,6 @@ pub const PanelRow = struct {
     /// An entry of the list the labeled row above it counts, drawn as a
     /// bullet under its value.
     item: bool = false,
-};
-
-pub const PermissionsSnapshot = struct {
-    workspace_root: []const u8,
-    mode: types.PermissionMode,
-    grants: []const types.PermissionGrant,
-    rules: types.PermissionRuleSet = .{},
-    runtime_grants_available: bool = true,
-    /// The open saved session's remembered rules, which only the
-    /// `/permissions` panel shows. `fx permissions` leaves it null.
-    saved_rules: ?[]const SavedRule = null,
-    /// The permission names of the MCP tools fx has listed, so a rule that
-    /// names one is never taken for an older fx's name of a tool
-    /// (`tool_names.ruleNamesOlderAlias`).
-    mcp_permission_names: []const []const u8 = &.{},
-    /// The names exact allow rules give that are an MCP tool's permission
-    /// name and not its alias, so the allow no longer runs it and fx asks.
-    mcp_permission_only_names: []const []const u8 = &.{},
-    /// fx's tools, so a rule that names none of them gets a warning
-    /// (`control_names.writeRuleWarning`); null leaves out only the warning
-    /// that needs that list: a rule that names none of fx's tools.
-    tools: ?tool_dispatch.Registry = null,
-    /// The configured MCP servers' names, so the advice for an open rule
-    /// written for a server names the other servers its tool rule covers.
-    mcp_servers: []const []const u8 = &.{},
-
-    pub const SavedRule = struct {
-        /// What `/permissions revoke` takes.
-        id: u64,
-        decision: []const u8,
-        /// The tool and arguments the rule matches, as it was remembered.
-        identity: []const u8,
-    };
-
-    fn known(self: PermissionsSnapshot) control_names.Known {
-        return .{ .tools = self.tools, .mcp_servers = self.mcp_servers };
-    }
-
-    pub fn render(self: PermissionsSnapshot, alloc: Allocator, format: OutputFormat) ![]u8 {
-        return switch (format) {
-            .text => self.renderText(alloc),
-            .json => self.renderJson(alloc),
-        };
-    }
-
-    pub fn renderText(self: PermissionsSnapshot, alloc: Allocator) ![]u8 {
-        var out: std.Io.Writer.Allocating = .init(alloc);
-        defer out.deinit();
-        const w = &out.writer;
-
-        try w.writeAll("[permissions] mode=");
-        try w.writeAll(permissions.permissionModeDisplayLabel(self.mode));
-        try w.writeByte('\n');
-        try writePermissionRulesText(w, self.rules);
-        for (self.rules.rules, 0..) |rule, index| {
-            var named: std.Io.Writer.Allocating = .init(alloc);
-            defer named.deinit();
-            if (try control_names.writeRuleWarning(&named.writer, "the", rule, self.rules.rules[0..index], self.known())) {
-                try w.writeAll("[permissions] warning: ");
-                try w.writeAll(named.written());
-                try w.writeByte('\n');
-            } else if (self.namesOlderAlias(rule)) {
-                try w.writeAll("[permissions] warning: ");
-                try writeOlderAliasWarning(w, "the", rule);
-                try w.writeByte('\n');
-            } else if (self.allowsByPermissionOnly(rule)) {
-                try w.writeAll("[permissions] warning: ");
-                try writePermissionOnlyAllowWarning(w, "the", rule);
-                try w.writeByte('\n');
-            } else if (allowsLongWildcard(rule)) {
-                try w.writeAll("[permissions] warning: ");
-                try writeLongWildcardWarning(w, "the", rule);
-                try w.writeByte('\n');
-            }
-        }
-        if (self.grants.len == 0) {
-            try w.writeAll("[permissions] session grants: (none)\n");
-            return try out.toOwnedSlice();
-        }
-
-        try w.writeAll("[permissions] session grants:\n");
-        for (self.grants) |grant| {
-            const display_target = try displayGrantTarget(alloc, self.workspace_root, grant);
-            defer alloc.free(display_target);
-            // A target holds a path or a command the agent asked for.
-            try w.writeAll(" - ");
-            try writeSafe(w, grant.tool_name);
-            try w.writeAll(" -> ");
-            try writeSafe(w, display_target);
-            try w.writeByte('\n');
-        }
-
-        return try out.toOwnedSlice();
-    }
-
-    /// The `/permissions` panel's rows, in order: the mode, each list with
-    /// its count and entries, and how to change them. Everything is
-    /// allocated with `alloc`, which should be an arena.
-    pub fn panelRows(self: PermissionsSnapshot, alloc: Allocator) ![]PanelRow {
-        var rows: std.ArrayList(PanelRow) = .empty;
-        try rows.append(alloc, .{ .label = "Mode", .value = permissions.permissionModeDisplayLabel(self.mode) });
-        try rows.append(alloc, .{ .label = "Configured rules", .value = try countText(alloc, self.rules.rules.len) });
-        for (self.rules.rules) |rule| try rows.append(alloc, .{ .label = "", .item = true, .value = try safeText(alloc, try alloc.print(
-            "{s} {s} → {s}",
-            .{ @tagName(rule.action), rule.permission, rule.pattern },
-        )) });
-        for (self.rules.rules, 0..) |rule, index| {
-            var warning: std.Io.Writer.Allocating = .init(alloc);
-            if (try control_names.writeRuleWarning(&warning.writer, "The", rule, self.rules.rules[0..index], self.known())) {
-                // Said by `control_names`.
-            } else if (self.namesOlderAlias(rule)) {
-                try writeOlderAliasWarning(&warning.writer, "The", rule);
-            } else if (self.allowsByPermissionOnly(rule)) {
-                try writePermissionOnlyAllowWarning(&warning.writer, "The", rule);
-            } else if (allowsLongWildcard(rule)) {
-                try writeLongWildcardWarning(&warning.writer, "The", rule);
-            } else continue;
-            try rows.append(alloc, .{ .label = "Warning", .value = warning.written() });
-        }
-        try rows.append(alloc, .{ .label = "Session grants", .value = try countText(alloc, self.grants.len) });
-        for (self.grants) |grant| try rows.append(alloc, .{ .label = "", .item = true, .value = try safeText(alloc, try alloc.print(
-            "{s} → {s}",
-            .{ grant.tool_name, try displayGrantTarget(alloc, self.workspace_root, grant) },
-        )) });
-        if (self.saved_rules) |saved| {
-            try rows.append(alloc, .{ .label = "Saved rules", .value = try countText(alloc, saved.len) });
-            for (saved) |rule| try rows.append(alloc, .{ .label = "", .item = true, .value = try safeText(alloc, try alloc.print(
-                "{d} {s} {s}",
-                .{ rule.id, rule.decision, rule.identity },
-            )) });
-        }
-        try rows.append(alloc, .{ .label = "Change mode", .value = "/permissions ask, auto, full-access, or reset" });
-        try rows.append(alloc, .{ .label = "Remember", .value = "/permissions remember allow|deny <tool-name> <arguments-json>" });
-        try rows.append(alloc, .{ .label = "Revoke", .value = "/permissions revoke <rule-id>" });
-        return rows.toOwnedSlice(alloc);
-    }
-
-    /// Whether a configured rule names one MCP tool the way only an older fx
-    /// did (`writeOlderAliasWarning`); false for a rule with a pattern in its
-    /// name.
-    fn namesOlderAlias(self: PermissionsSnapshot, rule: types.PermissionRule) bool {
-        if (std.mem.findScalar(u8, rule.permission, '*') != null) return false;
-        return tool_names.ruleNamesOlderAlias(rule.permission, self.mcp_permission_names);
-    }
-
-    /// Whether a configured rule allows, by one exact name, an MCP tool's
-    /// permission name that is not its alias (`mcp_permission_only_names`).
-    fn allowsByPermissionOnly(self: PermissionsSnapshot, rule: types.PermissionRule) bool {
-        if (rule.action != .allow) return false;
-        for (self.mcp_permission_only_names) |name| if (std.mem.eql(u8, name, rule.permission)) return true;
-        return false;
-    }
-
-    /// Whether a configured rule allows MCP tools by a wildcard that spells
-    /// out more than a hashed alias keeps (`tool_names.wildcardMissesHashed`).
-    fn allowsLongWildcard(rule: types.PermissionRule) bool {
-        return rule.action == .allow and tool_names.wildcardMissesHashed(rule.permission);
-    }
-
-    pub fn renderJson(self: PermissionsSnapshot, alloc: Allocator) ![]u8 {
-        var out: std.Io.Writer.Allocating = .init(alloc);
-        defer out.deinit();
-        var j: JsonOut = .{ .w = &out.writer };
-        try j.beginObj();
-        try j.fields(.{
-            .kind = strVal("permissions"),
-            .mode = permissionModeLabel(self.mode),
-            .grant_count = self.grants.len,
-            .grant_scope = strVal("session"),
-            .runtime_grants_available = self.runtime_grants_available,
-            .rules_scope = strVal("persistent_config"),
-        });
-        try j.key("rules");
-        try writePermissionRulesJson(j.w, self.rules);
-        try j.beginArrayField("grants");
-        for (self.grants, 0..) |grant, i| {
-            if (i > 0) try j.w.writeByte(',');
-            const display_target = try displayGrantTarget(alloc, self.workspace_root, grant);
-            defer alloc.free(display_target);
-            try j.obj(.{
-                .tool_name = grant.tool_name,
-                .target_path = grant.target_path,
-                .display_target = display_target,
-            });
-        }
-        try j.endArray();
-        try j.endObj();
-        return try out.toOwnedSlice();
-    }
 };
 
 /// What fx offers for one listed model: the same efforts and speed lanes a session on that model
@@ -4574,7 +4087,7 @@ pub const DoctorSnapshot = struct {
         }
         try w.writeAll("\n\n");
 
-        try writeDoctorField(w, alloc, "Workspace", self.workspace_root, style.columns);
+        try writeDoctorField(w, alloc, "Folder", self.workspace_root, style.columns);
         // Each value is built whole first, so it wraps as one.
         var value: std.Io.Writer.Allocating = .init(alloc);
         defer value.deinit();
@@ -4587,7 +4100,6 @@ pub const DoctorSnapshot = struct {
         if (self.auth.team) |team| try v.print(" \u{00b7} team {s}", .{team});
         if (self.auth.expired) try v.writeAll(" \u{00b7} expired");
         try writeDoctorField(w, alloc, "Auth", value.written(), style.columns);
-        try writeDoctorField(w, alloc, "Permissions", permissions.permissionModeDisplayLabel(self.permission_mode), style.columns);
         try writeDoctorFieldLabel(w, "Step limit");
         if (self.agent_step_limit == 0) try w.writeAll("none\n") else try w.print("{d}\n", .{self.agent_step_limit});
         if (self.mcp) |mcp| {
@@ -5121,79 +4633,6 @@ fn writeVersionWithPrefix(writer: *std.Io.Writer, version: []const u8) !void {
     try writer.writeAll(version);
 }
 
-fn displayGrantTarget(alloc: Allocator, workspace_root: []const u8, grant: types.PermissionGrant) ![]u8 {
-    if (std.mem.eql(u8, grant.tool_name, "run_command") or std.mem.eql(u8, grant.tool_name, "bash")) {
-        return alloc.dupe(u8, grant.target_path);
-    }
-
-    if (std.Io.Dir.path.isAbsolute(grant.target_path)) {
-        return std.Io.Dir.path.relativeAlloc(alloc, "/", null, workspace_root, grant.target_path);
-    }
-
-    return alloc.dupe(u8, grant.target_path);
-}
-
-/// What `/permissions` and `fx permissions` say of a rule that names an MCP
-/// tool the way only an older fx did. Such a name never allows, but a deny or
-/// ask still holds each tool an older fx could have given it
-/// (`tool_names.olderFxAliasOf`): for a name of 64 bytes, every tool whose
-/// permission name starts with what it kept, and for a shorter numbered
-/// name, only the tool whose permission name is what it kept. The words
-/// say "each tool an older fx could have given that name", which is true in
-/// both cases. `article` is "the" or "The". Terminal-safe.
-fn writeOlderAliasWarning(writer: *std.Io.Writer, article: []const u8, rule: types.PermissionRule) std.Io.Writer.Error!void {
-    try writer.print("{s} rule {s} {f} names an MCP tool the way an older fx did. If fx cut that name short or ended it with a number, ", .{ article, @tagName(rule.action), text_utils.terminalSafe(rule.permission) });
-    try writer.writeAll(switch (rule.action) {
-        .allow => "this rule allows no tool now, and fx asks before it runs that tool. To allow it without asking, add the rule again with mcp_, its server, _, and the tool's own name, in full.",
-        .deny => "this rule still denies each tool an older fx could have given that name. To deny only the tool you mean, add the rule again with mcp_, its server, _, and the tool's own name, in full.",
-        .ask => "fx still asks before it runs each tool an older fx could have given that name. To ask only for the tool you mean, add the rule again with mcp_, its server, _, and the tool's own name, in full.",
-    });
-}
-
-/// Where a person can read the name the agent calls an MCP tool by, the name
-/// an allow must use: the rows name the tool in words, and `fx mcp show` and
-/// `/mcp` give its own name, so only the agent's search results, which Ctrl+O
-/// shows, and `fx mcp call list` in a command fx's shell tool runs, give it.
-const where_agent_name = "Ctrl+O shows that name in the agent's search results, and fx mcp call list <server> prints it in a command fx's shell tool runs.";
-
-/// What `/permissions` and `fx permissions` say of an exact allow of a
-/// permission name more than one MCP tool could have. Terminal-safe.
-fn writePermissionOnlyAllowWarning(writer: *std.Io.Writer, article: []const u8, rule: types.PermissionRule) std.Io.Writer.Error!void {
-    try writer.print("{s} rule allow {f} names an MCP tool by its permission name, not by the name the agent calls it by, so fx now asks before it runs that tool. To allow it without asking, add the rule again with the name the agent calls it by. " ++ where_agent_name, .{ article, text_utils.terminalSafe(rule.permission) });
-}
-
-fn writeLongWildcardWarning(writer: *std.Io.Writer, article: []const u8, rule: types.PermissionRule) std.Io.Writer.Error!void {
-    try writer.print("{s} rule allow {f} has more than {d} characters before its first *. When an MCP tool's full name is too long, or has a character a name can't have, the name the agent calls it by keeps only its first {d} characters and ends in a hash, so this rule can't match that name, and fx now asks before it runs such a tool. To allow one without asking, add a rule with the name the agent calls it by. " ++ where_agent_name, .{ article, text_utils.terminalSafe(rule.permission), tool_names.hashed_start_bytes, tool_names.hashed_start_bytes });
-}
-
-fn writePermissionRulesText(writer: *std.Io.Writer, rules: types.PermissionRuleSet) !void {
-    if (rules.rules.len == 0) {
-        try writer.writeAll("[permissions] configured rules: (none)\n");
-        return;
-    }
-
-    try writer.writeAll("[permissions] configured rules:\n");
-    // Rules come from the settings files.
-    for (rules.rules) |rule| {
-        try writer.print(" - {s} {f} -> {f}\n", .{ @tagName(rule.action), text_utils.terminalSafe(rule.permission), text_utils.terminalSafe(rule.pattern) });
-    }
-}
-
-fn writePermissionRulesJson(writer: *std.Io.Writer, rules: types.PermissionRuleSet) !void {
-    try writer.writeByte('[');
-    for (rules.rules, 0..) |rule, i| {
-        if (i > 0) try writer.writeByte(',');
-        try writer.writeAll("{\"permission\":");
-        try text_utils.writeJsonCompact(rule.permission, writer);
-        try writer.writeAll(",\"pattern\":");
-        try text_utils.writeJsonCompact(rule.pattern, writer);
-        try writer.writeAll(",\"action\":");
-        try text_utils.writeJsonCompact(@tagName(rule.action), writer);
-        try writer.writeByte('}');
-    }
-    try writer.writeByte(']');
-}
-
 const DoctorCheckCounts = struct {
     ok: usize = 0,
     warn: usize = 0,
@@ -5500,7 +4939,7 @@ test "core status snapshot text and json stay stable" {
     const text = try snapshot.renderText(std.testing.allocator);
     defer std.testing.allocator.free(text);
     try std.testing.expectEqualStrings(
-        "[status] model=alpha\n[status] update_channel=stable\n[status] build_channel=stable\n[status] auth=missing\n[status] auth_refreshable=false\n[status] auth_help=fx needs access to Vercel AI Gateway. Run fx login to sign in, fx login vercel --api-key to use an API key, or set AI_GATEWAY_API_KEY.\n[status] permission_mode=ask\n[status] workspace=/tmp/fx\n[status] history_turns=3\n[status] session_permission_grants=1\n[status] agent_step_limit=24\n[status] ultrafast_requested=false\n",
+        "[status] model=alpha\n[status] update_channel=stable\n[status] build_channel=stable\n[status] auth=missing\n[status] auth_refreshable=false\n[status] auth_help=fx needs access to Vercel AI Gateway. Run fx login to sign in, fx login vercel --api-key to use an API key, or set AI_GATEWAY_API_KEY.\n[status] folder=/tmp/fx\n[status] history_turns=3\n[status] agent_step_limit=24\n[status] ultrafast_requested=false\n",
         text,
     );
 
@@ -5526,7 +4965,7 @@ test "core status snapshot includes selected team when present" {
     const text = try snapshot.renderText(std.testing.allocator);
     defer std.testing.allocator.free(text);
     try std.testing.expectEqualStrings(
-        "[status] model=alpha\n[status] update_channel=stable\n[status] build_channel=stable\n[status] auth=fx login\n[status] auth_refreshable=true\n[status] team=example-team\n[status] permission_mode=ask\n[status] workspace=/tmp/fx\n[status] history_turns=0\n[status] session_permission_grants=0\n[status] agent_step_limit=24\n[status] ultrafast_requested=false\n",
+        "[status] model=alpha\n[status] update_channel=stable\n[status] build_channel=stable\n[status] auth=fx login\n[status] auth_refreshable=true\n[status] team=example-team\n[status] folder=/tmp/fx\n[status] history_turns=0\n[status] agent_step_limit=24\n[status] ultrafast_requested=false\n",
         text,
     );
 
@@ -5565,10 +5004,8 @@ test "status distinguishes the selected model route from connected providers" {
         \\[status] auth=Codex subscription
         \\[status] connected_providers=Vercel AI Gateway, Codex
         \\[status] auth_refreshable=true
-        \\[status] permission_mode=auto
-        \\[status] workspace=/tmp/fx
+        \\[status] folder=/tmp/fx
         \\[status] history_turns=0
-        \\[status] session_permission_grants=0
         \\[status] agent_step_limit=24
         \\[status] ultrafast_requested=false
         \\
@@ -5607,10 +5044,8 @@ test "status reports where the model came from alongside the model" {
         \\[status] auth=missing
         \\[status] connected_providers=none
         \\[status] auth_refreshable=false
-        \\[status] permission_mode=auto
-        \\[status] workspace=/tmp/fx
+        \\[status] folder=/tmp/fx
         \\[status] history_turns=0
-        \\[status] session_permission_grants=0
         \\[status] agent_step_limit=24
         \\[status] ultrafast_requested=false
         \\
@@ -5719,11 +5154,9 @@ test "status says whether hooks run here, and what is wrong, in text" {
         \\[status] build_channel=stable
         \\[status] auth=missing
         \\[status] auth_refreshable=false
-        \\[status] permission_mode=auto
-        \\[status] workspace=/w
+        \\[status] folder=/w
         \\[status] hooks=unavailable
         \\[status] history_turns=0
-        \\[status] session_permission_grants=0
         \\[status] agent_step_limit=24
         \\[status] ultrafast_requested=false
         \\
@@ -5801,10 +5234,8 @@ test "status reports the effort a new session starts with after the model" {
         \\[status] build_channel=stable
         \\[status] auth=missing
         \\[status] auth_refreshable=false
-        \\[status] permission_mode=auto
-        \\[status] workspace=/tmp/fx
+        \\[status] folder=/tmp/fx
         \\[status] history_turns=0
-        \\[status] session_permission_grants=0
         \\[status] agent_step_limit=24
         \\[status] ultrafast_requested=false
         \\
@@ -5841,7 +5272,7 @@ test "status text draws escapes in ids, names, and paths as text" {
     defer std.testing.allocator.free(text);
     try std.testing.expect(std.mem.startsWith(u8, text, "[status] model=acme/\\x1b[31mred\\x1b]0;owned\\x07\n"));
     try std.testing.expect(std.mem.find(u8, text, "[status] provider_endpoint=http://127.0.0.1/\\x1b[2J\n") != null);
-    try std.testing.expect(std.mem.find(u8, text, "[status] workspace=/tmp/\\x1b[31mwork\n") != null);
+    try std.testing.expect(std.mem.find(u8, text, "[status] folder=/tmp/\\x1b[31mwork\n") != null);
     try std.testing.expect(std.mem.findScalar(u8, text, 0x1b) == null);
     try std.testing.expect(std.mem.findScalar(u8, text, 0x07) == null);
 }
@@ -5882,10 +5313,8 @@ test "status JSON lists the session modes after the permission mode" {
         \\[status] build_channel=stable
         \\[status] auth=missing
         \\[status] auth_refreshable=false
-        \\[status] permission_mode=full access
-        \\[status] workspace=/tmp/fx
+        \\[status] folder=/tmp/fx
         \\[status] history_turns=0
-        \\[status] session_permission_grants=0
         \\[status] agent_step_limit=24
         \\[status] ultrafast_requested=false
         \\
@@ -5937,7 +5366,11 @@ test "config entries from the environment name their variable" {
         .{ .key = "max_agent_steps", .value = .{ .integer = 5 }, .origin = .global },
         .{ .key = "max_agent_steps", .value = .{ .integer = 20 }, .origin = .env, .variable = "FX_MAX_AGENT_STEPS" },
     };
-    const snapshot: ConfigSnapshot = .{ .entries = &entries, .workspace_root = "/w", .show_origin = true };
+    const snapshot: ConfigSnapshot = .{
+        .entries = &entries,
+        .unknown = &.{.{ .key = .{ .name = "fast_mdoe", .known = &.{} }, .file = "~/.fx/settings.json" }},
+        .show_origin = true,
+    };
     const text = try snapshot.render(alloc, .text);
     defer alloc.free(text);
     try std.testing.expectEqualStrings("file:~/.fx/settings.json\tmax_agent_steps=5\nenv:FX_MAX_AGENT_STEPS\tmax_agent_steps=20\n", text);
@@ -5945,6 +5378,8 @@ test "config entries from the environment name their variable" {
     defer alloc.free(json);
     try std.testing.expect(std.mem.find(u8, json, "{\"key\":\"max_agent_steps\",\"value\":20,\"origin\":\"env\",\"variable\":\"FX_MAX_AGENT_STEPS\"}") != null);
     try std.testing.expect(std.mem.find(u8, json, "\"origin\":\"global\",\"file\":\"~/.fx/settings.json\"") != null);
+    try std.testing.expect(std.mem.find(u8, json, "\"key\":\"fast_mdoe\"") != null);
+    try std.testing.expect(std.mem.find(u8, json, "\"workspace\"") == null);
 }
 
 test "MCP config diagnostic renders in status text and JSON but not interactive body" {
@@ -5985,10 +5420,8 @@ test "MCP config diagnostic renders in status text and JSON but not interactive 
     try std.testing.expectEqualStrings(
         \\Model: alpha
         \\Auth: missing
-        \\Permissions: ask
-        \\Workspace: /tmp/fx
+        \\Folder: /tmp/fx
         \\Turns: 0
-        \\Session grants: 0
         \\Step limit: 24
         \\Ultrafast: not requested
         \\Updates: stable
@@ -6115,126 +5548,6 @@ test "doctor's MCP rows say what doctor found for each server it checked" {
         "\"name\":\"slow\",\"source\":\"profile\",\"scope\":\"profile\",\"admission\":null,\"required\":false,\"transport\":\"http\",\"connection\":\"timed_out\",\"authentication\":\"not_checked\"",
         "\"name\":\"unapproved\",\"source\":\"workspace\",\"scope\":\"profile\",\"admission\":\"pending\",\"required\":false,\"transport\":\"stdio\",\"connection\":\"not_checked\",\"authentication\":\"not_checked\"",
     }) |part| try std.testing.expect(std.mem.find(u8, json, part) != null);
-}
-
-test "core permissions snapshot text and json stay stable" {
-    const grants = [_]types.PermissionGrant{
-        .{ .tool_name = @constCast("write_file"), .target_path = @constCast("/tmp/workspace/src/app.zig"), .shell_epoch = 0 },
-        .{ .tool_name = @constCast("run_command"), .target_path = @constCast("/tmp/workspace::npm test"), .shell_epoch = 0 },
-    };
-    const rules = [_]types.PermissionRule{
-        .{ .permission = @constCast("edit"), .pattern = @constCast("src/*"), .action = .allow },
-        .{ .permission = @constCast("open_url"), .pattern = @constCast("*"), .action = .ask },
-    };
-    const snapshot = PermissionsSnapshot{
-        .workspace_root = "/tmp/workspace",
-        .mode = .auto,
-        .grants = &grants,
-        .rules = .{ .rules = @constCast(&rules) },
-    };
-
-    const text = try snapshot.renderText(std.testing.allocator);
-    defer std.testing.allocator.free(text);
-    try std.testing.expectEqualStrings(
-        "[permissions] mode=auto\n[permissions] configured rules:\n - allow edit -> src/*\n - ask open_url -> *\n[permissions] session grants:\n - write_file -> src/app.zig\n - run_command -> /tmp/workspace::npm test\n",
-        text,
-    );
-
-    const json = try snapshot.renderJson(std.testing.allocator);
-    defer std.testing.allocator.free(json);
-    try std.testing.expectEqualStrings(
-        "{\"kind\":\"permissions\",\"mode\":\"auto\",\"grant_count\":2,\"grant_scope\":\"session\",\"runtime_grants_available\":true,\"rules_scope\":\"persistent_config\",\"rules\":[{\"permission\":\"edit\",\"pattern\":\"src/*\",\"action\":\"allow\"},{\"permission\":\"open_url\",\"pattern\":\"*\",\"action\":\"ask\"}],\"grants\":[{\"tool_name\":\"write_file\",\"target_path\":\"/tmp/workspace/src/app.zig\",\"display_target\":\"src/app.zig\"},{\"tool_name\":\"run_command\",\"target_path\":\"/tmp/workspace::npm test\",\"display_target\":\"/tmp/workspace::npm test\"}]}",
-        json,
-    );
-}
-
-test "a rule that names an MCP tool the way an older fx did, or an exact allow of a shared name, is warned about in text and the panel, and JSON keeps its fields" {
-    const alloc = std.testing.allocator;
-    var arena_state = std.heap.ArenaAllocator.init(alloc);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    const cut = "mcp_alias-cut-repro-server-name-that-is-longer-than-sixty-bytes-";
-    // A rule for a plain name covers its tool whatever its alias, so only
-    // the cut and the numbered names are warned about, and a listed tool
-    // whose own name ends in a number is not.
-    const rules = [_]types.PermissionRule{
-        .{ .permission = @constCast(cut), .pattern = @constCast("*"), .action = .allow },
-        .{ .permission = @constCast("mcp_a_b_c_2"), .pattern = @constCast("*"), .action = .deny },
-        .{ .permission = @constCast("mcp_a_b_c_3"), .pattern = @constCast("*"), .action = .ask },
-        .{ .permission = @constCast(cut[0..62] ++ "_2"), .pattern = @constCast("*"), .action = .deny },
-        .{ .permission = @constCast("mcp_my-srv_step_2"), .pattern = @constCast("*"), .action = .deny },
-        .{ .permission = @constCast("mcp_a_b_c"), .pattern = @constCast("*"), .action = .deny },
-        .{ .permission = @constCast("mcp_Team_notes_echo"), .pattern = @constCast("*"), .action = .deny },
-        .{ .permission = @constCast("mcp_fixture_get_item"), .pattern = @constCast("*"), .action = .allow },
-        .{ .permission = @constCast("mcp_fixture_get_item_8010c6f790f03b57"), .pattern = @constCast("*"), .action = .allow },
-        .{ .permission = @constCast("mcp_a_*"), .pattern = @constCast("*"), .action = .deny },
-        .{ .permission = @constCast("mcp_tttttttttttttttttttt-long-server-name-for-the-gate-check-xyz_*"), .pattern = @constCast("*"), .action = .allow },
-        .{ .permission = @constCast("mcp_tttttttttttttttttttt-long-server-name-for-the-gate-check-xyz_*"), .pattern = @constCast("*"), .action = .deny },
-    };
-    const snapshot = PermissionsSnapshot{
-        .workspace_root = "/Users/example/w",
-        .mode = .auto,
-        .grants = &.{},
-        .rules = .{ .rules = @constCast(&rules) },
-        .mcp_permission_names = &.{ "mcp_my-srv_step_2", "mcp_a_b_c", "mcp_fixture_get_item" },
-        .mcp_permission_only_names = &.{"mcp_fixture_get_item"},
-    };
-    const text = try snapshot.renderText(arena);
-    const older = " names an MCP tool the way an older fx did. If fx cut that name short or ended it with a number, ";
-    const in_full = " add the rule again with mcp_, its server, _, and the tool's own name, in full.\n";
-    try std.testing.expect(std.mem.find(u8, text, "[permissions] warning: the rule allow " ++ cut ++ older ++ "this rule allows no tool now, and fx asks before it runs that tool. To allow it without asking," ++ in_full) != null);
-    const denies = "this rule still denies each tool an older fx could have given that name. To deny only the tool you mean,";
-    try std.testing.expect(std.mem.find(u8, text, "[permissions] warning: the rule deny mcp_a_b_c_2" ++ older ++ denies ++ in_full) != null);
-    try std.testing.expect(std.mem.find(u8, text, "[permissions] warning: the rule deny " ++ cut[0..62] ++ "_2" ++ older ++ denies ++ in_full) != null);
-    try std.testing.expect(std.mem.find(u8, text, "[permissions] warning: the rule ask mcp_a_b_c_3" ++ older ++ "fx still asks before it runs each tool an older fx could have given that name. To ask only for the tool you mean," ++ in_full) != null);
-    // A short numbered name holds only the tool whose permission name is what it kept, so no word claims more.
-    try std.testing.expect(std.mem.find(u8, text, "starts the same way") == null);
-    try std.testing.expect(std.mem.find(u8, text, "[permissions] warning: the rule allow mcp_fixture_get_item names an MCP tool by its permission name, not by the name the agent calls it by, so fx now asks before it runs that tool. To allow it without asking, add the rule again with the name the agent calls it by. Ctrl+O shows that name in the agent's search results, and fx mcp call list <server> prints it in a command fx's shell tool runs.\n") != null);
-    try std.testing.expect(std.mem.find(u8, text, "[permissions] warning: the rule allow mcp_tttttttttttttttttttt-long-server-name-for-the-gate-check-xyz_* has more than 47 characters before its first *. When an MCP tool's full name is too long, or has a character a name can't have, the name the agent calls it by keeps only its first 47 characters and ends in a hash, so this rule can't match that name, and fx now asks before it runs such a tool. To allow one without asking, add a rule with the name the agent calls it by. Ctrl+O shows that name in the agent's search results, and fx mcp call list <server> prints it in a command fx's shell tool runs.\n") != null);
-    try std.testing.expectEqual(@as(usize, 6), std.mem.count(u8, text, "[permissions] warning:"));
-    const rows = try snapshot.panelRows(arena);
-    var warned: usize = 0;
-    for (rows) |row| if (std.mem.eql(u8, row.label, "Warning")) {
-        warned += 1;
-        try std.testing.expect(std.mem.startsWith(u8, row.value, "The rule "));
-    };
-    try std.testing.expectEqual(@as(usize, 6), warned);
-    try std.testing.expect(std.mem.find(u8, try snapshot.renderJson(arena), "arning") == null);
-}
-
-test "permissions snapshot text draws escapes in rules and grants as text" {
-    // ESC, BEL, a C1 CSI, and a BiDi override in each field the text shows.
-    const grants = [_]types.PermissionGrant{
-        .{ .tool_name = @constCast("mcp_\x1b[1mwrite"), .target_path = @constCast("/tmp/workspace/src/\x1b]0;t\x07.zig"), .shell_epoch = 0 },
-        .{ .tool_name = @constCast("run_command"), .target_path = @constCast("/tmp/workspace::make \u{009b}31m\u{202e}x"), .shell_epoch = 0 },
-    };
-    const rules = [_]types.PermissionRule{
-        .{ .permission = @constCast("mcp_\u{009b}x"), .pattern = @constCast("src/\x1b[2J*"), .action = .allow },
-    };
-    const snapshot = PermissionsSnapshot{
-        .workspace_root = "/tmp/workspace",
-        .mode = .auto,
-        .grants = &grants,
-        .rules = .{ .rules = @constCast(&rules) },
-    };
-
-    const text = try snapshot.renderText(std.testing.allocator);
-    defer std.testing.allocator.free(text);
-    try std.testing.expectEqualStrings(
-        "[permissions] mode=auto\n[permissions] configured rules:\n - allow mcp_\\u{009b}x -> src/\\x1b[2J*\n[permissions] session grants:\n - mcp_\\x1b[1mwrite -> src/\\x1b]0;t\\x07.zig\n - run_command -> /tmp/workspace::make \\u{009b}31m\\u{202e}x\n",
-        text,
-    );
-}
-
-fn checkGrantTargetAllocationFailures(alloc: Allocator) !void {
-    const grant: types.PermissionGrant = .{ .tool_name = @constCast("edit"), .target_path = @constCast("/tmp/workspace/src/main.zig"), .shell_epoch = 0 };
-    const shown = try displayGrantTarget(alloc, "/tmp/workspace", grant);
-    defer alloc.free(shown);
-    try std.testing.expectEqualStrings("src/main.zig", shown);
-}
-
-test "out of memory while showing a grant relative to the workspace is returned, never the absolute path" {
-    try testing_allocator.expectEachAllocationFailureReturned(checkGrantTargetAllocationFailures, .{});
 }
 
 test "model list explains public-only and rejected-credential catalogs" {
@@ -7081,10 +6394,9 @@ test "core doctor snapshot text and json stay stable" {
     try std.testing.expectEqualStrings(
         "fx doctor  fx 0.0.16\n" ++
             "\n" ++
-            "  Workspace    /tmp/fx\n" ++
+            "  Folder       /tmp/fx\n" ++
             "  Model        alpha\n" ++
             "  Auth         AI_GATEWAY_API_KEY\n" ++
-            "  Permissions  ask\n" ++
             "  Step limit   24\n" ++
             "\n" ++
             "Auth and model\n" ++
@@ -7159,7 +6471,7 @@ test "doctor text wraps long values, details, and fixes under their own columns 
     defer std.testing.allocator.free(text);
     // The path has no space, so it breaks at the edge.
     const workspace =
-        "  Workspace    /Users/example/Developer/a-very-lon\n" ++
+        "  Folder       /Users/example/Developer/a-very-lon\n" ++
         "               g-folder-name-for-wrapping\n";
     const check =
         "  ! install    another fx at /usr/local/bin/fx is\n" ++
@@ -7519,104 +6831,6 @@ test "core upgrade snapshot names the running dev build when an older one is ref
     const text = try snapshot.renderText(std.testing.allocator);
     defer std.testing.allocator.free(text);
     try std.testing.expectEqualStrings("fx dev 1e945b009f01 is already up to date (v0.3.67)\n", text);
-}
-
-test "workspace snapshot renders source availability and mutation in text and json" {
-    const entries = [_]workspace_access.Entry{
-        .{
-            .path = @constCast("/tmp/shared"),
-            .saved = true,
-            .command_line = false,
-            .available = true,
-            .active = true,
-        },
-        .{
-            .path = @constCast("/tmp/run-only"),
-            .saved = false,
-            .command_line = true,
-            .available = true,
-            .active = true,
-        },
-    };
-    const snapshot = WorkspaceSnapshot{
-        .primary_directory = "/tmp/project",
-        .saved_suppressed = false,
-        .additional_directories = &entries,
-        .mutation = .{
-            .action = "remove",
-            .path = "/tmp/removed",
-            .saved_changed = false,
-            .runtime_changed = true,
-            .launch_flag_can_restore = true,
-        },
-    };
-
-    const text_output = try snapshot.renderText(std.testing.allocator);
-    defer std.testing.allocator.free(text_output);
-    try std.testing.expect(std.mem.find(u8, text_output, "[workspace] remove /tmp/removed saved_changed=false runtime_changed=true launch_flag_can_restore=true") != null);
-    try std.testing.expect(std.mem.find(u8, text_output, "warning: repeating --add-dir can restore removed access on the next launch") != null);
-    try std.testing.expect(std.mem.find(u8, text_output, "/tmp/run-only saved=false command_line=true available=true active=true") != null);
-
-    const json_output = try snapshot.renderJson(std.testing.allocator);
-    defer std.testing.allocator.free(json_output);
-    try std.testing.expectEqualStrings(
-        "{\"kind\":\"workspace\",\"action\":\"remove\",\"changed\":true,\"primary_directory\":\"/tmp/project\",\"saved_suppressed\":false,\"limit\":16,\"path\":\"/tmp/removed\",\"saved_changed\":false,\"runtime_changed\":true,\"launch_flag_can_restore\":true,\"additional_directories\":[{\"path\":\"/tmp/shared\",\"saved\":true,\"command_line\":false,\"available\":true,\"active\":true},{\"path\":\"/tmp/run-only\",\"saved\":false,\"command_line\":true,\"available\":true,\"active\":true}]}",
-        json_output,
-    );
-
-    var saved_only = snapshot;
-    saved_only.mutation = .{
-        .action = "remove",
-        .path = "/tmp/shared",
-        .saved_changed = true,
-        .runtime_changed = true,
-    };
-    const saved_text = try saved_only.renderText(std.testing.allocator);
-    defer std.testing.allocator.free(saved_text);
-    try std.testing.expect(std.mem.find(u8, saved_text, "launch_flag_can_restore=false") != null);
-    try std.testing.expect(std.mem.find(u8, saved_text, "warning: repeating --add-dir") == null);
-
-    const saved_json = try saved_only.renderJson(std.testing.allocator);
-    defer std.testing.allocator.free(saved_json);
-    try std.testing.expect(std.mem.find(u8, saved_json, "\"launch_flag_can_restore\":false") != null);
-}
-
-test "workspace errors expose shared user-facing copy" {
-    try std.testing.expectEqualStrings("path is invalid", workspaceErrorMessage(error.InvalidPath).?);
-    try std.testing.expectEqualStrings(
-        "directory is not configured as an additional workspace",
-        workspaceErrorMessage(error.UnknownAdditionalDirectory).?,
-    );
-    try std.testing.expectEqualStrings(
-        "the primary workspace cannot be added or removed",
-        workspaceErrorMessage(error.PrimaryDirectory).?,
-    );
-    try std.testing.expectEqualStrings(
-        "additional directory limit reached",
-        workspaceErrorMessage(error.TooManyDirectories).?,
-    );
-    try std.testing.expect(workspaceErrorMessage(error.InvalidWorkspaceArgs) == null);
-}
-
-test "workspace text snapshot terminal-encodes paths" {
-    const entries = [_]workspace_access.Entry{.{
-        .path = @constCast("/tmp/shared\x1b[31m\n"),
-        .saved = true,
-        .command_line = false,
-        .available = true,
-        .active = true,
-    }};
-    const output = try (WorkspaceSnapshot{
-        .primary_directory = "/tmp/project\r",
-        .saved_suppressed = false,
-        .additional_directories = &entries,
-    }).renderText(std.testing.allocator);
-    defer std.testing.allocator.free(output);
-
-    try std.testing.expect(std.mem.find(u8, output, "\\x1b[31m\\x0a") != null);
-    try std.testing.expect(std.mem.find(u8, output, "project\\x0d") != null);
-    try std.testing.expect(std.mem.findScalar(u8, output, 0x1b) == null);
-    try std.testing.expect(std.mem.findScalar(u8, output, '\r') == null);
 }
 
 test "usage text and JSON render the same AI Gateway facts" {
@@ -8076,7 +7290,7 @@ test "hook list renders text and JSON from one snapshot" {
         \\lint   PreToolUse  Bash     runs             /home/visitor/.fx/hooks.json
         \\notes  Stop        -        waits for trust  /work/app/.fx/hooks.json
         \\
-        \\2 hooks: 1 running, 1 waiting for trust. Run fx hook trust to trust them.
+        \\2 hooks: 1 running, 1 waiting for trust. Review a hook with fx hook show ID and enable it with fx hook enable ID.
         \\
         \\Problems:
         \\  /work/app/.fx/hooks.json (hooks.Nope): unknown event Nope
@@ -8127,7 +7341,7 @@ test "hook list with no hooks names the files it reads and a refused trust file"
     const text = try snapshot.render(alloc, .text);
     defer alloc.free(text);
     try std.testing.expectEqualStrings(
-        "Hooks for /work/app\nNo hooks for this workspace.\nfx reads hook files from:\n  /home/visitor/.fx/hooks.json\n  /work/app/.fx/hooks.json\n",
+        "Hooks for /work/app\nNo hooks for this folder.\nfx reads hook files from:\n  /home/visitor/.fx/hooks.json\n  /work/app/.fx/hooks.json\n",
         text,
     );
 
@@ -8140,55 +7354,13 @@ test "hook list with no hooks names the files it reads and a refused trust file"
     try std.testing.expect(std.mem.find(u8, refused_json, "\"trust_refused\":true,\"hooks\":[]") != null);
 }
 
-test "hook trust, untrust, and state render text and JSON" {
+test "hook state renders text and JSON" {
     const alloc = std.testing.allocator;
     const file = "/home/visitor/.fx/hooks-trust.json";
-    const listed_hooks = [_]folder_trust.ListedHook{.{ .id = "lint", .event = "PreToolUse", .matcher = "shell", .command = "./check.sh" }};
-    const listed = [_]folder_trust.ListedFile{.{
-        .hook_file = .{ .path = "/work/app/.fx/hooks.json", .file_index = 0, .file_layer = .project, .layer = .project, .hooks_sha256 = @splat(0), .state = .waits_for_trust },
-        .shown = ".fx/hooks.json",
-        .hooks = &listed_hooks,
-    }};
-
-    const one: HookTrustSnapshot = .{ .trusted = &.{"lint"}, .file = file, .folder = "/work/app", .files = &listed, .mcp = true };
-    const one_text = try one.render(alloc, .text);
-    defer alloc.free(one_text);
-    try std.testing.expectEqualStrings(
-        "Trusted this folder: /work/app\n  .fx/hooks.json\n    lint  PreToolUse shell: ./check.sh\nTrusted the servers in .mcp.json.\nSaved to /home/visitor/.fx/hooks-trust.json.\n",
-        one_text,
-    );
-    const one_json = try one.render(alloc, .json);
-    defer alloc.free(one_json);
-    try std.testing.expectEqualStrings(
-        "{\"kind\":\"hook_trust\",\"trusted\":[\"lint\"],\"file\":\"/home/visitor/.fx/hooks-trust.json\",\"folder\":\"/work/app\",\"files\":[{\"path\":\"/work/app/.fx/hooks.json\",\"hooks\":[{\"id\":\"lint\",\"event\":\"PreToolUse\",\"matcher\":\"shell\",\"command\":\"./check.sh\"}]}],\"mcp\":true}",
-        one_json,
-    );
-
-    const none: HookTrustSnapshot = .{ .trusted = &.{}, .file = file, .folder = "/work/app" };
-    const none_text = try none.render(alloc, .text);
-    defer alloc.free(none_text);
-    try std.testing.expectEqualStrings("No hooks in this folder wait for trust: /work/app\n", none_text);
-
-    const removed: HookUntrustSnapshot = .{ .folder = "/work/app", .removed = true, .file = file };
-    const removed_text = try removed.render(alloc, .text);
-    defer alloc.free(removed_text);
-    try std.testing.expectEqualStrings("Removed the trust of this folder: /work/app. Its hooks wait for trust again. Saved to /home/visitor/.fx/hooks-trust.json.\n", removed_text);
-    const kept: HookUntrustSnapshot = .{ .folder = "/work/app", .removed = false, .file = file };
-    const kept_json = try kept.render(alloc, .json);
-    defer alloc.free(kept_json);
-    try std.testing.expectEqualStrings("{\"kind\":\"hook_untrust\",\"folder\":\"/work/app\",\"removed\":false,\"mcp\":false,\"file\":\"/home/visitor/.fx/hooks-trust.json\"}", kept_json);
-    const with_servers: HookUntrustSnapshot = .{ .folder = "/work/app", .removed = true, .mcp = true, .file = file };
-    const with_servers_text = try with_servers.render(alloc, .text);
-    defer alloc.free(with_servers_text);
-    try std.testing.expectEqualStrings(
-        "Removed the trust of this folder: its hooks and the servers in .mcp.json. They wait for trust again in /work/app. Saved to /home/visitor/.fx/hooks-trust.json.\n",
-        with_servers_text,
-    );
-
     const off: HookStateSnapshot = .{ .id = "lint", .disabled = true, .file = file };
     const off_text = try off.render(alloc, .text);
     defer alloc.free(off_text);
-    try std.testing.expectEqualStrings("Disabled hook lint for this workspace. Saved to /home/visitor/.fx/hooks-trust.json.\n", off_text);
+    try std.testing.expectEqualStrings("Disabled hook lint for this folder. Saved to /home/visitor/.fx/hooks-trust.json.\n", off_text);
     const off_json = try off.render(alloc, .json);
     defer alloc.free(off_json);
     try std.testing.expectEqualStrings("{\"kind\":\"hook_state\",\"id\":\"lint\",\"disabled\":true,\"file\":\"/home/visitor/.fx/hooks-trust.json\"}", off_json);
@@ -8197,14 +7369,14 @@ test "hook trust, untrust, and state render text and JSON" {
 test "a refused trust change renders its failure as JSON" {
     const alloc = std.testing.allocator;
     const failure: CommandFailureSnapshot = .{
-        .kind = "hook_trust",
+        .kind = "hook_state",
         .message = "The trust file was refused: other users can write this file; fx runs no hook until you run chmod go-w on it",
         .code = "TrustFileRefused",
     };
     const json = try failure.renderJson(alloc);
     defer alloc.free(json);
     try std.testing.expectEqualStrings(
-        "{\"kind\":\"hook_trust\",\"error\":\"The trust file was refused: other users can write this file; fx runs no hook until you run chmod go-w on it\",\"code\":\"TrustFileRefused\"}",
+        "{\"kind\":\"hook_state\",\"error\":\"The trust file was refused: other users can write this file; fx runs no hook until you run chmod go-w on it\",\"code\":\"TrustFileRefused\"}",
         json,
     );
 }
@@ -8234,7 +7406,7 @@ test "the list hint is left out when the trust file is refused" {
 
     const text = try snapshot.render(alloc, .text);
     defer alloc.free(text);
-    try std.testing.expect(std.mem.find(u8, text, "Run fx hook trust") == null);
+    try std.testing.expect(std.mem.find(u8, text, "fx hook enable") == null);
     try std.testing.expect(std.mem.find(u8, text, "1 waiting for trust.\n") != null);
 }
 
@@ -8319,7 +7491,7 @@ test "hook text escapes control bytes from the hook's own text in each text rend
         \\ID           EVENT       MATCHER        STATUS           FILE
         \\bad\x1b[31m  PreToolUse  shell\x1b[31m  waits for trust  /fixture/.fx/hooks.json
         \\
-        \\1 hook: 0 running, 1 waiting for trust. Run fx hook trust to trust them.
+        \\1 hook: 0 running, 1 waiting for trust. Review a hook with fx hook show ID and enable it with fx hook enable ID.
         \\
     , list_text);
 
@@ -8583,10 +7755,8 @@ test "status omits Vercel AI Gateway when only Google plan or key is connected" 
         \\[status] auth=Google AI Ultra plan
         \\[status] connected_providers=Google
         \\[status] auth_refreshable=true
-        \\[status] permission_mode=auto
-        \\[status] workspace=/tmp/fx
+        \\[status] folder=/tmp/fx
         \\[status] history_turns=0
-        \\[status] session_permission_grants=0
         \\[status] agent_step_limit=24
         \\[status] ultrafast_requested=false
         \\
@@ -8626,10 +7796,8 @@ test "status omits Vercel AI Gateway when only Google plan or key is connected" 
         \\[status] auth=configured provider
         \\[status] connected_providers=custom, Google
         \\[status] auth_refreshable=false
-        \\[status] permission_mode=auto
-        \\[status] workspace=/tmp/fx
+        \\[status] folder=/tmp/fx
         \\[status] history_turns=0
-        \\[status] session_permission_grants=0
         \\[status] agent_step_limit=24
         \\[status] ultrafast_requested=false
         \\
@@ -8667,10 +7835,8 @@ test "status omits Vercel AI Gateway when only Google plan or key is connected" 
         \\[status] auth=Gemini API key
         \\[status] connected_providers=Google
         \\[status] auth_refreshable=false
-        \\[status] permission_mode=auto
-        \\[status] workspace=/tmp/fx
+        \\[status] folder=/tmp/fx
         \\[status] history_turns=0
-        \\[status] session_permission_grants=0
         \\[status] agent_step_limit=24
         \\[status] ultrafast_requested=false
         \\
@@ -8966,15 +8132,10 @@ test "golden byte-exact text and JSON for output_contracts snapshots" {
         "{\"kind\":\"hook_test\",\"event\":\"pre_tool_use\",\"ran\":1,\"decision\":\"allow\",\"reason\":\"clean\",\"decided_by\":\"h1\",\"updated_input\":{\"x\":1},\"additional_context\":null,\"continue_reason\":null,\"stop_reason\":null,\"updated_output\":null,\"retry\":true,\"notices\":[{\"kind\":\"warn\",\"hook_id\":\"h1\",\"text\":\"heads up\"}],\"trust_refused\":false,\"skipped_waiting\":1}",
     );
 
-    // 4. HookUntrustSnapshot + HookStateSnapshot
-    try expect.pair(
-        HookUntrustSnapshot{ .folder = "/Users/example/w", .removed = true, .mcp = true, .file = "/Users/example/.fx/trust.json" },
-        "Removed the trust of this folder: its hooks and the servers in .mcp.json. They wait for trust again in /Users/example/w. Saved to /Users/example/.fx/trust.json.\n",
-        "{\"kind\":\"hook_untrust\",\"folder\":\"/Users/example/w\",\"removed\":true,\"mcp\":true,\"file\":\"/Users/example/.fx/trust.json\"}",
-    );
+    // 4. HookStateSnapshot
     try expect.pair(
         HookStateSnapshot{ .id = "h1", .disabled = true, .file = "/Users/example/.fx/trust.json" },
-        "Disabled hook h1 for this workspace. Saved to /Users/example/.fx/trust.json.\n",
+        "Disabled hook h1 for this folder. Saved to /Users/example/.fx/trust.json.\n",
         "{\"kind\":\"hook_state\",\"id\":\"h1\",\"disabled\":true,\"file\":\"/Users/example/.fx/trust.json\"}",
     );
 
@@ -8984,38 +8145,6 @@ test "golden byte-exact text and JSON for output_contracts snapshots" {
     try std.testing.expectEqualStrings(
         "{\"kind\":\"status\",\"error\":\"missing value\",\"code\":\"bad_arg\"}",
         fail_json,
-    );
-
-    // 6. WorkspaceSnapshot (text + interactive + json)
-    const add_dirs = [_]workspace_access.Entry{.{
-        .path = @constCast("/Users/example/extra"),
-        .saved = true,
-        .command_line = false,
-        .available = true,
-        .active = true,
-    }};
-    const ws_snap: WorkspaceSnapshot = .{
-        .primary_directory = "/Users/example/w",
-        .saved_suppressed = false,
-        .additional_directories = &add_dirs,
-        .mutation = .{
-            .action = "add",
-            .path = "/Users/example/extra",
-            .saved_changed = true,
-            .runtime_changed = true,
-            .launch_flag_can_restore = true,
-        },
-    };
-    try expect.pair(
-        ws_snap,
-        "[workspace] primary=/Users/example/w\n[workspace] saved_suppressed=false limit=16\n[workspace] add /Users/example/extra saved_changed=true runtime_changed=true launch_flag_can_restore=true\n[workspace] warning: repeating --add-dir can restore removed access on the next launch\n[workspace] additional directories:\n - /Users/example/extra saved=true command_line=false available=true active=true\n",
-        "{\"kind\":\"workspace\",\"action\":\"add\",\"changed\":true,\"primary_directory\":\"/Users/example/w\",\"saved_suppressed\":false,\"limit\":16,\"path\":\"/Users/example/extra\",\"saved_changed\":true,\"runtime_changed\":true,\"launch_flag_can_restore\":true,\"additional_directories\":[{\"path\":\"/Users/example/extra\",\"saved\":true,\"command_line\":false,\"available\":true,\"active\":true}]}",
-    );
-    const ws_inter = try ws_snap.renderInteractiveBody(alloc);
-    defer alloc.free(ws_inter);
-    try std.testing.expectEqualStrings(
-        "primary=/Users/example/w\nsaved_suppressed=false limit=16\nadd /Users/example/extra saved_changed=true runtime_changed=true launch_flag_can_restore=true\nwarning: repeating --add-dir can restore removed access on the next launch\nadditional directories:\n - /Users/example/extra saved=true command_line=false available=true active=true",
-        ws_inter,
     );
 
     // 7. ConfigChangeSnapshot
@@ -9061,18 +8190,6 @@ test "golden byte-exact text and JSON for output_contracts snapshots" {
         "{\"kind\":\"mod_show\",\"name\":\"demo\",\"version\":\"1.2.3\",\"status\":\"on\",\"on\":true,\"description\":\"example mod\",\"source\":\"/tmp/demo\",\"ref\":null,\"commit\":null,\"pinned\":false,\"path\":null,\"error\":null,\"providers\":[{\"name\":\"local\",\"protocol\":\"openai-responses\",\"base_url\":\"http://127.0.0.1:8080\",\"command\":null,\"sends\":[{\"env\":\"MY_KEY\",\"header\":\"Authorization\"}]}],\"skills\":[\"s1\"],\"skills_more_count\":0,\"profiles\":[],\"profiles_more_count\":0,\"themes\":[\"t1\"],\"themes_more_count\":0,\"mcp\":[]}",
     );
 
-    // 9. PermissionsSnapshot
-    const pgrants = [_]types.PermissionGrant{.{
-        .tool_name = @constCast("edit_file"),
-        .target_path = @constCast("/Users/example/w/a.zig"),
-        .shell_epoch = 0,
-    }};
-    try expect.pair(
-        PermissionsSnapshot{ .workspace_root = "/Users/example/w", .mode = .auto, .grants = &pgrants },
-        "[permissions] mode=auto\n[permissions] configured rules: (none)\n[permissions] session grants:\n - edit_file -> a.zig\n",
-        "{\"kind\":\"permissions\",\"mode\":\"auto\",\"grant_count\":1,\"grant_scope\":\"session\",\"runtime_grants_available\":true,\"rules_scope\":\"persistent_config\",\"rules\":[],\"grants\":[{\"tool_name\":\"edit_file\",\"target_path\":\"/Users/example/w/a.zig\",\"display_target\":\"a.zig\"}]}",
-    );
-
     // 10. StatusSnapshot + SessionSummarySnapshot
     try expect.pair(
         StatusSnapshot{
@@ -9091,7 +8208,7 @@ test "golden byte-exact text and JSON for output_contracts snapshots" {
             .ultrafast_requested = false,
             .hooks = .{ .summary = .{ .enabled = true, .count = 2, .trusted = 1, .waiting = 1, .disabled = 0, .trust_refused = false, .problems = &.{} } },
         },
-        "[status] model=anthropic/claude-opus-5.5\n[status] model_origin=settings\n[status] update_channel=stable\n[status] build_channel=stable\n[status] build_revision=abc1234\n[status] auth=fx login\n[status] auth_refreshable=true\n[status] team=demo-team\n[status] permission_mode=auto\n[status] workspace=/Users/example/w\n[status] hooks=2 (1 trusted, 1 waiting for trust)\n[status] fx_home=/Users/example/.fx\n[status] history_turns=2\n[status] session_permission_grants=1\n[status] agent_step_limit=50\n[status] ultrafast_requested=false\n",
+        "[status] model=anthropic/claude-opus-5.5\n[status] model_origin=settings\n[status] update_channel=stable\n[status] build_channel=stable\n[status] build_revision=abc1234\n[status] auth=fx login\n[status] auth_refreshable=true\n[status] team=demo-team\n[status] folder=/Users/example/w\n[status] hooks=2 (1 trusted, 1 waiting for trust)\n[status] fx_home=/Users/example/.fx\n[status] history_turns=2\n[status] agent_step_limit=50\n[status] ultrafast_requested=false\n",
         "{\"kind\":\"status\",\"model\":\"anthropic/claude-opus-5.5\",\"model_origin\":\"settings\",\"update_channel\":\"stable\",\"build_channel\":\"stable\",\"build_revision\":\"abc1234\",\"auth\":\"fx login\",\"auth_refreshable\":true,\"team\":\"demo-team\",\"permission_mode\":\"auto\",\"workspace\":\"/Users/example/w\",\"fx_home\":\"/Users/example/.fx\",\"history_turns\":2,\"session_permission_grants\":1,\"agent_step_limit\":50,\"ultrafast_requested\":false,\"hooks\":{\"enabled\":true,\"count\":2,\"trusted\":1,\"waiting\":1,\"changed\":0,\"disabled\":0,\"problems\":0,\"trust_refused\":false}}",
     );
 

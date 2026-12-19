@@ -2291,7 +2291,7 @@ test "skill resources continue on line-safe UTF-8 boundaries and reject unsafe i
         loadByIdentity(alloc, catalog, "workflow", null, "assets/binary.bin", 0, limits, tool_result_limits.default_max_tool_result_bytes),
     );
 
-    limits.skill_file_bytes = .{ .value = .{ .bytes = 4 }, .source = .user_workspace };
+    limits.skill_file_bytes = .{ .value = .{ .bytes = 4 }, .source = .user_global };
     inline for (.{ "assets/invalid-before-limit.bin", "assets/invalid-at-limit.bin", "assets/invalid-after-limit.bin" }) |resource| {
         try std.testing.expectError(
             error.BinarySkillResource,
@@ -2302,7 +2302,7 @@ test "skill resources continue on line-safe UTF-8 boundaries and reject unsafe i
     defer freeExecuteResult(alloc, capped);
     try expectContains(capped.modelOutput(), "one\n");
     try expectContains(capped.modelOutput(), "name=\"skill_file_bytes\" action=\"blocked_remainder\"");
-    try expectContains(capped.modelOutput(), "effective_bytes=\"4\" source=\"workspace settings\"");
+    try expectContains(capped.modelOutput(), "effective_bytes=\"4\" source=\"global settings\"");
 
     const blocked = try loadByIdentity(alloc, catalog, "workflow", null, "assets/data.txt", 4, limits, tool_result_limits.default_max_tool_result_bytes);
     defer freeExecuteResult(alloc, blocked);

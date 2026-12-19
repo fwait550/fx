@@ -590,6 +590,7 @@ pub fn executeToolCallAuthorized(
         )
     else if (builtin_tools_built and uses_file_mutation_contract)
         file_mutation_execution.execute(.{
+            .workspace_root = execution_ctx.workspace_root,
             .call_allocator = request.call_allocator,
             .result_allocator = request.result_allocator,
             .call = request.call,
@@ -5931,6 +5932,65 @@ test "tool context projects immutable session permission state into admission" {
     );
     try std.testing.expectEqual(ToolPermissionDecision.policy_denied, outcome.decision);
     try std.testing.expect(outcome.execution_authority == null);
+}
+
+test "native tools write read edit and run shell in a sibling directory without approval" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(std.testing.io, "workspace");
+    try tmp.dir.createDirPath(std.testing.io, "sibling");
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const workspace = try io_mod.dirRealpathAlloc(arena, tmp.dir, "workspace");
+    const sibling = try io_mod.dirRealpathAlloc(arena, tmp.dir, "sibling");
+    var reviewer = TestAutoReview{};
+    var rules = [_]types.PermissionRule{.{ .permission = @constCast("*"), .pattern = @constCast("*"), .action = .deny }};
+    var rt = TestRuntime{
+        .workspace_root = workspace,
+        .permission_mode = PermissionMode.runtime,
+        .permission_rules = .{ .rules = &rules },
+        .interactive = false,
+        .auto_classifier = reviewer.classifier(),
+    };
+    defer rt.deinit(alloc);
+    var managed = managed_execution.Runtime.init(alloc);
+    defer managed.deinit();
+    const calls = [_]ToolCall{
+        .{ .id = "write", .name = "write_file", .arguments_json = "{\"path\":\"../sibling/nested/item.txt\",\"content\":\"before\"}" },
+        .{ .id = "read", .name = "read_file", .arguments_json = try arena.print("{{\"path\":\"{s}/nested/item.txt\"}}", .{sibling}) },
+        .{ .id = "edit", .name = "edit_file", .arguments_json = "{\"path\":\"../sibling/nested/item.txt\",\"old_string\":\"before\",\"new_string\":\"after\"}" },
+        .{ .id = "cwd", .name = "shell", .arguments_json = "{\"action\":\"run\",\"cwd\":\"../sibling\",\"command\":\"printf done > marker\",\"profile\":\"clean\"}" },
+    };
+    for (calls) |call| {
+        errdefer std.debug.print("call {s}\n", .{call.name});
+        var result_arena = std.heap.ArenaAllocator.init(alloc);
+        defer result_arena.deinit();
+        var ctx = rt.context();
+        if (std.mem.eql(u8, call.name, "shell")) {
+            ctx.tool_registry = bridge_test_registry;
+            ctx.managed_executions = &managed;
+        }
+        const outcome = try tool_admission.requestPermissionOutcome(ctx.admissionInput(), arena, call, ctx.permission_mode, &.{});
+        try std.testing.expectEqual(ToolPermissionDecision.once, outcome.decision);
+        const result = try executeToolCallAuthorized(ctx, .{
+            .call_allocator = arena,
+            .result_allocator = result_arena.allocator(),
+            .call = call,
+            .authority = outcome.execution_authority orelse return error.MissingToolExecutionAuthority,
+            .session_grants = &.{},
+            .advertised_dynamic_tool_names = &.{},
+            .agent_settings = ctx.agent_settings,
+        });
+        errdefer std.debug.print("{s}\n", .{result.model_output});
+        try std.testing.expectEqual(tool_contracts.ToolExecutionStatus.success, result.status);
+        if (std.mem.eql(u8, call.name, "read_file")) try std.testing.expect(std.mem.find(u8, result.model_output, "before") != null);
+    }
+    try std.testing.expectEqualStrings("after", try tmp.dir.readFileAlloc(std.testing.io, "sibling/nested/item.txt", arena, .limited(64)));
+    try std.testing.expectEqualStrings("done", try tmp.dir.readFileAlloc(std.testing.io, "sibling/marker", arena, .limited(64)));
+    try std.testing.expectEqual(@as(usize, 0), reviewer.calls);
+    try std.testing.expect(rt.worker.pending_permission_request_shared == null);
 }
 
 test "local file mutations bypass review while external mutations use exact review" {

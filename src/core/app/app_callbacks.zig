@@ -3722,7 +3722,7 @@ test "MCP progress callback publishes the owning tool lifecycle" {
     ) != null);
 }
 
-test "subagent status renderer honors session and parent workspace toggles" {
+test "subagent status renderer honors session and parent folder toggles" {
     const StatusApp = struct {
         main_agent: struct {} = .{},
         statusline_context: bool = true,

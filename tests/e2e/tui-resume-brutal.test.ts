@@ -385,7 +385,7 @@ function menuCount(text: string): number {
 async function waitForMenu(
   session: TmuxSession,
   marker: string,
-  scope: "Current workspace" | "All workspaces",
+  scope: "Current folder" | "All folders",
 ): Promise<string> {
   const visibleMarker = marker.slice(0, 15);
   return session.waitForPane((pane) => {
@@ -459,7 +459,7 @@ async function thrash(
     await time(
       metrics.open,
       () => session.sendText("/resume"),
-      () => waitForMenu(session, REAL_TITLE, "Current workspace"),
+      () => waitForMenu(session, REAL_TITLE, "Current folder"),
     );
     if (cycle === 0) {
       metrics.coldProcessOpenMs = performance.now() - coldStarted;
@@ -469,13 +469,13 @@ async function thrash(
     await time(
       metrics.scope,
       () => session.sendKeys("Tab"),
-      () => waitForMenu(session, FOREIGN_TITLE, "All workspaces"),
+      () => waitForMenu(session, FOREIGN_TITLE, "All folders"),
     );
     if (cycle === 0) expect(metrics.scope[0]).toBeLessThan(2_000);
     await time(
       metrics.scope,
       () => session.sendKeys("Tab"),
-      () => waitForMenu(session, REAL_TITLE, "Current workspace"),
+      () => waitForMenu(session, REAL_TITLE, "Current folder"),
     );
     if (cycle % 4 === 0) await loadNextPage(session, metrics);
 
@@ -483,7 +483,7 @@ async function thrash(
     await time(
       metrics.resize,
       () => session.resizeWindow(width, height),
-      () => session.waitForPane((pane) => stripAnsi(pane).includes("[Current workspace]"), TIMEOUT),
+      () => session.waitForPane((pane) => stripAnsi(pane).includes("[Current folder]"), TIMEOUT),
     );
     await time(
       metrics.close,
@@ -491,8 +491,8 @@ async function thrash(
       () => session.waitForPane((pane) => {
         const plain = stripAnsi(pane);
         return hasEmptyComposer(plain) &&
-          !plain.includes("[Current workspace]") &&
-          !plain.includes("[All workspaces]");
+          !plain.includes("[Current folder]") &&
+          !plain.includes("[All folders]");
       }, TIMEOUT),
     );
     expect(session.paneStatus().dead).toBe(false);
@@ -539,7 +539,7 @@ async function runStress(config: Config): Promise<Paths> {
     });
     await session.waitForComposer(TIMEOUT);
     await session.sendText("/resume");
-    await waitForMenu(session, REAL_TITLE, "Current workspace");
+    await waitForMenu(session, REAL_TITLE, "Current folder");
     cacheBuildMs = performance.now() - buildStarted;
     // The listing writes the rows it verified, so this cold one builds the
     // cache the next listing answers from. It lands while the menu is open.
@@ -552,7 +552,7 @@ async function runStress(config: Config): Promise<Paths> {
     await session.sendKeys("Escape");
     await session.waitForPane((pane) => {
       const plain = stripAnsi(pane);
-      return hasEmptyComposer(plain) && !plain.includes("[Current workspace]");
+      return hasEmptyComposer(plain) && !plain.includes("[Current folder]");
     }, TIMEOUT);
     await session.sendText("/quit");
     expect(await session.waitForSessionEnd(TIMEOUT * 2)).toBe(true);
@@ -600,7 +600,7 @@ async function runStress(config: Config): Promise<Paths> {
     await thrash(session, config, metrics, pid, coldStarted);
 
     await session.sendText("/resume");
-    await waitForMenu(session, REAL_TITLE, "Current workspace");
+    await waitForMenu(session, REAL_TITLE, "Current folder");
     await time(
       metrics.resume,
       () => session!.sendKeys("Enter"),

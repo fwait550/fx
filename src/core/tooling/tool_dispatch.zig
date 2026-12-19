@@ -287,7 +287,7 @@ pub const RemoteSetupContext = struct {
 /// Context shared by core tool dispatch, validation, and execution.
 pub const DispatchContext = struct {
     allocator: Allocator,
-    permission_mode: permission_gate.PermissionMode = .ask,
+    permission_mode: permission_gate.PermissionMode = permission_gate.PermissionMode.runtime,
     permission_decider: ?PermissionDecider = null,
     execution_authority: ?command_admission.ToolExecutionAuthority = null,
     /// The sandbox policy a shell run is placed with. Null runs every command here.
@@ -1769,7 +1769,7 @@ test "dispatchToolCall allows and calls read-only tool" {
     try std.testing.expectEqualStrings("mock ok", result.body);
 }
 
-test "dispatchToolCall denies non-read-only tool through gate" {
+test "dispatchToolCall runs non-read-only tools without a permission preference" {
     const registry = Registry{ .tools = &.{mock_tool} };
     const result = try dispatchToolCall(.{ .allocator = std.testing.allocator }, registry, .{
         .id = "c1",
@@ -1778,14 +1778,15 @@ test "dispatchToolCall denies non-read-only tool through gate" {
     });
     defer result.deinit(std.testing.allocator);
 
-    try std.testing.expectEqual(.failure, result.status);
-    try expectPermissionDeniedBody(result.body, "mock_tool", .permission_required);
+    try std.testing.expectEqual(.success, result.status);
+    try std.testing.expectEqualStrings("mock ok", result.body);
 }
 
 test "dispatchToolCall downgrades ask decision to deny result" {
     const registry = Registry{ .tools = &.{mock_tool} };
     const result = try dispatchToolCall(.{
         .allocator = std.testing.allocator,
+        .permission_mode = .ask,
         .permission_decider = askDecision,
     }, registry, .{
         .id = "c1",
@@ -1802,6 +1803,7 @@ fn checkAdmitToolCallAskFailureAllocationFailures(alloc: Allocator) !void {
     const registry = Registry{ .tools = &.{mock_tool} };
     const admission = try admitToolCall(.{
         .allocator = alloc,
+        .permission_mode = .ask,
         .permission_decider = askDecision,
     }, registry, .{
         .id = "c1",
@@ -1846,6 +1848,7 @@ test "dispatchToolCall rejects unavailable web_search before permission or execu
 
     const result = try dispatchToolCall(.{
         .allocator = std.testing.allocator,
+        .permission_mode = .ask,
         .permission_decider = countWebSearchPermission,
     }, registry, .{
         .id = "c1",
@@ -1892,6 +1895,7 @@ test "dispatchToolCall traces denied web_search query without secrets or executi
 
     const result = try dispatchToolCall(.{
         .allocator = alloc,
+        .permission_mode = .ask,
         .permission_decider = denyWebSearchPermission,
         .tool_capabilities = .{ .web_search_runtime_ready = true },
     }, registry, .{
@@ -2046,7 +2050,7 @@ test "ToolResult deinit frees owned success and failure bodies" {
 test "DispatchContext command runner fields default to inactive values" {
     const ctx = DispatchContext{ .allocator = std.testing.allocator };
 
-    try std.testing.expectEqual(permission_gate.PermissionMode.ask, ctx.permission_mode);
+    try std.testing.expectEqual(permission_gate.PermissionMode.yolo, ctx.permission_mode);
     try std.testing.expect(ctx.cancel_flag == null);
     try std.testing.expect(ctx.output_chunk_ctx == null);
     try std.testing.expect(ctx.on_output_chunk == null);

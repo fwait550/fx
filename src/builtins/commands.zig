@@ -74,7 +74,7 @@ const sessions_limit_flag = std.fmt.comptimePrint("--limit <1-{d}>", .{sessions_
 
 const sessions_option_docs = [_]command_specs.OptionDoc{
     .{ .flag = "--live", .description = "List only the sessions an fx process has open now, with their subagents" },
-    .{ .flag = "--all", .description = "List saved sessions across every workspace in this profile" },
+    .{ .flag = "--all", .description = "List saved sessions from every folder in this profile" },
     .{ .flag = sessions_limit_flag, .description = "Set the maximum sessions returned per page" },
     .{ .flag = "--cursor <cursor>", .description = "Continue from a prior sessions result" },
     json_option,
@@ -129,15 +129,6 @@ const upgrade_option_docs = [_]command_specs.OptionDoc{
     json_option,
 };
 
-const workspace_option_docs = [_]command_specs.OptionDoc{json_option};
-
-const workspace_subcommands = [_]command_specs.SubcommandDoc{
-    .{ .usage = "list", .description = "List the primary and additional directories (default)" },
-    .{ .usage = "add PATH", .description = "Persist an existing additional directory" },
-    .{ .usage = "remove PATH", .description = "Remove an additional directory" },
-    .{ .usage = "clear", .description = "Remove all additional directories" },
-};
-
 pub const theme_subcommands = [_]command_specs.SubcommandDoc{
     .{ .usage = "list", .description = "List the themes /theme offers, with why one does not load (default)", .options = &.{json_option}, .aliases = &.{"ls"} },
     .{ .usage = "show", .description = "Show the theme in use, where it comes from, and its light or dark mode", .options = &.{json_option} },
@@ -163,7 +154,6 @@ const config_parse_option_docs = config_options ++ config_schema_options;
 
 const config_options = [_]command_specs.OptionDoc{
     .{ .flag = "--global", .description = "Only the profile's own settings" },
-    .{ .flag = "--workspace", .description = "Only this workspace's override in the profile (list and get)" },
     .{ .flag = "--show-origin", .description = "Start each line with where the value is set" },
     json_option,
 };
@@ -173,8 +163,8 @@ const config_options = [_]command_specs.OptionDoc{
 /// out (`TopLevelRegistry.withoutChildCooperation`), so help shows no trace
 /// of them.
 const session_subcommands_base = [_]command_specs.SubcommandDoc{
-    .{ .usage = "last", .description = "Inspect the current workspace session" },
-    .{ .usage = "resume [last|<id>|<folder>]", .description = "Resume the latest workspace session or a session by id" },
+    .{ .usage = "last", .description = "Inspect the latest session for this folder" },
+    .{ .usage = "resume [last|<id>|<folder>]", .description = "Resume the latest session for this folder or a session by id" },
     .{ .usage = "fork <last|id>", .description = "Copy a saved or live session into a new session", .options = &session_fork_option_docs },
     .{ .usage = "recover <id>", .description = "Copy a recoverable corrupt session into a new session" },
 };
@@ -262,13 +252,11 @@ const hook_parse_option_docs = [_]command_specs.OptionDoc{ json_option, hook_mat
 
 /// `fx hook` subcommands. `ls` names the list action and is not listed.
 const hook_subcommands = [_]command_specs.SubcommandDoc{
-    .{ .usage = "list", .description = "List the hooks for this workspace and whether each runs", .options = &hook_option_docs },
-    .{ .usage = "show ID", .description = "Show one hook: its event, matcher, command, file, and trust", .options = &hook_option_docs },
-    .{ .usage = "trust", .description = "Trust this folder's hooks and your own new or changed hook files, after a list of each hook", .options = &hook_option_docs },
-    .{ .usage = "untrust", .description = "Remove this folder's trust, so its hooks and the servers in .mcp.json wait for trust again", .options = &hook_option_docs },
-    .{ .usage = "enable ID", .description = "Let a disabled hook run again in this workspace", .options = &hook_option_docs },
-    .{ .usage = "disable ID", .description = "Stop a hook from running in this workspace", .options = &hook_option_docs },
-    .{ .usage = "test EVENT", .description = "Run the matching hooks for an event on a sample input, trusted or not, and show what they answered; the hook commands really run", .options = &hook_test_options },
+    .{ .usage = "list", .description = "List the hooks for this folder and whether each runs", .options = &hook_option_docs },
+    .{ .usage = "show ID", .description = "Show the event, matcher, command, and file for one hook", .options = &hook_option_docs },
+    .{ .usage = "enable ID", .description = "Approve the current command for one hook and enable it", .options = &hook_option_docs },
+    .{ .usage = "disable ID", .description = "Stop a hook from running in this folder", .options = &hook_option_docs },
+    .{ .usage = "test EVENT", .description = "Run the matching hooks for an event on sample input and show their responses. This runs the hook commands", .options = &hook_test_options },
     .{ .usage = "log", .description = "Show the most recent hook runs: the event, how many hooks ran, and what they decided", .options = &hook_log_options },
 };
 
@@ -346,7 +334,6 @@ const mod_subcommands = [_]command_specs.SubcommandDoc{
     .{ .usage = "remove NAME", .description = "Remove an installed mod" },
 };
 
-const permission_modes = [_][]const u8{ "ask", "auto", "full-access" };
 /// The built-in providers. A configured connection's name is also accepted.
 const builtin_providers = provider_catalog.provider_names;
 
@@ -362,13 +349,8 @@ const saved_choice = ", and keep it for the session's later runs";
 /// shape, such as "this request". `src/core/cli/agent_run_flags.zig` parses
 /// them. `fx acp` leaves out the provider-order flags, because ACP sessions
 /// don't apply gateway provider routing.
-fn agentRunOptions(comptime scope: []const u8, comptime kept: []const u8, comptime provider_order: ProviderOrder) [if (provider_order == .with_provider_order) 15 else 12]command_specs.OptionDoc {
+fn agentRunOptions(comptime scope: []const u8, comptime kept: []const u8, comptime provider_order: ProviderOrder) [if (provider_order == .with_provider_order) 10 else 7]command_specs.OptionDoc {
     const all = [_]command_specs.OptionDoc{
-        .{ .flag = "--permission-mode <mode>", .description = "Set the permission mode for " ++ scope ++ ": ask, auto, or full-access", .values = &permission_modes },
-        .{ .flag = "--ask", .description = "Ask before each action that needs permission" },
-        .{ .flag = "--auto", .description = "Automatically review unresolved permission requests" },
-        .{ .flag = "--full-access", .description = "Disable fx permission checks" },
-        .{ .flag = "--yolo", .description = "Alias for --full-access" },
         .{ .flag = "--provider <name>", .description = "Override the model provider for " ++ scope ++ " (" ++ provider_catalog.provider_name_list ++ ", or a configured name)" ++ kept, .values = &builtin_providers },
         .{ .flag = "--model <id>", .description = "Override the model for " ++ scope ++ kept },
         .{ .flag = "--effort <level>", .description = "Override the reasoning effort for " ++ scope ++ kept },
@@ -380,11 +362,11 @@ fn agentRunOptions(comptime scope: []const u8, comptime kept: []const u8, compti
         .{ .flag = "--provider-strict", .description = "Restrict " ++ scope ++ " to only the providers in --provider-order" },
         .{ .flag = "--no-provider-strict", .description = "Clear the provider restriction for " ++ scope },
     };
-    return if (provider_order == .with_provider_order) all else all[0..12].*;
+    return if (provider_order == .with_provider_order) all else all[0..7].*;
 }
 
 /// The usage-line form of `agentRunOptions`.
-const agent_run_usage_base = "[--permission-mode <mode>|--ask|--auto|--full-access] [--provider <name>] [--model <id>] [--effort <level>] [--fast|--no-fast] [--ultrafast|--no-ultrafast]";
+const agent_run_usage_base = "[--provider <name>] [--model <id>] [--effort <level>] [--fast|--no-fast] [--ultrafast|--no-ultrafast]";
 const agent_run_usage = agent_run_usage_base ++ " [--provider-order <a,b,...>] [--provider-strict|--no-provider-strict]";
 
 /// Options for `fx ask`. `cli_ask` parses against this list and its help is
@@ -395,7 +377,6 @@ const ask_option_docs = agentRunOptions("this request", saved_choice, .with_prov
     json_option,
     .{ .flag = "--stream-events", .description = "Stream JSON Lines lifecycle events on stdout as they happen" },
     .{ .flag = "--quiet", .description = "Suppress assistant output" },
-    .{ .flag = "--prompt-permissions", .description = "Prompt for Y/N permission approval when stdin is a TTY" },
     .{ .flag = "--timeout <seconds>", .description = "Time limit for each shell command the agent runs" },
     .{ .flag = "--config <key=value>", .description = "Override a setting for this request, with the keys fx config set takes; repeatable" },
     .{ .flag = "--no-save", .description = "Do not save the session; incompatible with --resume" },
@@ -416,7 +397,7 @@ const top_level_specs_src = [_]TopLevelSpec{
     .{
         .kind = .ask,
         .token = "ask",
-        .usage = "ask " ++ agent_run_usage ++ " [--image PATH] [--system TEXT] [--json] [--stream-events] [--quiet] [--prompt-permissions] [--timeout <seconds>] [--config <key=value>] [--no-save] [--no-color] [--resume <last|<id>|<folder>>] [--] <prompt>",
+        .usage = "ask " ++ agent_run_usage ++ " [--image PATH] [--system TEXT] [--json] [--stream-events] [--quiet] [--timeout <seconds>] [--config <key=value>] [--no-save] [--no-color] [--resume <last|<id>|<folder>>] [--] <prompt>",
         .summary = "Run one noninteractive request",
         .options = &ask_option_docs,
         .details = &.{
@@ -427,7 +408,6 @@ const top_level_specs_src = [_]TopLevelSpec{
             "JSON subagents appears only when a subagent did work in this request. It lists each one in the order it first ran, with its name, id, and usage in the same shape, counted for this request alone. fx session <session_id>/<name> reads one and prints the same id.",
             ask_tool_call_detail,
             "--system replaces only the built-in base prompt for this request; tool, skill, project, and runtime context still apply.",
-            "With --prompt-permissions, JSON and quiet requests may prompt on stderr only when stdin is a TTY.",
         },
     },
     .{
@@ -486,22 +466,6 @@ const top_level_specs_src = [_]TopLevelSpec{
         .options = &.{json_option},
     },
     .{
-        .kind = .permissions,
-        .token = "permissions",
-        .usage = "permissions [--json]",
-        .summary = "Show the permission mode and rules",
-        .options = &.{json_option},
-        .details = &.{
-            "Modes:",
-            "  ask          Prompt before sensitive tool calls",
-            "  auto         Apply rules, then review unresolved sensitive tool calls (default)",
-            "  full-access  Disable fx permission checks",
-            "",
-            "Change the mode from the interactive shell with `/permissions [ask|auto|full-access|reset]`,",
-            "and manage persistent allow rules with `/allowlist`.",
-        },
-    },
-    .{
         .kind = .mcp,
         .token = "mcp",
         .usage = "mcp <command> ...",
@@ -514,13 +478,8 @@ const top_level_specs_src = [_]TopLevelSpec{
         .token = "hook",
         .aliases = &.{"hooks"},
         .usage = "hook <command> ...",
-        .summary = "List, show, trust, enable, and disable hooks without opening the interactive shell",
+        .summary = "List, show, test, enable, and disable hooks without opening the interactive shell",
         .subcommands = &hook_subcommands,
-        .details = &.{
-            "A folder's hooks run only after you trust the folder, and your own hook files only after you approve them.",
-            "A change to a hook file stops its hooks until you trust them again.",
-            "A folder's trust covers the scripts its hooks run: a changed script runs without asking again.",
-        },
     },
     .{
         .kind = .mod,
@@ -579,7 +538,7 @@ const top_level_specs_src = [_]TopLevelSpec{
         .kind = .sessions,
         .token = "sessions",
         .usage = "sessions [ls] [--all] [" ++ sessions_limit_flag ++ "] [--cursor <cursor>] [--json] | sessions [ls] --live [--all] [--json] | sessions convert [--json]",
-        .summary = "List saved sessions for the current workspace",
+        .summary = "List saved sessions for the current folder",
         .subcommands = &sessions_subcommands,
         .options = &sessions_option_docs,
         .details = &.{
@@ -600,14 +559,6 @@ const top_level_specs_src = [_]TopLevelSpec{
             .{ .flag = "<id>", .description = "Resume a session by id" },
             .{ .flag = "<folder>", .description = "Resume a session by its folder" },
         },
-    },
-    .{
-        .kind = .credits,
-        .token = "credits",
-        .aliases = &.{"balance"},
-        .usage = "credits [--json]",
-        .summary = "Show the AI Gateway credit balance",
-        .options = &.{json_option},
     },
     .{
         .kind = .usage,
@@ -642,17 +593,6 @@ const top_level_specs_src = [_]TopLevelSpec{
         },
     },
     .{
-        .kind = .workspace,
-        .token = "workspace",
-        .usage = "workspace [list|add PATH|remove PATH|clear] [--json]",
-        .summary = "Manage additional workspace directories",
-        .subcommands = &workspace_subcommands,
-        .options = &workspace_option_docs,
-        .details = &.{
-            "Additional directories are stored for the current primary workspace.",
-        },
-    },
-    .{
         .kind = .completion,
         .token = "completion",
         .usage = "completion bash|zsh|fish",
@@ -670,14 +610,14 @@ const top_level_specs_src = [_]TopLevelSpec{
     .{
         .kind = .config,
         .token = "config",
-        .usage = "config [list|get <key>|set <key> <value>|unset <key>|schema [--project]] [--global|--workspace] [--show-origin] [--json]",
+        .usage = "config [list|get <key>|set <key> <value>|unset <key>|schema [--project]] [--global] [--show-origin] [--json]",
         .summary = "Show and change fx settings",
         .subcommands = &config_subcommands,
         .options = &config_options,
         .details = &.{
-            "Values come from .fx.json, ~/.fx/settings.json, and this workspace's override in it. When a key repeats, the last line is the one fx uses.",
+            "Values come from .fx.json and ~/.fx/settings.json. When a key repeats, the last line is the one fx uses.",
             "Keys are dotted, such as status_line.context. A flag or an FX_* variable can override a value for one run; fx status shows what a run uses.",
-            "set and unset change plain preferences for every workspace, such as fast_mode, effort, theme, and status_line.context. Switches take true or false. Permission, model, provider, and account settings keep their own commands.",
+            "set and unset change plain preferences for all folders, such as fast_mode, effort, theme, and status_line.context. Switches take true or false. Model, provider, and account settings keep their own commands.",
             "schema prints a JSON Schema that editors use to complete and check ~/.fx/settings.json, and --project prints the one for .fx.json. A file whose \"$schema\" names https://fx.sh/schemas/settings.json or https://fx.sh/schemas/fx.json gets the same check.",
         },
     },
@@ -694,7 +634,7 @@ const top_level_specs_src = [_]TopLevelSpec{
             else
                 "Themes come from fx and from files in ~/.fx/themes. Choose one with /theme or fx theme set <name>.",
             "In the terminal, /theme opens the list on the theme in use. Each move shows the highlighted theme on the whole screen without saving it; Enter chooses and saves it, and Esc goes back to the theme in use.",
-            "set checks the theme first, as fx config set theme does: it refuses a name no theme has or a theme that does not load, and changes nothing then. It saves the theme for every workspace and warns about keys fx ignores.",
+            "set checks the theme first, as fx config set theme does: it refuses a name no theme has or a theme that does not load, and changes nothing then. It saves the theme for all folders and warns about keys fx ignores.",
             "show names the theme value, where it is set (FX_THEME, ~/.fx/settings.json, or the default), the theme whose colors show, and the light or dark mode with how fx knows it.",
             "check reads a theme by name, with its -dark or -light sibling, or a file by path, and names each problem by its key. It exits 1 when the theme does not load; keys fx ignores are warnings.",
             "schema prints a JSON Schema for a theme file, with a line for each slot. A theme whose \"$schema\" names https://fx.sh/schemas/theme.json gets the same check in an editor.",
@@ -717,7 +657,7 @@ const top_level_help_groups_src = [_]TopLevelHelpGroup{
     .{ .entries = &.{
         .{ .kind = .sessions, .usage = "sessions" },
         .{ .kind = .session, .usage = "session <last|id>" },
-        .{ .usage = "session resume [last|id|folder]", .summary = "Resume the latest workspace session or a session by id" },
+        .{ .usage = "session resume [last|id|folder]", .summary = "Resume the latest session for this folder or a session by id" },
         .{ .usage = "session fork <last|id>", .summary = "Copy a saved or live session into a new session" },
         .{ .usage = "session recover <id>", .summary = "Copy a recoverable corrupt session" },
     } },
@@ -729,7 +669,6 @@ const top_level_help_groups_src = [_]TopLevelHelpGroup{
     } },
     .{ .entries = &.{
         .{ .kind = .teams, .usage = "teams", .summary = "Choose a Vercel AI Gateway team" },
-        .{ .kind = .credits, .usage = "credits|balance", .summary = "Show Vercel AI Gateway credits" },
     } },
     .{ .entries = &.{
         .{ .kind = .usage, .usage = "usage [--period <today|7d|month>]", .summary = "Show your provider's usage and spend" },
@@ -741,8 +680,6 @@ const top_level_help_groups_src = [_]TopLevelHelpGroup{
         .{ .kind = .hook, .usage = "hook <command> ..." },
         .{ .kind = .mod, .usage = "mod|mods <command> ..." },
         .{ .kind = .slack, .usage = "slack <install|status|refresh>" },
-        .{ .kind = .permissions, .usage = "permissions" },
-        .{ .kind = .workspace, .usage = "workspace" },
         .{ .kind = .config, .usage = "config" },
         .{ .kind = .theme, .usage = "theme" },
         .{ .kind = .upgrade, .usage = "upgrade|update", .summary = "Upgrade fx on the selected release channel" },
@@ -756,8 +693,6 @@ const top_level_help_groups_src = [_]TopLevelHelpGroup{
 /// itself, as `git -C dir log` does.
 const launch_wide_option_docs = [_]command_specs.OptionDoc{
     .{ .flag = "--context-limit <spec>", .description = "" },
-    .{ .flag = "--add-dir <path>", .description = "" },
-    .{ .flag = "--no-additional-dirs", .description = "" },
     .{ .flag = "--tool-placement <spec>", .description = "" },
 };
 
@@ -776,11 +711,6 @@ pub const launch_option_docs = launch_wide_option_docs ++ [_]command_specs.Optio
     .{ .flag = "--no-fast", .description = "" },
     .{ .flag = "--ultrafast", .description = "" },
     .{ .flag = "--no-ultrafast", .description = "" },
-    .{ .flag = "--permission-mode <mode>", .description = "", .values = &permission_modes },
-    .{ .flag = "--ask", .description = "" },
-    .{ .flag = "--auto", .description = "" },
-    .{ .flag = "--full-access", .description = "" },
-    .{ .flag = "--yolo", .description = "" },
     .{ .flag = "--profile <name>", .description = "" },
     .{ .flag = "--instances <n>", .description = "" },
     .{ .flag = "--control-dir <path>", .description = "" },
@@ -811,14 +741,6 @@ const top_level_flags_src = [_]TopLevelFlag{
     .{
         .usage = "--context-limit <spec>",
         .description = "Set name=bytes|off; repeatable",
-    },
-    .{
-        .usage = "--add-dir <path>",
-        .description = "Add a workspace directory; repeatable",
-    },
-    .{
-        .usage = "--no-additional-dirs",
-        .description = "Ignore saved additional directories",
     },
     .{
         .usage = "--tool-placement <spec>",
@@ -869,16 +791,8 @@ const top_level_flags_src = [_]TopLevelFlag{
         .description = "Request Ultrafast mode on or off for an interactive session" ++ saved_choice,
     },
     .{
-        .usage = "--permission-mode <mode>",
-        .description = "Set the permission mode for an interactive session: ask, auto, or full-access",
-    },
-    .{
-        .usage = "--ask, --auto, --full-access",
-        .description = "Shortcuts for each permission mode; --yolo means --full-access",
-    },
-    .{
         .usage = "-c, --continue",
-        .description = "Resume the remembered workspace session",
+        .description = "Resume the last interactive session for this folder",
     },
     .{
         .usage = "-r, --resume [last|<id>|<folder>]",
@@ -898,7 +812,7 @@ const top_level_examples_src = [_]TopLevelExample{
     .{ .command = "fx", .description = "Start a fresh interactive session" },
     .{ .command = "fx \"Fix the failing login test\"", .description = "Start a session with a first prompt" },
     .{ .command = "fx ask \"Explain the changes in this repository\"", .description = "Run one request and exit" },
-    .{ .command = "fx session resume last", .description = "Continue the latest session for this workspace" },
+    .{ .command = "fx session resume last", .description = "Continue the latest session for this folder" },
     .{ .command = "fx status --json", .description = "Inspect the current configuration as JSON" },
 };
 
@@ -909,7 +823,6 @@ const top_level_notes_src = [_][]const u8{
 
 const top_level_resources_src = [_]TopLevelResource{
     .{ .label = "Learn more about fx:", .value = "https://fx.sh/docs", .link = true },
-    .{ .label = "Report a problem:", .value = "run `/feedback` inside fx" },
 };
 
 // Keep experimental entries out of the packed string tables as well as dispatch.
@@ -957,7 +870,6 @@ const top_level_packed = command_specs.packCatalog(.{
     .usage = &usage_option_docs,
     .doctor = &doctor_option_docs,
     .upgrade = &upgrade_option_docs,
-    .workspace = &workspace_option_docs,
     .config_parse = &config_parse_option_docs,
     .session = &session_option_docs,
     .session_fork = &session_fork_option_docs,
@@ -992,7 +904,6 @@ pub const sessions_convert_options = top_level_registry.optionRange(top_level_pa
 pub const usage_options = top_level_registry.optionRange(top_level_packed.extra.usage);
 pub const doctor_options = top_level_registry.optionRange(top_level_packed.extra.doctor);
 pub const upgrade_options = top_level_registry.optionRange(top_level_packed.extra.upgrade);
-pub const workspace_options = top_level_registry.optionRange(top_level_packed.extra.workspace);
 pub const config_parse_options = top_level_registry.optionRange(top_level_packed.extra.config_parse);
 pub const session_options = top_level_registry.optionRange(top_level_packed.extra.session);
 pub const acp_options = top_level_registry.optionRange(top_level_packed.extra.acp);
@@ -1068,46 +979,24 @@ const slash_specs_src = [_]SlashSpec{
     .{ .kind = .stats, .command = "/stats", .help_entry = "/stats", .completion_description = "show terminal rendering counters", .presentation_category = .account },
     .{ .kind = .usage, .command = "/usage", .aliases = &.{}, .help_entry = "/usage", .completion_description = "show your provider's usage and spend", .presentation_category = .account },
     .{ .kind = .status, .command = "/status", .help_entry = "/status", .completion_description = "show runtime configuration and the session ID", .presentation_category = .general, .show_in_welcome = true },
-    .{ .kind = .image, .command = "/image", .aliases = &.{"/img"}, .help_entry = "/image <path> (/img)", .completion_description = "attach an image by path", .presentation_category = .media, .has_args = true, .requires_args = true, .accepts_payload = true },
-    .{ .kind = .images, .command = "/images", .help_entry = "/images [clear]", .completion_description = "manage pending image attachments", .presentation_category = .media, .has_args = true, .accepts_payload = true },
     .{ .kind = .model, .command = "/model", .help_entry = "/model <id-or-query>", .completion_description = "choose what model and reasoning effort to use", .presentation_category = .model, .has_args = true, .accepts_payload = true },
     .{ .kind = .effort, .command = "/effort", .help_entry = "/effort [level]", .completion_description = "choose the reasoning effort for the current model", .presentation_category = .model, .has_args = true, .accepts_payload = true },
-    .{ .kind = .permissions, .command = "/permissions", .help_entry = "/permissions [ask|auto|full-access|reset]", .completion_description = "choose what fx is allowed to do", .presentation_category = .security, .show_in_welcome = true, .has_args = true, .accepts_payload = true },
-    .{ .kind = .allowlist, .command = "/allowlist", .help_entry = "/allowlist [view [effective|workspace|global]|[workspace|global] add|remove|reset ...]", .completion_description = "manage trusted commands, tools, and URLs", .presentation_category = .security, .show_in_welcome = true, .has_args = true, .accepts_payload = true },
     .{ .kind = .undo, .command = "/undo", .help_entry = "/undo", .completion_description = "undo the latest tracked file operation", .presentation_category = .session },
     .{ .kind = .mcp, .command = "/mcp", .help_entry = "/mcp [list|show|add|remove|login|logout|approve|reject]", .completion_description = "manage MCP servers and their logins", .presentation_category = .extensions, .has_args = true, .accepts_payload = true },
-    .{ .kind = .hook, .command = "/hook", .aliases = &.{"/hooks"}, .help_entry = "/hook [list|show|trust|untrust|enable|disable|test|log]", .completion_description = "list, trust, and test hooks", .presentation_category = .extensions, .has_args = true, .accepts_payload = true },
+    .{ .kind = .hook, .command = "/hook", .aliases = &.{"/hooks"}, .help_entry = "/hook [list|show|enable|disable|test|log]", .completion_description = "list, manage, and test hooks", .presentation_category = .extensions, .has_args = true, .accepts_payload = true },
     .{ .kind = .mods, .command = "/mods", .help_entry = "/mods [list|show|add|update|enable|disable|remove]", .completion_description = "install and manage mods", .presentation_category = .extensions, .has_args = true, .accepts_payload = true },
     .{ .kind = .skills, .command = "/skills", .help_entry = "/skills [list|add|install|show|create|remove|path] [name|url|path] ($ opens skill search)", .completion_description = "browse and manage skills", .presentation_category = .extensions, .has_args = true, .accepts_payload = true },
-    .{ .kind = .copy, .command = "/copy", .help_entry = "/copy [all|target]", .completion_description = "copy the latest reply or a named target from recent replies", .presentation_category = .session, .has_args = true, .accepts_payload = true },
-    .{ .kind = .feedback, .command = "/feedback", .help_entry = "/feedback", .completion_description = "open the fx feedback form", .presentation_category = .product, .show_in_welcome = true },
-    .{ .kind = .trace, .command = "/trace", .help_entry = "/trace", .completion_description = "copy a private diagnostic trace as JSONL", .presentation_category = .product },
     .{ .kind = .session_tree, .command = "/tree", .help_entry = "/tree", .completion_description = "browse conversation branches and continue from a turn", .presentation_category = .session },
     .{ .kind = .compact, .command = "/compact", .help_entry = "/compact", .completion_description = command_specs.compact_description, .presentation_category = .session },
     .{ .kind = .settings, .command = "/settings", .help_entry = "/settings", .completion_description = "browse and update settings", .presentation_category = .appearance, .has_args = true, .accepts_payload = true },
-    .{ .kind = .credits, .command = "/credits", .aliases = &.{"/balance"}, .help_entry = "/credits (/balance)", .completion_description = "show gateway credits balance", .presentation_category = .account, .requires_prompt_credential = true },
-    .{ .kind = .paste, .command = "/paste", .help_entry = "/paste", .completion_description = "attach an image from the clipboard when supported", .presentation_category = .media },
     .{ .kind = .fast, .command = "/fast", .help_entry = "/fast [on|off]", .completion_description = "toggle Fast mode when supported", .presentation_category = .model, .has_args = true, .accepts_payload = true },
     .{ .kind = .ultrafast, .command = "/ultrafast", .help_entry = "/ultrafast [on|off|status]", .completion_description = "request Ultrafast mode when supported", .presentation_category = .model, .has_args = true, .accepts_payload = true },
-    .{ .kind = .statusline, .command = "/statusline", .help_entry = "/statusline [context|session|workspace]", .completion_description = "toggle status line segments", .presentation_category = .appearance, .has_args = true, .accepts_payload = true },
+    .{ .kind = .statusline, .command = "/statusline", .help_entry = "/statusline [context|session|folder]", .completion_description = "toggle status line segments", .presentation_category = .appearance, .has_args = true, .accepts_payload = true },
     .{ .kind = .notifications, .command = "/sound", .help_entry = "/sound [on|off|max]", .completion_description = "toggle sounds and terminal bells", .presentation_category = .appearance, .has_args = true, .accepts_payload = true },
     .{ .kind = .theme, .command = "/theme", .help_entry = "/theme [name]", .completion_description = "choose the color theme", .presentation_category = .appearance, .has_args = true, .accepts_payload = true },
-    .{ .kind = .workspace, .command = "/workspace", .help_entry = "/workspace [list|add PATH|remove PATH|clear]", .completion_description = "manage additional workspace directories", .presentation_category = .workspace, .show_in_welcome = true, .has_args = true, .accepts_payload = true },
-    .{ .kind = .shell, .command = "/shell", .help_entry = "/shell reload", .completion_description = "reload shell startup files for commands", .presentation_category = .workspace, .has_args = true, .requires_args = true, .accepts_payload = true },
-    .{ .kind = .sandbox, .command = "/sandbox", .help_entry = "/sandbox setup", .completion_description = "choose the Vercel team and project for remote commands", .presentation_category = .workspace, .has_args = true, .accepts_payload = true },
+    .{ .kind = .reload, .command = "/reload", .help_entry = "/reload [shell]", .completion_description = "reopen this session with fresh settings or reload shell startup files", .presentation_category = .session, .has_args = true, .accepts_payload = true },
+    .{ .kind = .sandbox, .command = "/sandbox", .help_entry = "/sandbox setup", .completion_description = "choose the Vercel team and project for remote commands", .presentation_category = .extensions, .has_args = true, .accepts_payload = true },
     .{ .kind = .monitor, .command = "/monitor", .help_entry = "/monitor [list|stop <id>]", .completion_description = "view and manage monitors and reminders", .presentation_category = .extensions, .has_args = true, .accepts_payload = true },
-    .{
-        .kind = .trust,
-        .command = "/trust",
-        .help_entry = if (experiment_build.included) "/trust [yes]" else "/trust",
-        .completion_description = if (experiment_build.included)
-            "trust this folder's hooks and .mcp.json servers, after a list of each"
-        else
-            "trust this folder's .mcp.json servers",
-        .presentation_category = .extensions,
-        .has_args = experiment_build.included,
-        .accepts_payload = true,
-    },
     .{ .kind = .version, .command = "/version", .help_entry = "/version", .completion_description = "show the fx version", .presentation_category = .general },
     .{ .kind = .quit, .command = "/quit", .aliases = &.{"/exit"}, .help_entry = "/quit", .completion_description = "exit the interactive shell", .presentation_category = .general, .show_in_welcome = true },
 };
@@ -1215,35 +1104,24 @@ test "built-in slash commands register exact active order" {
         "/stats",
         "/usage",
         "/status",
-        "/image",
-        "/images",
         "/model",
         "/effort",
-        "/permissions",
-        "/allowlist",
         "/undo",
         "/mcp",
         "/hook",
         "/mods",
         "/skills",
-        "/copy",
-        "/feedback",
-        "/trace",
         "/tree",
         "/compact",
         "/settings",
-        "/credits",
-        "/paste",
         "/fast",
         "/ultrafast",
         "/statusline",
         "/sound",
         "/theme",
-        "/workspace",
-        "/shell",
+        "/reload",
         "/sandbox",
         "/monitor",
-        "/trust",
         "/version",
         "/quit",
     };
@@ -1255,14 +1133,12 @@ test "built-in slash commands register exact active order" {
 }
 
 test "built-in slash registry resolves primary commands and aliases" {
-    const image = slash_registry.lookup("/img") orelse return error.TestExpectedEqual;
-    try std.testing.expectEqual(SlashKind.image, image.kind);
+    const reload = slash_registry.lookup("/reload") orelse return error.TestExpectedEqual;
+    try std.testing.expectEqual(SlashKind.reload, reload.kind);
+    try std.testing.expect(!reload.requires_args);
 
     const usage = slash_registry.lookup("/usage") orelse return error.TestExpectedEqual;
     try std.testing.expectEqual(SlashKind.usage, usage.kind);
-
-    const trust = slash_registry.lookup("/trust") orelse return error.TestExpectedEqual;
-    try std.testing.expectEqual(SlashKind.trust, trust.kind);
 
     const quit = slash_registry.matchExact("/exit\t") orelse return error.TestExpectedEqual;
     try std.testing.expectEqual(SlashKind.quit, quit.command.kind);
@@ -1270,9 +1146,6 @@ test "built-in slash registry resolves primary commands and aliases" {
 
     const model = command_specs.matchedSlashPrefix(slash_registry, "/model\tmodel-id", .model) orelse return error.TestExpectedEqual;
     try std.testing.expectEqualStrings("/model", model);
-
-    const credits = slash_registry.lookup("/credits") orelse return error.TestExpectedEqual;
-    try std.testing.expect(credits.requires_prompt_credential);
 
     const model_command = slash_registry.lookup("/model") orelse return error.TestExpectedEqual;
     try std.testing.expect(!model_command.requires_prompt_credential);
@@ -1305,24 +1178,23 @@ test "retired appearance slash commands are not registered" {
     try std.testing.expect(!isExactSlashCommand("/unknown"));
 }
 
-test "built-in paste completion describes clipboard image attachment" {
-    const completion = nthSlashCompletion("/pas", 0) orelse return error.TestExpectedEqual;
-    try std.testing.expectEqualStrings("/paste", completion);
-
-    const description = nthSlashCompletionDescription("/pas", 0) orelse return error.TestExpectedEqual;
-    try std.testing.expectEqualStrings("attach an image from the clipboard when supported", description);
+test "retired slash commands and aliases cannot be bound to shortcuts" {
+    for ([_][]const u8{ "/paste", "/copy", "/credits", "/balance", "/permissions ask", "/reload" }) |command| {
+        try std.testing.expect(!shortcutMayBind(command));
+    }
+    try std.testing.expect(shortcutMayBind("/status"));
 }
 
-test "built-in statusline help and completion include workspace" {
+test "built-in statusline help and completion include folder" {
     const help = try renderSlashHelp(std.testing.allocator);
     defer std.testing.allocator.free(help);
     try std.testing.expect(
-        std.mem.find(u8, help, "/statusline [context|session|workspace]") != null,
+        std.mem.find(u8, help, "/statusline [context|session|folder]") != null,
     );
 
     try std.testing.expectEqualStrings(
-        "/statusline workspace",
-        nthSlashCompletion("/statusline w", 0).?,
+        "/statusline folder",
+        nthSlashCompletion("/statusline f", 0).?,
     );
 }
 
@@ -1330,7 +1202,6 @@ test "every launch flag appears in fx --help" {
     const cli_flags = @import("../core/cli/cli_flags.zig");
     outer: for (0..launch_options.len()) |i| {
         const name = cli_flags.flagName(launch_options.flag(i));
-        if (std.mem.eql(u8, name, "--yolo")) continue;
         for (top_level_registry.flags) |flag| {
             var parts = std.mem.splitSequence(u8, flag.usage.slice(top_level_registry.blob), ", ");
             while (parts.next()) |part| {
@@ -1360,7 +1231,7 @@ test "every launch flag appears in fx --help" {
 }
 
 test "the launch usage line pairs each --no- spelling with its flag" {
-    try std.testing.expect(std.mem.startsWith(u8, launch_usage, "usage: fx [--context-limit <spec>] [--add-dir <path>] [--no-additional-dirs] "));
+    try std.testing.expect(std.mem.startsWith(u8, launch_usage, "usage: fx [--context-limit <spec>] [--tool-placement <spec>] "));
     try std.testing.expect(std.mem.find(u8, launch_usage, " [--fast|--no-fast] ") != null);
     try std.testing.expect(std.mem.endsWith(u8, launch_usage, " <command>\n"));
 }

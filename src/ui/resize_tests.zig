@@ -1082,14 +1082,14 @@ test "responsive compact menus stay inline across the VT width matrix" {
             .snapshot = .{
                 .statusline_context = false,
                 .statusline_session = true,
-                .statusline_workspace = false,
+                .statusline_folder = false,
             },
         };
         try renderTestFooterWithContext(&h, &approval, &h.frame_redraw, ctx);
         try h.flush();
         try expectGridContains(&h, "compact menu transcript remains visible");
         try expectGridContains(&h, "Status line");
-        try expectGridContains(&h, "Workspace");
+        try expectGridContains(&h, "Folder");
 
         ctx.statusline_menu = .{};
         ctx.usage_menu = .{
@@ -6119,7 +6119,7 @@ fn checkQuestionCancelKeepsTranscriptInPlace(resize: QuestionCancelResize) !void
         "\n" ++
         "┃\n" ++
         "\n" ++
-        "ask · test-model\n";
+        "test-model\n";
     const cancelled_screen = try captureTrimmedGrid(&h, alloc);
     defer alloc.free(cancelled_screen);
     try std.testing.expectEqualStrings(expected_screen, cancelled_screen);
@@ -9957,7 +9957,7 @@ test "slash main page renders title categories selection and a more row" {
     try expectGridNotContains(&h, "Commands ");
     try expectGridContains(&h, "commands");
     try expectGridNotContains(&h, "type to filter");
-    try expectGridContains(&h, "↓ 41 more");
+    try expectGridContains(&h, "↓ 30 more");
     try expectGridContains(&h, "/help");
     try expectGridContains(&h, "General");
     try expectGridContains(&h, "↑↓ navigate     enter use     esc close");
@@ -9966,16 +9966,16 @@ test "slash main page renders title categories selection and a more row" {
     h.frame_redraw = true;
     try renderTestFooter(&h, &input, &approval, &h.frame_redraw);
     try h.flush();
-    try expectGridContains(&h, "↓ 39 more");
+    try expectGridContains(&h, "↓ 28 more");
 
     input.inputResetState().clearCurrent(alloc);
-    try input.edit_state.input.appendSlice(alloc, "/permissions ");
+    try input.edit_state.input.appendSlice(alloc, "/sound ");
     input.edit_state.cursor = input.edit_state.input.items.len;
     h.frame_redraw = true;
     try renderTestFooter(&h, &input, &approval, &h.frame_redraw);
     try h.flush();
 
-    try expectGridContains(&h, "ask");
+    try expectGridContains(&h, "off");
     try expectGridContains(&h, "test-model");
     try expectGridNotContains(&h, "↓ 3");
     try expectGridNotContains(&h, "↑↓ navigate");

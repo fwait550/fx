@@ -8,12 +8,6 @@ const types = @import("../shared/types.zig");
 const PathScope = enum {
     workspace_only,
     workspace_or_external,
-    workspace_or_external_create,
-};
-
-const ResolvedInput = struct {
-    absolute: []const u8,
-    external_intent: bool,
 };
 
 const ExternalPathInput = union(enum) {
@@ -295,8 +289,7 @@ pub fn resolveFileMutationTargetBounded(
     const input = try resolveBoundedFileTargetInput(workspace_root, cleaned, secondary_path_scratch);
     return resolveBoundedAbsoluteFileTarget(
         workspace_root,
-        input.absolute,
-        input.external_intent,
+        input,
         mode,
         primary_path_scratch,
         secondary_path_scratch,
@@ -311,11 +304,7 @@ fn resolveWorkspaceOrExternalPathWithHome(
     home_dir: ?[]const u8,
     mode: types.ResolveMode,
 ) ![]const u8 {
-    const scope: PathScope = switch (mode) {
-        .existing => .workspace_or_external,
-        .create => .workspace_or_external_create,
-    };
-    return resolvePath(arena, workspace_root, input_path, home_dir, mode, scope);
+    return resolvePath(arena, workspace_root, input_path, home_dir, mode, .workspace_or_external);
 }
 
 fn resolvePath(
@@ -338,17 +327,17 @@ fn resolve_literal_path(
     scope: PathScope,
 ) ![]const u8 {
     if (path.len == 0) return error.InvalidPath;
-    const input = try resolveInput(arena, workspace_root, path, home_dir, scope);
+    const absolute = try resolveInput(arena, workspace_root, path, home_dir, scope);
 
     const resolved = switch (mode) {
-        .existing => try io_mod.realpathAlloc(arena, input.absolute),
-        .create => if (scope == .workspace_or_external_create and input.external_intent)
-            try resolveAbsoluteCreateTargetPath(arena, input.absolute)
+        .existing => try io_mod.realpathAlloc(arena, absolute),
+        .create => if (scope == .workspace_or_external)
+            try resolveAbsoluteCreateTargetPath(arena, absolute)
         else
-            try resolveCreateTargetPath(arena, workspace_root, input.absolute),
+            try resolveCreateTargetPath(arena, workspace_root, absolute),
     };
 
-    if (!input.external_intent) try ensurePathInsideWorkspace(workspace_root, resolved);
+    if (scope == .workspace_only) try ensurePathInsideWorkspace(workspace_root, resolved);
     return resolved;
 }
 
@@ -358,42 +347,26 @@ fn resolveInput(
     cleaned: []const u8,
     home_dir: ?[]const u8,
     scope: PathScope,
-) !ResolvedInput {
+) ![]const u8 {
     if (scope == .workspace_only) {
-        return .{
-            .absolute = if (std.Io.Dir.path.isAbsolute(cleaned))
-                try std.Io.Dir.path.resolveAlloc(arena, &.{cleaned})
-            else
-                try std.Io.Dir.path.resolveAlloc(arena, &.{ workspace_root, cleaned }),
-            .external_intent = false,
-        };
+        return if (std.Io.Dir.path.isAbsolute(cleaned))
+            std.Io.Dir.path.resolveAlloc(arena, &.{cleaned})
+        else
+            std.Io.Dir.path.resolveAlloc(arena, &.{ workspace_root, cleaned });
     }
 
     return switch (try classifyExternalPathInput(cleaned)) {
-        .absolute => |absolute| .{
-            .absolute = try std.Io.Dir.path.resolveAlloc(arena, &.{absolute}),
-            .external_intent = true,
-        },
+        .absolute => |absolute| std.Io.Dir.path.resolveAlloc(arena, &.{absolute}),
         .home_relative => |relative| blk: {
             const home = home_dir orelse return error.HomeNotSet;
             if (home.len == 0 or !std.Io.Dir.path.isAbsolute(home)) return error.InvalidPath;
-
             const expanded = if (relative.len == 0)
                 home
             else
                 try std.mem.concat(arena, u8, &.{ home, relative });
-            break :blk .{
-                .absolute = try std.Io.Dir.path.resolveAlloc(arena, &.{expanded}),
-                .external_intent = true,
-            };
+            break :blk std.Io.Dir.path.resolveAlloc(arena, &.{expanded});
         },
-        .workspace_relative => |relative| blk: {
-            const absolute = try std.Io.Dir.path.resolveAlloc(arena, &.{ workspace_root, relative });
-            break :blk .{
-                .absolute = absolute,
-                .external_intent = !pathInside(workspace_root, absolute),
-            };
-        },
+        .workspace_relative => |relative| std.Io.Dir.path.resolveAlloc(arena, &.{ workspace_root, relative }),
     };
 }
 
@@ -418,36 +391,22 @@ pub fn fileTargetWrittenPath(
 ) FileTargetResolveError![]const u8 {
     const cleaned = std.mem.trim(u8, input_path, path_entry_whitespace);
     if (cleaned.len == 0) return error.InvalidPath;
-    return (try resolveBoundedFileTargetInput(workspace_root, cleaned, scratch)).absolute;
+    return resolveBoundedFileTargetInput(workspace_root, cleaned, scratch);
 }
 
 fn resolveBoundedFileTargetInput(
     workspace_root: []const u8,
     cleaned: []const u8,
     scratch: []u8,
-) FileTargetResolveError!ResolvedInput {
+) FileTargetResolveError![]const u8 {
     return switch (try classifyExternalPathInput(cleaned)) {
-        .absolute => |absolute| .{
-            .absolute = try normalizeAbsolutePathInto(scratch, absolute),
-            .external_intent = true,
-        },
-        .home_relative => |relative| blk: {
-            // homeDir returns only an absolute path.
-            const home = io_mod.homeDir() orelse return error.HomeNotSet;
-            break :blk .{
-                .absolute = try normalizeBaseRelativePathInto(scratch, home, relative),
-                .external_intent = true,
-            };
-        },
+        .absolute => |absolute| normalizeAbsolutePathInto(scratch, absolute),
+        .home_relative => |relative| normalizeBaseRelativePathInto(scratch, io_mod.homeDir() orelse return error.HomeNotSet, relative),
         .workspace_relative => |relative| blk: {
             if (workspace_root.len == 0 or !std.Io.Dir.path.isAbsolute(workspace_root)) {
                 return error.WorkspaceUnavailable;
             }
-            const absolute = try normalizeBaseRelativePathInto(scratch, workspace_root, relative);
-            break :blk .{
-                .absolute = absolute,
-                .external_intent = !pathInside(workspace_root, absolute),
-            };
+            break :blk normalizeBaseRelativePathInto(scratch, workspace_root, relative);
         },
     };
 }
@@ -455,7 +414,6 @@ fn resolveBoundedFileTargetInput(
 fn resolveBoundedAbsoluteFileTarget(
     workspace_root: []const u8,
     initial_absolute: []const u8,
-    external_intent: bool,
     mode: types.ResolveMode,
     primary_path_scratch: []u8,
     secondary_path_scratch: []u8,
@@ -481,10 +439,6 @@ fn resolveBoundedAbsoluteFileTarget(
 
         switch (step) {
             .restart_path_len => |restart_path_len| {
-                if (!external_intent and !pathInside(workspace_root, output_scratch[0..restart_path_len])) {
-                    return error.PathOutsideWorkspace;
-                }
-
                 const previous_pending = pending_scratch;
                 pending_scratch = output_scratch;
                 output_scratch = previous_pending;
@@ -492,10 +446,6 @@ fn resolveBoundedAbsoluteFileTarget(
             },
             .complete => |complete| {
                 const canonical_target_path = output_scratch[0..complete.path_len];
-                if (!external_intent and !pathInside(workspace_root, canonical_target_path)) {
-                    return error.PathOutsideWorkspace;
-                }
-
                 if (output_scratch.ptr != primary_path_scratch.ptr) {
                     if (complete.path_len > primary_path_scratch.len) return error.InvalidPath;
                     @memmove(primary_path_scratch[0..complete.path_len], canonical_target_path);
@@ -1872,17 +1822,10 @@ test "bounded resolver resolves contained intermediate symlinks and preserves fi
     try std.testing.expectEqual(@as(usize, 3), missing.relative_components.len);
     try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(io_mod.getIo(), expected_missing, .{ .follow_symlinks = false }));
 
-    try std.testing.expectError(
-        error.PathOutsideWorkspace,
-        resolveFileMutationTargetBounded(
-            workspace,
-            "external-dir-link/target.txt",
-            .existing,
-            &primary,
-            &secondary,
-            &components,
-        ),
-    );
+    const linked = try resolveFileMutationTargetBounded(workspace, "external-dir-link/target.txt", .existing, &primary, &secondary, &components);
+    try std.testing.expectEqualStrings(external_file, linked.canonical_target_path);
+    try std.testing.expect(linked.anchor_is_external);
+    try std.testing.expectEqual(external.len, linked.anchor_path_end);
 
     const resolved = try resolveFileMutationTargetBounded(
         workspace,
@@ -2315,7 +2258,7 @@ test "external resolver rejects invalid home inputs and unsupported tilde forms"
     }
 }
 
-test "external resolver follows home symlinks but rejects workspace-relative symlink escapes" {
+test "external resolver follows home and workspace-relative symlinks" {
     const alloc = std.testing.allocator;
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
@@ -2349,9 +2292,9 @@ test "external resolver follows home symlinks but rejects workspace-relative sym
     );
     try std.testing.expectEqualStrings(external_file, from_home_link);
 
-    try std.testing.expectError(
-        error.PathOutsideWorkspace,
-        resolveWorkspaceOrExternalPathWithHome(
+    try std.testing.expectEqualStrings(
+        external_file,
+        try resolveWorkspaceOrExternalPathWithHome(
             arena,
             workspace,
             "external-link/fx-path-fixture.txt",
@@ -2361,7 +2304,7 @@ test "external resolver follows home symlinks but rejects workspace-relative sym
     );
 }
 
-test "external resolver preserves workspace intent for lexical re-entry" {
+test "external resolver accepts lexical re-entry and external symlinks" {
     const alloc = std.testing.allocator;
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
@@ -2400,9 +2343,9 @@ test "external resolver preserves workspace intent for lexical re-entry" {
     try std.testing.expectEqualStrings(create_target, create);
 
     try createTestSymlinkOrSkip(tmp.dir, external, "workspace/outside-link", true);
-    try std.testing.expectError(
-        error.PathOutsideWorkspace,
-        resolveWorkspaceOrExternalPathWithHome(
+    try std.testing.expectEqualStrings(
+        try std.Io.Dir.path.join(arena, &.{ external, "new.txt" }),
+        try resolveWorkspaceOrExternalPathWithHome(
             arena,
             workspace,
             "../workspace/outside-link/new.txt",
@@ -2965,7 +2908,7 @@ test "a dangling workspace symlink whose target leaves through a missing folder 
     for ([_][]const u8{ "climb-out", "through-up" }) |link| {
         errdefer std.debug.print("link {s}\n", .{link});
         try std.testing.expectError(error.PathOutsideWorkspace, resolveWorkspacePath(arena, workspace, link, .create));
-        try std.testing.expectError(error.PathOutsideWorkspace, resolveWorkspaceOrExternalCreatePath(arena, workspace, link));
+        try std.testing.expectEqualStrings(try std.Io.Dir.path.join(arena, &.{ top, "outside", "escape.txt" }), try resolveWorkspaceOrExternalCreatePath(arena, workspace, link));
     }
     const stays_in = try std.Io.Dir.path.join(arena, &.{ workspace, "stays-in" });
     try std.testing.expectEqualStrings(stays_in, try resolveWorkspacePath(arena, workspace, "stays-in", .create));
@@ -3092,9 +3035,8 @@ test "bounded resolver applies .. in an intermediate symlink's target after the 
     }
     try writeTestFile(tmp.dir, "external/target.txt", "outside");
     for ([_]types.ResolveMode{ .create, .existing }) |mode| {
-        try std.testing.expectError(
-            error.PathOutsideWorkspace,
-            resolveFileMutationTargetBounded(workspace, "escape/target.txt", mode, &primary, &secondary, &components),
-        );
+        const resolved = try resolveFileMutationTargetBounded(workspace, "escape/target.txt", mode, &primary, &secondary, &components);
+        try std.testing.expectEqualStrings(try io_mod.dirRealpathAlloc(arena, tmp.dir, "external/target.txt"), resolved.canonical_target_path);
+        try std.testing.expect(resolved.anchor_is_external);
     }
 }

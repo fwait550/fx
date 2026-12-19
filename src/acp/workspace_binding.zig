@@ -1,18 +1,10 @@
-//! Binds an ACP session to the workspace its client names in `cwd`.
-//!
-//! The server's workspace starts as the directory `fx acp` was launched in.
-//! `session/new`, `session/load`, and `session/resume` may name a different
-//! absolute directory; that session then uses it for file access, shell
-//! commands, project instructions, project skills, project MCP servers, and
-//! its session record. The provider, credentials, and permission policy stay
-//! as resolved at `initialize`; the session's model follows that
-//! directory's settings (`session_pair.zig`).
+//! Binds an ACP session to the folder its client names in `cwd`.
+//! The profile, credentials and permission policy stay as resolved at `initialize`.
 
 const std = @import("std");
 const experiment_build = @import("../core/config/experiment_build.zig");
 const server = @import("server.zig");
 const host_target = @import("../core/hosts/target.zig");
-const config_runtime = @import("../core/config/config_runtime.zig");
 const debug_trace = @import("../core/shared/debug_trace.zig");
 const io_mod = @import("../core/shared/io.zig");
 const workspace_access = @import("../core/workspace/workspace_access.zig");
@@ -27,7 +19,6 @@ pub const PrepareError = Allocator.Error || error{
     /// saved session opens in the folder `fx acp` started in instead (D112).
     CwdMissing,
     CwdUnavailable,
-    WorkspaceSettingsUnavailable,
 };
 
 /// A staged workspace for one session. Nothing on the server changes until
@@ -50,7 +41,6 @@ pub fn prepareErrorMessage(err: PrepareError) []const u8 {
         error.InvalidCwd => "cwd must be a string",
         error.CwdNotAbsolute => "cwd must be an absolute path",
         error.CwdMissing, error.CwdUnavailable => "cwd must name an existing directory",
-        error.WorkspaceSettingsUnavailable => "Workspace settings for cwd could not be loaded",
     };
 }
 
@@ -77,9 +67,8 @@ pub fn prepare(state: *const server.ServerState, alloc: Allocator, params_raw: ?
     var dir = std.Io.Dir.openDirAbsolute(io_mod.getIo(), root, .{}) catch |err| return cwdFailure(err);
     dir.close(io_mod.getIo());
 
-    const access = try loadAccess(state, alloc, root);
     root_owned = false;
-    return .{ .root = root, .access = access };
+    return .{ .root = root, .access = .{} };
 }
 
 /// Stages the folder `fx acp` started in, for a restore whose `cwd` names no
@@ -94,9 +83,7 @@ pub fn prepareLaunchFolder(state: *const server.ServerState, alloc: Allocator) P
     dir.close(io_mod.getIo());
     if (std.mem.eql(u8, launch_root, state.workspace_root)) return null;
     const root = try alloc.dupe(u8, launch_root);
-    errdefer alloc.free(root);
-    const access = try loadAccess(state, alloc, root);
-    return .{ .root = root, .access = access };
+    return .{ .root = root, .access = .{} };
 }
 
 /// Why `cwd` cannot be the session's folder: it names nothing or a file, so
@@ -117,35 +104,6 @@ test "a cwd that names nothing or a file names no folder, and one fx cannot read
     try std.testing.expect(cwdFailure(error.OutOfMemory) == error.OutOfMemory);
     // session/new still refuses either with the message it always had.
     try std.testing.expectEqualStrings(prepareErrorMessage(error.CwdUnavailable), prepareErrorMessage(error.CwdMissing));
-}
-
-/// Saved directories come from the profile entry for the new root; command
-/// line directories and suppression apply to every session.
-fn loadAccess(state: *const server.ServerState, alloc: Allocator, root: []const u8) PrepareError!workspace_access.WorkspaceAccess {
-    // Only the saved directories are read here, so the default provider is
-    // not picked, and a stale one does not refuse the workspace.
-    var detailed = config_runtime.loadMergedSettingsDetailedFor(alloc, state.cfg.home_override orelse io_mod.homeDir(), root, .chosen_by_caller) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => {
-            debug_trace.logf("acp", "session workspace settings unavailable err={s}", .{@errorName(err)});
-            return error.WorkspaceSettingsUnavailable;
-        },
-    };
-    defer detailed.deinit(alloc);
-    const saved: []const []const u8 = if (detailed.additional_directory_sources) |paths| paths else &.{};
-    return workspace_access.WorkspaceAccess.init(
-        alloc,
-        root,
-        saved,
-        state.cfg.additional_directories,
-        state.cfg.saved_directories_suppressed,
-    ) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => {
-            debug_trace.logf("acp", "session workspace access unavailable err={s}", .{@errorName(err)});
-            return error.CwdUnavailable;
-        },
-    };
 }
 
 /// Installs a staged workspace and leaves `binding` empty, so its owner may

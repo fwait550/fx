@@ -906,7 +906,7 @@ test "token pass check: collectPendingPrompt settles at once when a model was al
     };
     const now = io_mod.awakeMilliTimestamp();
 
-    for ([_]config_runtime.ModelSource{ .user_global, .user_workspace, .process_override }) |source| {
+    for ([_]config_runtime.ModelSource{ .user_global, .process_override }) |source| {
         var app: FakeApp = .{
             .token_pass_check = .{ .started_ms = now, .start_model_source = source },
             .instances = .{ .seed = .{ .model_source = source } },

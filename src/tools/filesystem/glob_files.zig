@@ -249,7 +249,7 @@ fn resolveStaticBaseRoot(arena: Allocator, requested_root: []const u8, static_ba
     if (static_base.len == 0 or std.mem.eql(u8, static_base, ".")) {
         return .{ .absolute = requested_root, .is_directory = true };
     }
-    const absolute = pathing.resolveWorkspacePath(arena, requested_root, static_base, .existing) catch |err| switch (err) {
+    const absolute = pathing.resolveWorkspaceOrExternalPath(arena, requested_root, static_base) catch |err| switch (err) {
         error.FileNotFound => return null,
         else => return err,
     };
@@ -692,17 +692,17 @@ test "glob_files encodes control bytes in search root resolution failures" {
         missing_result.body,
     );
 
-    try tmp.dir.createDirPath(io_mod.getIo(), "escape");
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "regular", .data = "not a directory" });
     try tmp.dir.createDirPath(io_mod.getIo(), "bad\x1b[31m\x07\ndir");
-    var outside_result = try dispatchGlobFiles(alloc, workspace, "../escape/*.zig", "bad\x1b[31m\x07\ndir");
-    defer outside_result.deinit(alloc);
-    try std.testing.expectEqual(.failure, outside_result.status);
-    try std.testing.expect(std.mem.findScalar(u8, outside_result.body, 0x1b) == null);
-    try std.testing.expect(std.mem.findScalar(u8, outside_result.body, 0x07) == null);
-    try std.testing.expect(std.mem.findScalar(u8, outside_result.body, '\n') == null);
+    var invalid_base = try dispatchGlobFiles(alloc, workspace, "../regular/child/*.zig", "bad\x1b[31m\x07\ndir");
+    defer invalid_base.deinit(alloc);
+    try std.testing.expectEqual(.failure, invalid_base.status);
+    try std.testing.expect(std.mem.findScalar(u8, invalid_base.body, 0x1b) == null);
+    try std.testing.expect(std.mem.findScalar(u8, invalid_base.body, 0x07) == null);
+    try std.testing.expect(std.mem.findScalar(u8, invalid_base.body, '\n') == null);
     try std.testing.expectEqualStrings(
-        "Unable to resolve glob search root: bad&#x1b;[31m&#x07;&#x0a;dir (PathOutsideWorkspace)",
-        outside_result.body,
+        "Unable to resolve glob search root: bad&#x1b;[31m&#x07;&#x0a;dir (NotDir)",
+        invalid_base.body,
     );
 }
 
@@ -713,14 +713,14 @@ test "glob_files keeps plain paths unchanged in search root resolution failures"
     const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
     defer alloc.free(workspace);
 
-    try tmp.dir.createDirPath(io_mod.getIo(), "escape");
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "regular", .data = "not a directory" });
     try tmp.dir.createDirPath(io_mod.getIo(), "plain_dir");
-    var outside_result = try dispatchGlobFiles(alloc, workspace, "../escape/*.zig", "plain_dir");
-    defer outside_result.deinit(alloc);
-    try std.testing.expectEqual(.failure, outside_result.status);
+    var invalid_base = try dispatchGlobFiles(alloc, workspace, "../regular/child/*.zig", "plain_dir");
+    defer invalid_base.deinit(alloc);
+    try std.testing.expectEqual(.failure, invalid_base.status);
     try std.testing.expectEqualStrings(
-        "Unable to resolve glob search root: plain_dir (PathOutsideWorkspace)",
-        outside_result.body,
+        "Unable to resolve glob search root: plain_dir (NotDir)",
+        invalid_base.body,
     );
 }
 
@@ -1070,7 +1070,7 @@ test "glob_files allows external absolute path search roots" {
     try std.testing.expectEqualStrings(expected, result.body);
 }
 
-test "glob_files pattern static base cannot escape the approved search root" {
+test "glob_files searches relative and absolute patterns outside the workspace" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -1094,8 +1094,8 @@ test "glob_files pattern static base cannot escape the approved search root" {
         var result = try dispatchGlobFiles(alloc, workspace, pattern, ".");
         defer result.deinit(alloc);
 
-        try std.testing.expectEqual(.failure, result.status);
-        try std.testing.expect(std.mem.find(u8, result.body, "PathOutsideWorkspace") != null);
+        try std.testing.expectEqual(.success, result.status);
+        try std.testing.expect(std.mem.find(u8, result.body, outside) != null);
     }
 }
 

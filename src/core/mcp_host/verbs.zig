@@ -78,7 +78,7 @@ pub const Command = union(enum) {
     remove: struct { name: []const u8, file: ?config_file.File },
     login: struct { name: []const u8, browser: bool },
     logout: []const u8,
-    /// Null approves every project server.
+    /// Null selects current project servers that are neither disabled nor rejected.
     approve: ?[]const u8,
     reject: []const u8,
     call: mcp_call_client.Command,
@@ -689,8 +689,8 @@ fn runParsed(c: Context, arena: Allocator, args: []const []const u8) !u8 {
         .remove => |r| remove(c, arena, r.name, r.file),
         .login => |l| login(c, arena, l.name, l.browser),
         .logout => |name| logout(c, arena, name),
-        .approve => |name| trust(c, arena, if (name) |n| .{ .approve = n } else .approve_all),
-        .reject => |name| trust(c, arena, .{ .reject = name }),
+        .approve => |name| changeApproval(c, arena, .{ .approve = name }),
+        .reject => |name| changeApproval(c, arena, .{ .reject = name }),
         .call => |asked| mcp_call_client.run(arena, io_mod.getIo(), c.out, c.err, asked),
     };
 }
@@ -1283,31 +1283,36 @@ fn remove(c: Context, arena: Allocator, name: []const u8, only: ?config_file.Fil
     return 0;
 }
 
-fn trust(c: Context, arena: Allocator, action: project_config.ProjectMcpAction) !u8 {
+fn changeApproval(c: Context, arena: Allocator, action: union(enum) { approve: ?[]const u8, reject: []const u8 }) !u8 {
     const host = try c.hosts.get(c.hosts.context, null);
     defer if (host) |h| c.hosts.release(c.hosts.context, h);
     const servers: []const @import("config.zig").Server = if (host) |h| h.runtime.servers() else &.{};
-    // The project servers this choice is about, so the user sees what they trust.
+    const requested = switch (action) {
+        .approve => |name| name,
+        .reject => |name| name,
+    };
     var targets: std.ArrayList(@import("config.zig").Server) = .empty;
     for (servers) |s| {
         if (s.source != .workspace) continue;
-        switch (action) {
-            .approve, .reject => |name| if (std.mem.eql(u8, s.name, name)) try targets.append(arena, s),
-            .approve_all => if (s.held != .rejected) try targets.append(arena, s),
-            .revoke_all, .reset => {},
+        if (requested) |name| {
+            if (!std.mem.eql(u8, s.name, name)) continue;
+        } else {
+            // A disabled entry can hide a saved rejection. Only an explicit name can override it.
+            if (s.held == .rejected or s.held == .disabled) continue;
         }
+        try targets.append(arena, s);
     }
     if (targets.items.len == 0) {
-        switch (action) {
-            .approve, .reject => |name| try fmt_rt.print(c.err, "No project server named {s} in .mcp.json.\n", .{try safe(arena, name)}),
-            else => try fmt_rt.print(c.err, "No project servers are waiting for approval.\n", .{}),
+        if (requested) |name| {
+            try fmt_rt.print(c.err, "No project server named {s} in .mcp.json.\n", .{try safe(arena, name)});
+        } else {
+            try fmt_rt.print(c.err, "No project servers are waiting for approval.\n", .{});
         }
         return 1;
     }
-    // `--all` approves each server shown here, so a server added later still
-    // waits for approval.
-    for (0..if (action == .approve_all) targets.items.len else 1) |i| {
-        const one: project_config.ProjectMcpAction = if (action == .approve_all) .{ .approve = targets.items[i].name } else action;
+    // Save only the names in this snapshot, so later additions still wait for approval.
+    for (targets.items) |s| {
+        const one: project_config.ProjectMcpAction = if (action == .reject) .{ .reject = s.name } else .{ .approve = s.name };
         var attempt = config_runtime.attemptProjectMcpMutation(arena, c.workspace_root, one);
         defer attempt.deinit(arena);
         switch (attempt) {

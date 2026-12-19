@@ -244,7 +244,7 @@ fn writeTestFile(
     try file.writeStreamingAll(io_mod.getIo(), content);
 }
 
-test "workspace statusline identity refreshes branch and detached HEAD" {
+test "folder statusline identity refreshes branch and detached HEAD" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -268,7 +268,7 @@ test "workspace statusline identity refreshes branch and detached HEAD" {
     try std.testing.expectEqualStrings("detached:0123456789ab", snapshot.git_branch.?);
 }
 
-test "workspace statusline identity resolves worktree gitdir files" {
+test "folder statusline identity resolves worktree gitdir files" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -292,7 +292,7 @@ test "workspace statusline identity resolves worktree gitdir files" {
     try std.testing.expectEqualStrings("worktree-branch", snapshot.git_branch.?);
 }
 
-test "workspace statusline identity finds a repository above the working directory" {
+test "folder statusline identity finds a repository above the working directory" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -309,7 +309,7 @@ test "workspace statusline identity finds a repository above the working directo
     try std.testing.expectEqualStrings("parent-repo", snapshot.git_branch.?);
 }
 
-test "workspace statusline identity handles non-git and hostile paths" {
+test "folder statusline identity handles non-git and hostile paths" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -335,7 +335,7 @@ test "workspace statusline identity handles non-git and hostile paths" {
     try std.testing.expect(std.mem.find(u8, snapshot.workspace_label, "\\x1b") != null);
 }
 
-test "workspace statusline identity rejects malformed detached HEAD" {
+test "folder statusline identity rejects malformed detached HEAD" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -370,7 +370,7 @@ test "reading a FIFO as HEAD refuses at once instead of waiting for a writer" {
     try std.testing.expectError(error.DurablePathUnsafe, result);
 }
 
-test "workspace statusline identity represents the filesystem root" {
+test "folder statusline identity represents the filesystem root" {
     const alloc = std.testing.allocator;
     var runtime: Runtime = .{ .enabled = true };
     defer runtime.deinit(alloc);
@@ -379,7 +379,7 @@ test "workspace statusline identity represents the filesystem root" {
     try std.testing.expectEqualStrings(std.Io.Dir.path.sep_str, snapshot.workspace_label);
 }
 
-test "workspace statusline disabled refresh preserves cached identity" {
+test "folder statusline disabled refresh preserves cached identity" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();

@@ -10,12 +10,10 @@ const mods_mod = if (build_options.libfx) struct {} else @import("../mods/mods.z
 const mcp_access = @import("../mcp/access_policy.zig");
 const mcp_contract = @import("../mcp/mcp_contract.zig");
 const elicitation = @import("../mcp/elicitation.zig");
-const workspace_config = @import("../mcp/workspace_config.zig");
 const mcp_host = @import("../mcp_host/host.zig");
 const mcp_reload_job = @import("app_mcp_reload_job.zig");
 const mcp_sign_in_job = @import("app_mcp_sign_in_job.zig");
 const builtin_mcp = @import("../../builtins/mcp.zig");
-const mcp_config = @import("../mcp_host/config.zig");
 const catalog_state = @import("../mcp/catalog_state.zig");
 const mcp_verbs = @import("../mcp_host/verbs.zig");
 const mcp_status_words = @import("../mcp_host/status_words.zig");
@@ -23,7 +21,6 @@ const mcp_menu = @import("../mcp_host/menu.zig");
 const HostState = @import("../mcp_host/runtime.zig").State;
 const login_words = @import("../mcp_host/login_words.zig");
 const config_runtime = @import("../config/config_runtime.zig");
-const profile_paths = @import("../shared/profile_paths.zig");
 const hooks_trust = @import("../hooks_host/trust.zig");
 const editor_state = @import("../input/editor_state.zig");
 const command_lex = @import("../shell_command/command_lex.zig");
@@ -156,8 +153,6 @@ pub const State = struct {
     /// Set by process-exit teardown before it joins a pending reload, so the
     /// reload discards its candidate runtime without grace or session DELETEs.
     process_exiting: std.atomic.Value(bool) = .init(false),
-    /// Whether the startup notice for held project MCP servers has been checked.
-    trust_line_checked: bool = false,
 
     /// Loads the host at startup with `load`, which reloads use too. The host's
     /// lifecycle is modeled in `tests/tla/mcp_host/HostLifecycle.tla`.
@@ -1552,130 +1547,7 @@ pub const State = struct {
         self.destroyHost();
         self.* = .{};
     }
-
-    /// Returns the one-time startup notice when the first loaded config holds
-    /// at least one project server for approval in a trustable folder; null on
-    /// every later check or in a special folder.
-    pub fn takeStartupTrustNotice(self: *State, alloc: Allocator, workspace_root: []const u8) Allocator.Error!?[]const u8 {
-        if (self.trust_line_checked) return null;
-        const lease = self.leaseHost() orelse {
-            if (self.host_load != null) self.trust_line_checked = true;
-            return null;
-        };
-        defer lease.deinit();
-        self.trust_line_checked = true;
-        const servers = lease.host.runtime.servers();
-        if (!needsTrustLine(servers)) return null;
-        if (try hooks_trust.resolvedFolderRefusal(alloc, workspace_root) != null) return null;
-        return startup_trust_notice;
-    }
 };
-
-pub const startup_trust_notice = "This repo contains .mcp.json – it's ignored until you trust this folder. Run /trust.";
-
-pub const TrustRefusal = enum { special_folder, no_servers };
-
-/// Why `/trust` does nothing for the MCP servers of `workspace_root`: fx does not trust the folder as a whole (the
-/// rule `fx hook trust` keeps too), or its .mcp.json has no servers.
-pub fn trustRefusal(
-    workspace_root: []const u8,
-    home: ?[]const u8,
-    profile_root: ?[]const u8,
-    servers: []const mcp_config.Server,
-) ?TrustRefusal {
-    if (hooks_trust.folderRefusal(workspace_root, home, profile_root) != null) return .special_folder;
-    if (hasWorkspaceServer(servers)) return null;
-    return .no_servers;
-}
-
-fn hasWorkspaceServer(servers: []const mcp_config.Server) bool {
-    for (servers) |s| {
-        if (s.source == .workspace) return true;
-    }
-    return false;
-}
-
-/// Whether the .mcp.json on disk now has servers for `/trust` to trust, read from that file as it is now. The host
-/// loads the change in the background, as for /mcp; nothing waits for that reload, which also pins the mods and can
-/// wait seconds on a pin another fx holds.
-pub fn hasProjectServers(app: anytype) bool {
-    _ = app.refreshMcpHostFromFiles(app.screenAgent());
-    return projectFileHasServers(app.alloc, app.workspace_root);
-}
-
-fn projectFileHasServers(alloc: Allocator, workspace_root: []const u8) bool {
-    var workspace = workspace_config.load(alloc, workspace_root, .workspace, .{}) catch |err| {
-        debug_trace.logf("mcp", "project MCP config not read for /trust err={s}", .{@errorName(err)});
-        return false;
-    };
-    defer workspace.deinit(alloc);
-    return workspace.configs.items.len > 0;
-}
-
-pub fn needsTrustLine(servers: []const mcp_config.Server) bool {
-    for (servers) |s| {
-        if (s.source == .workspace and s.held == .waiting_for_approval) return true;
-    }
-    return false;
-}
-
-/// `/trust` for a folder whose hooks need no trust: trusts the servers of its .mcp.json in one step.
-pub fn trustFolder(app: anytype) !void {
-    if (try hooks_trust.resolvedFolderRefusal(app.alloc, app.workspace_root) != null) {
-        try writeTrustRefusal(app, .special_folder);
-        return;
-    }
-    if (!hasProjectServers(app)) {
-        try writeTrustRefusal(app, .no_servers);
-        return;
-    }
-    try trustProjectServers(app);
-}
-
-/// Trusts every server in the folder's .mcp.json, and says so.
-pub fn trustProjectServers(app: anytype) !void {
-    try trustFolderWithAttempt(app, config_runtime.attemptProjectMcpMutation(app.alloc, app.workspace_root, .approve_all));
-}
-
-pub fn writeTrustRefusal(app: anytype, refusal: TrustRefusal) !void {
-    try app.writeDomainNotice(.{
-        .topic = "mcp",
-        .tone = .neutral,
-        .body = switch (refusal) {
-            .special_folder => "fx doesn't trust this folder as a whole. Approve one server with /mcp approve NAME.",
-            .no_servers => "This folder's .mcp.json has no servers to trust.",
-        },
-    }, true);
-}
-
-pub fn trustFolderWithAttempt(app: anytype, attempt_value: config_runtime.CommitAttempt) !void {
-    var attempt = attempt_value;
-    defer attempt.deinit(app.alloc);
-    switch (attempt) {
-        .failure => |f| {
-            debug_trace.logf("mcp", "MCP trust folder failed reason={s}", .{@errorName(f.err)});
-            const message = try app.alloc.print(
-                "Couldn't trust this folder: {s}. Check that {s} is writable, then run /trust again.",
-                .{ mcp_verbs.describe(f.err), profile_paths.displayText("~/.fx/settings.json") },
-            );
-            defer app.alloc.free(message);
-            try app.writeDomainNotice(.{ .topic = "mcp", .tone = .warning, .body = message }, true);
-            return;
-        },
-        .outcome => {},
-    }
-    // The person just trusted these servers to run: a use of MCP, as a first prompt is, so the reload starts them.
-    app.mcp.noteFirstUse();
-    app.mcp.host_reload_requested.store(true, .release);
-    if (comptime @hasDecl(@TypeOf(app.*), "applyMcpHostReload")) {
-        app.applyMcpHostReload(app.screenAgent());
-    }
-    try app.writeDomainNotice(.{
-        .topic = "mcp",
-        .tone = .neutral,
-        .body = "Trusted this folder. fx starts the servers in its .mcp.json now, and servers added later when fx next starts.",
-    }, true);
-}
 
 const fake_server = @import("../mcp_host/fake_server.zig");
 

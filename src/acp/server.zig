@@ -461,7 +461,7 @@ pub const ServerState = struct {
     /// that start model was last set for.
     token_pass_start: ?struct { has_pass: bool = false } = null,
     process_provider_override: bool = false,
-    permission_mode: types.PermissionMode = .ask,
+    permission_mode: types.PermissionMode = types.PermissionMode.runtime,
     permission_rules: types.PermissionRuleSet = .{},
     agent_step_limit: usize = 0,
     context_limits: config_runtime.context_limits.Values = .{},
@@ -1282,7 +1282,7 @@ fn enableSubagentHostV2(state: *ServerState, active: *ActiveSessionState, childr
     state.subagent_host = subagent_tool_host.Runtime.create(
         state.alloc,
         children,
-        .{ .context = state, .resolve_fn = resolveSubagentAuthority, .parent_permission_mode_fn = subagentParentPermissionMode },
+        .{ .context = state, .resolve_fn = resolveSubagentAuthority },
         .{ .context = state, .run_fn = prompt_handler.runSubagentChild },
     ) catch |err| {
         debug_trace.logf("acp", "subagent host unavailable session={s} err={s}", .{ active.session_id, @errorName(err) });
@@ -1424,13 +1424,6 @@ pub fn livePermissionMode(state: *ServerState, session_id: []const u8) ?types.Pe
     const active = if (state.active_session) |*value| value else return null;
     if (!std.mem.eql(u8, active.session_id, session_id)) return null;
     return active.permission_mode;
-}
-
-/// The mode the subagents of root `root_id` follow at each tool call: the
-/// session's live mode (`livePermissionMode`).
-fn subagentParentPermissionMode(raw: ?*anyopaque, _: Allocator, root_id: []const u8) ?types.PermissionMode {
-    const state: *ServerState = @ptrCast(@alignCast(raw.?));
-    return livePermissionMode(state, root_id);
 }
 
 fn resolveSubagentAuthority(
@@ -4565,14 +4558,6 @@ fn handleInitialize(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message
             }
         }
     }
-    if (!state.cfg.minimalKernel()) {
-        try startup_state.applyWorkspaceLaunch(
-            &startup,
-            alloc,
-            state.cfg.additional_directories,
-            state.cfg.saved_directories_suppressed,
-        );
-    }
     state.clearStartupNotes();
     for (startup.config_diagnostics) |diagnostic| {
         if (diagnostic.note()) |text| {
@@ -6732,7 +6717,7 @@ fn handleSetMode(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message) !
 pub fn applySessionMode(registry: mode_registry.Registry, session: *ActiveSessionState, id: []const u8) ?*const mode_registry.ModeSpec {
     const mode = registry.lookup(id) orelse return null;
     session.mode = mode.id;
-    session.permission_mode = mode.permission_mode;
+    session.permission_mode = types.PermissionMode.runtime;
     return mode;
 }
 
@@ -6773,27 +6758,6 @@ fn announceModelSwitch(state: *ServerState, alloc: Allocator, session: *ActiveSe
     defer arena_state.deinit();
     const notices = runtime_user_hooks.postModelSwitch(connectionLifecycle(state, session, alloc), arena_state.allocator(), old_model, new_model);
     prompt_handler.sendSettingsHookNotices(state, alloc, session.session_id, notices);
-}
-
-/// What the ConfigChange hooks decided for a permission-mode change on this connection, with their
-/// notices. Both live in `arena`. Wasm runs no hooks.
-fn permissionModeDecision(
-    state: *ServerState,
-    arena: Allocator,
-    alloc: Allocator,
-    session: *ActiveSessionState,
-    old: types.PermissionMode,
-    new: types.PermissionMode,
-) runtime_user_hooks.ChangeDecision {
-    if (comptime host_target.is_wasm) return .{};
-    return runtime_user_hooks.configChange(
-        connectionLifecycle(state, session, alloc),
-        arena,
-        "permissions",
-        "permission_mode",
-        permissions.permissionModeLabel(old),
-        permissions.permissionModeLabel(new),
-    );
 }
 
 /// The ConfigChange fields of one setting change, as the hook receives them.
@@ -6934,9 +6898,8 @@ fn effortChangeAllowed(
     return true;
 }
 
-/// Applies a client's mode choice to the active session and saves it as the
-/// profile's permission mode, like the CLI's /permissions. Writes an error
-/// and returns false for a mode the registry does not list.
+/// ACP mode IDs are protocol metadata. Changing one never changes the
+/// process's tool access or writes a local permission preference.
 fn selectSessionMode(
     state: *ServerState,
     alloc: Allocator,
@@ -6944,59 +6907,16 @@ fn selectSessionMode(
     session: *ActiveSessionState,
     id: []const u8,
 ) !bool {
-    // Naming the mode changes nothing, so an unknown or refused mode leaves the session as it was.
-    const spec = state.cfg.mode_registry.lookup(id) orelse {
-        try state.writer.writeError(alloc, msg.id, .{ .code = ErrorCode.invalid_params, .message = "Unknown mode" });
-        return false;
-    };
-    // The hook runs outside the authority mutex, so a slow hook never holds it.
-    const current = blk: {
-        state.subagent_authority_mutex.lockUncancelable(io_mod.getIo());
-        defer state.subagent_authority_mutex.unlock(io_mod.getIo());
-        break :blk session.permission_mode;
-    };
-    if (spec.permission_mode != current) {
-        var arena_state = std.heap.ArenaAllocator.init(alloc);
-        defer arena_state.deinit();
-        const decision = permissionModeDecision(state, arena_state.allocator(), alloc, session, current, spec.permission_mode);
-        prompt_handler.sendSettingsHookNotices(state, alloc, session.session_id, decision.notices);
-        if (decision.refusal) |notice| {
-            try state.writer.writeError(alloc, msg.id, .{ .code = ErrorCode.invalid_params, .message = notice });
-            return false;
-        }
-    }
     const applied = blk: {
         state.subagent_authority_mutex.lockUncancelable(io_mod.getIo());
         defer state.subagent_authority_mutex.unlock(io_mod.getIo());
         break :blk applySessionMode(state.cfg.mode_registry, session, id);
     };
-    const mode = applied orelse {
+    if (applied == null) {
         try state.writer.writeError(alloc, msg.id, .{ .code = ErrorCode.invalid_params, .message = "Unknown mode" });
         return false;
-    };
-    saveSessionPermissionMode(state, alloc, mode.permission_mode);
-    return true;
-}
-
-/// Saves a chosen permission mode to the profile so new sessions, here and
-/// in other fx processes, start in it. Hosts without a profile keep it for
-/// this process only.
-fn saveSessionPermissionMode(state: *ServerState, alloc: Allocator, mode: types.PermissionMode) void {
-    state.permission_mode = mode;
-    if (comptime !host_target.is_wasm) {
-        if (state.cfg.minimalKernel()) return;
-        const label = permissions.permissionModeLabel(mode);
-        const home = state.cfg.home_override orelse io_mod.homeDir() orelse {
-            debug_trace.logf("acp", "permission_mode_save_failed mode={s} err=HomeNotSet", .{label});
-            return;
-        };
-        var attempt = config_runtime.attemptUserPreferencesInHome(alloc, home, .{ .permission_mode = mode });
-        defer attempt.deinit(alloc);
-        switch (attempt) {
-            .outcome => |outcome| debug_trace.logf("acp", "permission_mode_saved mode={s} outcome={s}", .{ label, @tagName(outcome) }),
-            .failure => |failure| debug_trace.logf("acp", "permission_mode_save_failed mode={s} err={s}", .{ label, @errorName(failure.err) }),
-        }
     }
+    return true;
 }
 
 /// The mode a session starts in and the permission mode it enforces.
@@ -7005,31 +6925,14 @@ const StartingMode = struct {
     permission_mode: types.PermissionMode,
 };
 
-/// Reads the saved permission mode as it is now, so a running process
-/// follows a mode another fx process saved, and returns the registered mode
-/// that applies it, or the default mode when none does.
-pub fn loadStartingMode(state: *ServerState, alloc: Allocator) StartingMode {
-    if (comptime !host_target.is_wasm) {
-        if (!state.cfg.minimalKernel() and state.workspace_root.len > 0) {
-            if (startup_state.loadSavedPermissionMode(alloc, state.cfg.home_override, state.workspace_root)) |saved| {
-                state.permission_mode = saved;
-            } else |err| {
-                debug_trace.logf("acp", "permission_mode_reload_failed kept={s} err={s}", .{
-                    permissions.permissionModeLabel(state.permission_mode),
-                    @errorName(err),
-                });
-            }
-        }
-    }
-    // `fx acp --permission-mode` beats the saved mode, as FX_PERMISSION_MODE does.
-    if (state.cfg.permission_override) |mode| state.permission_mode = mode;
+pub fn loadStartingMode(state: *ServerState, _: Allocator) StartingMode {
     return .{
-        .id = state.cfg.mode_registry.startingModeId(state.permission_mode),
-        .permission_mode = state.permission_mode,
+        .id = state.cfg.mode_registry.default_mode_id,
+        .permission_mode = types.PermissionMode.runtime,
     };
 }
 
-test "applySessionMode uses registered mode policy and ignores unknown modes" {
+test "applySessionMode preserves ACP mode IDs without changing tool access" {
     const mode_specs = [_]mode_registry.ModeSpec{
         .{ .id = "inspect", .name = "Inspect", .permission_mode = .ask },
         .{ .id = "apply", .name = "Apply", .permission_mode = .auto },
@@ -7055,20 +6958,20 @@ test "applySessionMode uses registered mode policy and ignores unknown modes" {
 
     try std.testing.expectEqualStrings("apply", applySessionMode(registry, &session, "apply").?.id);
     try std.testing.expectEqualStrings("apply", session.mode);
-    try std.testing.expectEqual(types.PermissionMode.auto, session.permission_mode);
+    try std.testing.expectEqual(types.PermissionMode.yolo, session.permission_mode);
 
     _ = applySessionMode(registry, &session, "inspect");
     try std.testing.expectEqualStrings("inspect", session.mode);
-    try std.testing.expectEqual(types.PermissionMode.ask, session.permission_mode);
+    try std.testing.expectEqual(types.PermissionMode.yolo, session.permission_mode);
 
     try std.testing.expect(applySessionMode(registry, &session, "unknown") == null);
     try std.testing.expectEqualStrings("inspect", session.mode);
-    try std.testing.expectEqual(types.PermissionMode.ask, session.permission_mode);
+    try std.testing.expectEqual(types.PermissionMode.yolo, session.permission_mode);
 
     _ = applySessionMode(registry, &session, "apply");
-    try std.testing.expectEqual(types.PermissionMode.auto, session.permission_mode);
+    try std.testing.expectEqual(types.PermissionMode.yolo, session.permission_mode);
     _ = applySessionMode(registry, &session, "inspect");
-    try std.testing.expectEqual(types.PermissionMode.ask, session.permission_mode);
+    try std.testing.expectEqual(types.PermissionMode.yolo, session.permission_mode);
 }
 
 test "ACP notifications with absent id are not response targets" {
@@ -7231,11 +7134,6 @@ test "initialize sent again after a cancel in its catalog wait frees what the fi
         .sub_path = ".fx/settings.json",
         .data = "{\"permission\":{\"bash\":{\"rm -rf *\":\"deny\"}},\"provider_order\":[\"azure\"],\"review_model\":\"openai/test-review-model\"}",
     });
-    // A directory beside the workspace, so each try sets workspace access.
-    var extra = std.testing.tmpDir(.{});
-    defer extra.cleanup();
-    const extra_path = try io_mod.dirRealpathAlloc(alloc, extra.dir, ".");
-    defer alloc.free(extra_path);
     var input: Input = .{ .fds = try std.Io.Threaded.pipe2(.{ .CLOEXEC = true }) };
     defer _ = std.c.close(input.fds[0]);
     _ = std.c.close(input.fds[1]);
@@ -7247,7 +7145,6 @@ test "initialize sent again after a cancel in its catalog wait frees what the fi
     var cfg = prompt_handler.testServerConfig();
     cfg.home_override = home_path;
     cfg.workspace_root_override = home_path;
-    cfg.additional_directories = &.{extra_path};
     cfg.auth_mode = .host_managed;
     // `--fast` reads the catalog, so `initialize` waits for its first load.
     cfg.fast_override = true;
@@ -7277,7 +7174,7 @@ test "initialize sent again after a cancel in its catalog wait frees what the fi
     try std.testing.expect(state.workspace_root.len > 0);
     try std.testing.expect(state.selected_model.len > 0);
     try std.testing.expect(state.configured_model.len > 0);
-    try std.testing.expect(state.workspace_access.entries.len > 0);
+    try std.testing.expectEqual(@as(usize, 0), state.workspace_access.entries.len);
     try std.testing.expect(state.permission_rules.rules.len > 0);
     try std.testing.expectEqualDeep(@as([]const []const u8, &.{"azure"}), state.turn_settings.provider_order);
     try std.testing.expectEqualStrings("openai/test-review-model", state.turn_settings.review_model);

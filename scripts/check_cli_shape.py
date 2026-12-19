@@ -559,6 +559,8 @@ class Checker:
             for config_id in ACP_CONFIG_ID.findall(line.text):
                 acp_ids.setdefault(config_id, line)
         named_acp = {row["acp"] for row in rows.values() if "acp" in row}
+        # Protocol-only options still need matching readers and writers.
+        named_acp.update(self.registry.get("acp_protocol_options", {}))
         for config_id, line in sorted(acp_ids.items()):
             if config_id not in named_acp:
                 self.report(line, "names", f'ACP config option "{config_id}" needs a run_options row in {REGISTRY} naming its flag, setting, and variable')

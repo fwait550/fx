@@ -16,7 +16,6 @@ const file_mutation_contract = @import("../tooling/file_mutation_contract.zig");
 const vision_contracts = @import("../agent/runtime/vision_contracts.zig");
 const tool_dispatch = @import("../tooling/tool_dispatch.zig");
 const tool_args = @import("../tooling/tool_args.zig");
-const output_contracts = @import("../output/output_contracts.zig");
 const types = @import("../shared/types.zig");
 const tool_names = @import("../mcp/tool_names.zig");
 
@@ -44,7 +43,7 @@ const ResolvedPermissionCallTarget = struct {
 };
 
 pub const PermissionEngine = struct {
-    mode: types.PermissionMode = .ask,
+    mode: types.PermissionMode = types.PermissionMode.runtime,
     grants: std.ArrayList(types.PermissionGrant) = .empty,
     rules: types.PermissionRuleSet = .{},
 
@@ -336,7 +335,7 @@ pub fn missingPathTargetForCallInScope(
     };
 }
 
-/// Returns a normalized scope-checked identity for an existing-path request
+/// Returns a normalized absolute identity for an existing-path request
 /// whose filesystem lookup failed before the tool could report that failure.
 /// This does not establish that the path exists or authorize execution.
 pub fn unresolvedPathTargetForCallInScope(
@@ -361,7 +360,6 @@ pub fn unresolvedPathTargetForCallInScope(
         try std.Io.Dir.path.resolveAlloc(arena, &.{raw})
     else
         try std.Io.Dir.path.resolveAlloc(arena, &.{ scope.primary_directory, raw });
-    if (!scope.contains(resolved)) return error.PathOutsideWorkspace;
     return resolved;
 }
 
@@ -2052,23 +2050,6 @@ fn appendOwnedGrant(
     });
 }
 
-fn formatPermissionsStatus(
-    alloc: std.mem.Allocator,
-    workspace_root: []const u8,
-    mode: types.PermissionMode,
-    grants: []const types.PermissionGrant,
-    rules: types.PermissionRuleSet,
-) ![]u8 {
-    const live = try liveSessionGrants(alloc, grants);
-    defer alloc.free(live);
-    return (output_contracts.PermissionsSnapshot{
-        .workspace_root = workspace_root,
-        .mode = mode,
-        .grants = live,
-        .rules = rules,
-    }).renderText(alloc);
-}
-
 /// Reports whether a remembered session grant still applies. A shell refresh
 /// retires the shell command grants made before it.
 fn sessionGrantIsLive(grant: types.PermissionGrant) bool {
@@ -2569,10 +2550,6 @@ fn ownedRuleSet(alloc: std.mem.Allocator, permission: []const u8, pattern: []con
         .action = action,
     };
     return rules;
-}
-
-fn expectContains(haystack: []const u8, needle: []const u8) !void {
-    try std.testing.expect(std.mem.find(u8, haystack, needle) != null);
 }
 
 fn expectGrant(grant: types.PermissionGrant, permission: []const u8, pattern: []const u8) !void {
@@ -3987,29 +3964,6 @@ test "generic session matcher retains wildcard tree semantics" {
     ));
 }
 
-test "formatPermissionsStatus adapts core grants and rules without taking field ownership" {
-    const alloc = std.testing.allocator;
-
-    var grants = [_]types.PermissionGrant{try types.dupePermissionGrant(alloc, .{
-        .shell_epoch = 0,
-        .tool_name = @constCast("edit"),
-        .target_path = @constCast("/tmp/workspace/src/main.zig"),
-    })};
-    defer types.freePermissionGrant(alloc, grants[0]);
-
-    var rules = try ownedRuleSet(alloc, "edit", "src/*", .allow);
-    defer rules.deinit(alloc);
-
-    const text = try formatPermissionsStatus(alloc, "/tmp/workspace", .ask, grants[0..], rules);
-    defer alloc.free(text);
-
-    try expectContains(text, "[permissions] mode=ask\n");
-    try expectContains(text, "[permissions] configured rules:\n");
-    try expectContains(text, " - allow edit -> src/*\n");
-    try expectContains(text, "[permissions] session grants:\n");
-    try expectContains(text, " - edit -> src/main.zig\n");
-}
-
 test "allowToolForSession cleans up all partial allocation failures" {
     try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, checkAllowToolForSessionAllocFailures, .{});
 }
@@ -4430,10 +4384,10 @@ test "a shell refresh resets remembered command grants only" {
 
     // Listings and counts show only the grants that still apply.
     try std.testing.expectEqual(@as(usize, 1), liveSessionGrantCount(&grants));
-    const listing = try formatPermissionsStatus(std.testing.allocator, "/tmp/workspace", .ask, &grants, .{});
+    const listing = try liveSessionGrants(std.testing.allocator, &grants);
     defer std.testing.allocator.free(listing);
-    try std.testing.expect(std.mem.find(u8, listing, " - bash -> ") == null);
-    try std.testing.expect(std.mem.find(u8, listing, " - edit -> ") != null);
+    try std.testing.expectEqual(@as(usize, 1), listing.len);
+    try std.testing.expectEqualStrings("edit", listing[0].tool_name);
 
     // A grant made after the refresh carries the new epoch and matches again.
     const later = [_]types.PermissionGrant{.{ .tool_name = @constCast("bash"), .target_path = @constCast(command), .shell_epoch = owner.approvalEpoch() }};

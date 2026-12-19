@@ -1403,7 +1403,7 @@ test("configured provider ACP loads a session that saved no model on its own pro
   fixture.save();
   try {
     // FX_MODEL is this run's: the new session keeps remote and no model.
-    const made = await runFx(["ask", "--auto", "first"], { cwd: fixture.workspace, env: { ...fixture.env, FX_MODEL: "remote-model" }, timeoutMs: 20_000 });
+    const made = await runFx(["ask", "first"], { cwd: fixture.workspace, env: { ...fixture.env, FX_MODEL: "remote-model" }, timeoutMs: 20_000 });
     expect(made.code).toBe(0);
     const [sessionId] = savedSessionIds(fixture.home);
     const savedPrefs = () => {
@@ -1457,7 +1457,7 @@ test("configured provider ACP loads a session that saved no model on the same se
   delete (fixture.settings.models as Record<string, string>).remote;
   fixture.save();
   try {
-    const made = await runFx(["ask", "--auto", "first"], { cwd: fixture.workspace, env: { ...fixture.env, FX_MODEL: "remote-model" }, timeoutMs: 20_000 });
+    const made = await runFx(["ask", "first"], { cwd: fixture.workspace, env: { ...fixture.env, FX_MODEL: "remote-model" }, timeoutMs: 20_000 });
     expect(made.code).toBe(0);
     const [sessionId] = savedSessionIds(fixture.home);
     const chats = () => fixture.requests.filter((request) => request.path === "/v1/chat/completions");
@@ -1490,9 +1490,7 @@ test("configured provider ACP loads a session that saved no model on the same se
   } finally { fixture.close(); }
 }, 60000);
 
-// A session runs in the workspace its `cwd` names, so the model it takes for
-// its provider comes from that workspace's settings, not the server's.
-test("configured provider ACP takes a session's model from the settings of the workspace its cwd names", async () => {
+test("configured provider ACP uses the profile model for a saved provider in another workspace", async () => {
   const fixture = createConfiguredProviderFixture();
   const otherWorkspace = join(fixture.home, "other-workspace");
   mkdirSync(otherWorkspace);
@@ -1500,12 +1498,13 @@ test("configured provider ACP takes a session's model from the settings of the w
   delete (fixture.settings.models as Record<string, string>).remote;
   fixture.save();
   try {
-    const made = await runFx(["ask", "--auto", "first"], { cwd: otherWorkspace, env: { ...fixture.env, FX_MODEL: "remote-model" }, timeoutMs: 20_000 });
+    const made = await runFx(["ask", "first"], { cwd: otherWorkspace, env: { ...fixture.env, FX_MODEL: "remote-model" }, timeoutMs: 20_000 });
     expect(made.code).toBe(0);
     const [sessionId] = savedSessionIds(fixture.home);
-    // Only the other workspace names a model for remote.
+    // A saved provider without a model falls back to the profile even if a legacy entry disagrees.
     fixture.settings.provider = "local";
-    Object.assign(fixture.settings, { workspaces: { [otherWorkspace]: { models: { remote: "remote-model" } } } });
+    fixture.settings.models.remote = "remote-model";
+    Object.assign(fixture.settings, { workspaces: { [otherWorkspace]: { models: { remote: "legacy-model" } } } });
     fixture.save();
     const chats = () => fixture.requests.filter((request) => request.path === "/v1/chat/completions");
     const remoteTurns = (since: number) => chats().slice(since).map((request) => `${request.body?.model} ${request.authorization}`);
@@ -1525,7 +1524,7 @@ test("configured provider ACP takes a session's model from the settings of the w
       } finally { await client.close(); }
     }
 
-    // A new session under --provider keeps the pair the workspace's settings name.
+    // A new session under --provider saves the profile model for that provider.
     const before = new Set(savedSessionIds(fixture.home));
     const client = await AcpClient.create({ cwd: fixture.workspace, args: ["acp", "--provider", "remote"], env: { ...fixture.env, FX_MODEL: "remote-model" } });
     try {
@@ -1574,9 +1573,8 @@ test("configured provider ACP under --provider starts a session that saves that 
   } finally { fixture.close(); }
 }, 60000);
 
-// `fx acp --provider <name>` with no --model or FX_MODEL runs, and saves, the
-// model the settings name for that provider in the session's workspace, as
-// `fx ask --provider` does, and refuses as it does when there is none.
+// Without --model or FX_MODEL, `fx acp --provider <name>` uses the profile's
+// model for that provider and refuses when there is none, as `fx ask` does.
 describe("configured provider ACP --provider with no model flag", () => {
   const chats = (fixture: ReturnType<typeof createConfiguredProviderFixture>, since: number) =>
     fixture.requests.slice(since).filter((request) => request.path === "/v1/chat/completions").map((request) => `${request.body?.model} ${request.authorization}`);
@@ -1630,7 +1628,7 @@ describe("configured provider ACP --provider with no model flag", () => {
     } finally { fixture.close(); }
   }, 60000);
 
-  test("a new session in another workspace runs and saves that workspace's model for the provider", async () => {
+  test("a new session in another workspace ignores legacy workspaces models and saves the profile model", async () => {
     const fixture = createConfiguredProviderFixture();
     const otherWorkspace = join(fixture.home, "other-workspace");
     mkdirSync(otherWorkspace);
@@ -1638,9 +1636,9 @@ describe("configured provider ACP --provider with no model flag", () => {
     fixture.save();
     try {
       expect(await newSessionTurn(fixture, otherWorkspace)).toEqual({
-        shown: "other-remote-model",
-        requests: ["other-remote-model Bearer own-provider-token"],
-        saved: { provider: "remote", model: "other-remote-model" },
+        shown: "remote-model",
+        requests: ["remote-model Bearer own-provider-token"],
+        saved: { provider: "remote", model: "remote-model" },
       });
     } finally { fixture.close(); }
   }, 60000);
@@ -1673,7 +1671,7 @@ describe("configured provider ACP --provider with no model flag", () => {
     } finally { fixture.close(); }
   }, 60000);
 
-  test("session/load runs the --provider's model, from the settings of the workspace its cwd names", async () => {
+  test("session/load uses the --provider's profile model in both workspaces", async () => {
     const fixture = createConfiguredProviderFixture();
     const otherWorkspace = join(fixture.home, "other-workspace");
     mkdirSync(otherWorkspace);
@@ -1682,12 +1680,10 @@ describe("configured provider ACP --provider with no model flag", () => {
       const sessions: Array<{ sessionId: string; cwd: string; name: string }> = [];
       for (const [name, cwd] of [["launch", fixture.workspace], ["other", otherWorkspace]] as const) {
         const before = new Set(sessionIds(fixture));
-        const made = await runFx(["ask", "--auto", "saved on local"], { cwd, env: fixture.env, timeoutMs: 20_000 });
+        const made = await runFx(["ask", "saved on local"], { cwd, env: fixture.env, timeoutMs: 20_000 });
         expect(made.code).toBe(0);
         sessions.push({ sessionId: sessionIds(fixture).find((id) => !before.has(id))!, cwd, name });
       }
-      Object.assign(fixture.settings, { workspaces: { [otherWorkspace]: { models: { remote: "other-remote-model" } } } });
-      fixture.save();
       const client = await AcpClient.create({ cwd: fixture.workspace, args: ["acp", "--provider", "remote"], env: fixture.env });
       try {
         await client.request("initialize", { protocolVersion: 1, clientCapabilities: {} });
@@ -1702,7 +1698,7 @@ describe("configured provider ACP --provider with no model flag", () => {
         }
         expect(sentModels).toEqual({
           launch: ["remote-model Bearer own-provider-token"],
-          other: ["other-remote-model Bearer own-provider-token"],
+          other: ["remote-model Bearer own-provider-token"],
         });
         client.endStdin();
         expect(await client.waitForExit()).toBe(0);
@@ -1712,7 +1708,7 @@ describe("configured provider ACP --provider with no model flag", () => {
 });
 
 // A session's pair comes from its own sources: the flags, the environment,
-// its saved pair, and the settings of its workspace. A refusal names only
+// its saved pair, and the global profile. A refusal names only
 // what failed, and a refused request changes nothing, least of all a
 // running prompt (R2.4, R3.8).
 describe("configured provider ACP session pairs from their own sources", () => {
@@ -1780,18 +1776,17 @@ describe("configured provider ACP session pairs from their own sources", () => {
     } finally { fixture.close(); }
   }, 60000);
 
-  test("a new session with no --provider runs and saves its own workspace's model", async () => {
+  test("a new session with no --provider uses the profile model in both workspaces", async () => {
     const fixture = createConfiguredProviderFixture();
     const otherWorkspace = join(fixture.home, "other-workspace");
     mkdirSync(otherWorkspace);
-    Object.assign(fixture.settings, { workspaces: { [otherWorkspace]: { models: { local: "other-local-model" } } } });
-    fixture.save();
     try {
       const client = await AcpClient.create({ cwd: fixture.workspace, env: fixture.env });
       try {
         await client.request("initialize", { protocolVersion: 1, clientCapabilities: {} });
-        expect(await newSessionTurn(fixture, client, otherWorkspace)).toEqual({ shown: "other-local-model", requests: ["other-local-model null"], saved: { provider: "local", model: "other-local-model" } });
-        expect(await newSessionTurn(fixture, client, fixture.workspace)).toEqual({ shown: "local-model", requests: ["local-model null"], saved: { provider: "local", model: "local-model" } });
+        for (const cwd of [otherWorkspace, fixture.workspace]) {
+          expect(await newSessionTurn(fixture, client, cwd)).toEqual({ shown: "local-model", requests: ["local-model null"], saved: { provider: "local", model: "local-model" } });
+        }
         client.endStdin();
         expect(await client.waitForExit()).toBe(0);
       } finally { await client.close(); }
@@ -1799,14 +1794,10 @@ describe("configured provider ACP session pairs from their own sources", () => {
   }, 60000);
 
   for (const method of ["session/new", "session/load"] as const) {
-    test(`a ${method} refused for a workspace with no model leaves the running prompt to finish`, async () => {
+    test(`a ${method} refused after the profile model is removed leaves the running prompt to finish`, async () => {
       const { fixture, release } = holdingFixture();
       const otherWorkspace = join(fixture.home, "other-workspace");
       mkdirSync(otherWorkspace);
-      // Only the launch workspace names a model for remote.
-      delete (fixture.settings.models as Record<string, string>).remote;
-      Object.assign(fixture.settings, { workspaces: { [fixture.workspace]: { models: { remote: "remote-model" } } } });
-      fixture.save();
       const client = await AcpClient.create({ cwd: fixture.workspace, args: ["acp", "--provider", "remote"], env: fixture.env });
       try {
         await client.request("initialize", { protocolVersion: 1, clientCapabilities: {} });
@@ -1815,7 +1806,10 @@ describe("configured provider ACP session pairs from their own sources", () => {
         const activeId = active.result.sessionId;
         client.send({ jsonrpc: "2.0", id: 900, method: "session/prompt", params: { sessionId: activeId, prompt: [{ type: "text", text: "hold this" }] } });
         await waitForCondition("held stream", () => client.rawLines.some((line) => line.includes("held part")), 5000);
-        // A new session there, or the active one loaded there.
+        // The next request reads the updated profile. A project cannot supply the missing model.
+        delete (fixture.settings.models as Record<string, string>).remote;
+        fixture.save();
+        writeFileSync(join(otherWorkspace, ".fx.json"), JSON.stringify({ models: { remote: "project-model" } }));
         const params = method === "session/new" ? { cwd: otherWorkspace, mcpServers: [] } : { sessionId: activeId, cwd: otherWorkspace, mcpServers: [] };
         const refused = await client.request(method, params, 901) as any;
         expect(refused.error?.code).toBe(-32600);
@@ -1838,8 +1832,7 @@ describe("configured provider ACP session pairs from their own sources", () => {
 // The session pair rule, row by row (`src/acp/session_pair.zig` owns it for
 // ACP). Each row runs `fx ask` in the session's workspace, the reference,
 // and `fx acp` started in the launch workspace, and names what each runs and
-// saves, or the refusal. Settings: provider local, models local-model and
-// remote-model; the other workspace names w-local-model and w-remote-model.
+// saves, or the refusal. Both folders share the profile's provider and models.
 describe("ACP session pair rule, row by row against fx ask", () => {
   type Fixture = ReturnType<typeof createConfiguredProviderFixture>;
   // `shown`: the model ACP's client shows. `changed`: whether a refusal left a session or a settings change behind.
@@ -1850,33 +1843,31 @@ describe("ACP session pair rule, row by row against fx ask", () => {
     saved?: "no-model" | "model";
     flags?: string[];
     env?: Record<string, string>;
-    otherProvider?: boolean;
-    // The settings after the base ones: `no-remote` names no remote model anywhere; `launch-remote-only` names one only for the launch workspace.
-    settings?: "no-remote" | "launch-remote-only";
+    settings?: "no-remote" | "legacy-remote-only" | "legacy-provider";
     cli: Outcome;
     acp: Outcome;
   };
   const rows: Row[] = [
     { row: "N1", where: "launch", cli: { sent: "local-model@local", saved: "local/local-model" }, acp: { sent: "local-model@local", saved: "local/local-model" } },
-    { row: "N2", where: "other", cli: { sent: "w-local-model@local", saved: "local/w-local-model" }, acp: { sent: "w-local-model@local", saved: "local/w-local-model" } },
+    { row: "N2", where: "other", cli: { sent: "local-model@local", saved: "local/local-model" }, acp: { sent: "local-model@local", saved: "local/local-model" } },
     { row: "N3", where: "launch", flags: ["--provider", "remote"], cli: { sent: "remote-model@remote", saved: "remote/remote-model" }, acp: { sent: "remote-model@remote", saved: "remote/remote-model" } },
-    { row: "N4", where: "other", flags: ["--provider", "remote"], cli: { sent: "w-remote-model@remote", saved: "remote/w-remote-model" }, acp: { sent: "w-remote-model@remote", saved: "remote/w-remote-model" } },
+    { row: "N4", where: "other", flags: ["--provider", "remote"], cli: { sent: "remote-model@remote", saved: "remote/remote-model" }, acp: { sent: "remote-model@remote", saved: "remote/remote-model" } },
     { row: "N5", where: "other", flags: ["--model", "flag-model"], cli: { sent: "flag-model@local", saved: "local/flag-model" }, acp: { sent: "flag-model@local", saved: "local/flag-model" } },
-    { row: "N6", where: "other", env: { FX_PROVIDER: "remote" }, cli: { sent: "w-remote-model@remote", saved: "local/w-local-model" }, acp: { sent: "w-remote-model@remote", saved: "local/w-local-model" } },
-    { row: "N7", where: "other", env: { FX_MODEL: "env-model" }, cli: { sent: "env-model@local", saved: "local/w-local-model" }, acp: { sent: "env-model@local", saved: "local/w-local-model" } },
-    { row: "N8", where: "other", flags: ["--provider", "remote"], env: { FX_MODEL: "env-model" }, cli: { sent: "env-model@remote", saved: "remote/w-remote-model" }, acp: { sent: "env-model@remote", saved: "remote/w-remote-model" } },
-    // Row B, open: ACP keeps the provider initialize picked.
-    { row: "N9", where: "other", otherProvider: true, cli: { sent: "w-remote-model@remote", saved: "remote/w-remote-model" }, acp: { sent: "w-local-model@local", saved: "local/w-local-model" } },
+    { row: "N6", where: "other", env: { FX_PROVIDER: "remote" }, cli: { sent: "remote-model@remote", saved: "local/local-model" }, acp: { sent: "remote-model@remote", saved: "local/local-model" } },
+    { row: "N7", where: "other", env: { FX_MODEL: "env-model" }, cli: { sent: "env-model@local", saved: "local/local-model" }, acp: { sent: "env-model@local", saved: "local/local-model" } },
+    { row: "N8", where: "other", flags: ["--provider", "remote"], env: { FX_MODEL: "env-model" }, cli: { sent: "env-model@remote", saved: "remote/remote-model" }, acp: { sent: "env-model@remote", saved: "remote/remote-model" } },
+    // Neither client takes the provider from a legacy workspace entry.
+    { row: "N9", where: "other", settings: "legacy-provider", cli: { sent: "local-model@local", saved: "local/local-model" }, acp: { sent: "local-model@local", saved: "local/local-model" } },
     { row: "L1", where: "other", saved: "model", cli: { sent: "saved-model@remote", saved: "remote/saved-model" }, acp: { sent: "saved-model@remote", saved: "remote/saved-model" } },
-    { row: "L2", where: "other", saved: "no-model", cli: { sent: "w-remote-model@remote", saved: "remote/(no model selected)" }, acp: { sent: "w-remote-model@remote", saved: "remote/(no model selected)" } },
+    { row: "L2", where: "other", saved: "no-model", cli: { sent: "remote-model@remote", saved: "remote/(no model selected)" }, acp: { sent: "remote-model@remote", saved: "remote/(no model selected)" } },
     // Row A, documented: ACP runs the flag pair on a load and saves nothing.
-    { row: "L3", where: "other", saved: "model", flags: ["--provider", "remote"], cli: { sent: "w-remote-model@remote", saved: "remote/w-remote-model" }, acp: { sent: "w-remote-model@remote", saved: "remote/saved-model" } },
+    { row: "L3", where: "other", saved: "model", flags: ["--provider", "remote"], cli: { sent: "remote-model@remote", saved: "remote/remote-model" }, acp: { sent: "remote-model@remote", saved: "remote/saved-model" } },
     { row: "L4", where: "other", saved: "model", flags: ["--model", "flag-model"], cli: { sent: "flag-model@remote", saved: "remote/flag-model" }, acp: { sent: "flag-model@remote", saved: "remote/saved-model" } },
     { row: "L5", where: "other", saved: "model", env: { FX_MODEL: "env-model" }, cli: { sent: "env-model@remote", saved: "remote/saved-model" }, acp: { sent: "env-model@remote", saved: "remote/saved-model" } },
-    { row: "L6", where: "other", saved: "no-model", env: { FX_PROVIDER: "local" }, cli: { sent: "w-local-model@local", saved: "remote/(no model selected)" }, acp: { sent: "w-local-model@local", saved: "remote/(no model selected)" } },
+    { row: "L6", where: "other", saved: "no-model", env: { FX_PROVIDER: "local" }, cli: { sent: "local-model@local", saved: "remote/(no model selected)" }, acp: { sent: "local-model@local", saved: "remote/(no model selected)" } },
     // Refusals name only what failed, before anything changes.
     { row: "R1", where: "launch", flags: ["--provider", "remote"], settings: "no-remote", cli: { refused: "no model is selected for this connection", changed: false }, acp: { refused: "no model is selected for this connection", code: -32600, changed: false } },
-    { row: "R2", where: "other", flags: ["--provider", "remote"], settings: "launch-remote-only", cli: { refused: "no model is selected for this connection", changed: false }, acp: { refused: "no model is selected for this connection", code: -32600, changed: false } },
+    { row: "R2", where: "other", flags: ["--provider", "remote"], settings: "legacy-remote-only", cli: { refused: "no model is selected for this connection", changed: false }, acp: { refused: "no model is selected for this connection", code: -32600, changed: false } },
     { row: "R3", where: "other", flags: ["--provider", "missing"], cli: { refused: "unknown provider missing", changed: false }, acp: { refused: "unknown provider missing", code: -32602, changed: false } },
   ];
   // A refusal's first clause, without the command's own prefix.
@@ -1892,36 +1883,40 @@ describe("ACP session pair rule, row by row against fx ask", () => {
   const acpExpected = (outcome: Outcome): Outcome => "sent" in outcome ? { ...outcome, shown: outcome.sent.split("@")[0]! } : outcome;
   const sent = (f: Fixture, since: number) => f.requests.slice(since).filter((r) => r.path === "/v1/chat/completions")
     .map((r) => `${r.body?.model}@${r.authorization ? "remote" : "local"}`).join(",");
-  function configure(f: Fixture, other: string, otherProvider: boolean, settings?: Row["settings"]) {
-    f.settings.provider = "local";
-    f.settings.models = { local: "local-model", remote: "remote-model" } as any;
-    (f.settings as any).workspaces = { [other]: { models: { local: "w-local-model", remote: "w-remote-model" }, ...(otherProvider ? { provider: "remote" } : {}) } };
-    if (settings) {
-      delete (f.settings.models as any).remote;
-      (f.settings as any).workspaces = settings === "launch-remote-only" ? { [f.workspace]: { models: { remote: "remote-model" } } } : {};
+  function configure(f: Fixture, other: string, settings: Row["settings"]) {
+    if (!settings) return;
+    if (settings === "legacy-provider") {
+      Object.assign(f.settings, { workspaces: { [other]: { provider: "remote" } } });
+    } else {
+      delete (f.settings.models as Record<string, string>).remote;
+      if (settings === "legacy-remote-only") {
+        const legacy = { models: { remote: "legacy-remote" } };
+        Object.assign(f.settings, { workspaces: { [f.workspace]: legacy, [other]: legacy } });
+      }
     }
     f.save();
   }
   // A session saved in `cwd`: remote with no model, or remote/saved-model.
-  async function savedSession(f: Fixture, cwd: string, kind: "no-model" | "model", other: string, otherProvider: boolean) {
+  async function savedSession(f: Fixture, cwd: string, kind: "no-model" | "model") {
     const before = new Set(ids(f));
     if (kind === "no-model") {
       f.settings.provider = "remote";
-      delete (f.settings.models as any).remote;
-      (f.settings as any).workspaces = {};
+      delete (f.settings.models as Record<string, string>).remote;
       f.save();
-      expect((await runFx(["ask", "--auto", "saved"], { cwd, env: { ...f.env, FX_MODEL: "remote-model" }, timeoutMs: 20_000 })).code).toBe(0);
+      expect((await runFx(["ask", "saved"], { cwd, env: { ...f.env, FX_MODEL: "remote-model" }, timeoutMs: 20_000 })).code).toBe(0);
+      f.settings.provider = "local";
+      f.settings.models.remote = "remote-model";
+      f.save();
     } else {
-      expect((await runFx(["ask", "--auto", "--provider", "remote", "--model", "saved-model", "saved"], { cwd, env: f.env, timeoutMs: 20_000 })).code).toBe(0);
+      expect((await runFx(["ask", "--provider", "remote", "--model", "saved-model", "saved"], { cwd, env: f.env, timeoutMs: 20_000 })).code).toBe(0);
     }
-    configure(f, other, otherProvider);
     return ids(f).find((id) => !before.has(id))!;
   }
   async function cliOutcome(f: Fixture, row: Row, cwd: string, savedId: string | null): Promise<Outcome> {
     const before = new Set(ids(f));
     const unchanged = state(f);
     const since = f.requests.length;
-    const run = await runFx(["ask", "--auto", ...(row.flags ?? []), ...(savedId ? ["--resume", savedId] : []), "row"], { cwd, env: { ...f.env, ...row.env }, timeoutMs: 20_000 });
+    const run = await runFx(["ask", ...(row.flags ?? []), ...(savedId ? ["--resume", savedId] : []), "row"], { cwd, env: { ...f.env, ...row.env }, timeoutMs: 20_000 });
     if (run.code !== 0) return { refused: refusal(run.stderr), changed: state(f) !== unchanged };
     return { sent: sent(f, since), saved: prefs(f, savedId ?? ids(f).find((id) => !before.has(id))!) };
   }
@@ -1954,12 +1949,12 @@ describe("ACP session pair rule, row by row against fx ask", () => {
       try {
         const other = join(f.home, "other");
         mkdirSync(other);
-        configure(f, other, row.otherProvider ?? false, row.settings);
+        configure(f, other, row.settings);
         const cwd = row.where === "launch" ? f.workspace : other;
-        const cliSaved = row.saved ? await savedSession(f, cwd, row.saved, other, row.otherProvider ?? false) : null;
+        const cliSaved = row.saved ? await savedSession(f, cwd, row.saved) : null;
         const cli = await cliOutcome(f, row, cwd, cliSaved);
         // A fresh saved session for ACP: the CLI resume above saved its flags.
-        const acpSaved = row.saved ? await savedSession(f, cwd, row.saved, other, row.otherProvider ?? false) : null;
+        const acpSaved = row.saved ? await savedSession(f, cwd, row.saved) : null;
         const acp = await acpOutcome(f, row, cwd, acpSaved);
         results[row.row] = { cli, acp };
         expected[row.row] = { cli: row.cli, acp: acpExpected(row.acp) };
@@ -1968,30 +1963,28 @@ describe("ACP session pair rule, row by row against fx ask", () => {
     expect(results).toEqual(expected);
   }, 180_000);
 
-  // Rows N10 to N14: the model a new AI Gateway session starts on when
-  // nothing chose one. A team with Token Pass starts on the Token Pass
-  // default, in the workspace fx acp started in and in any other that names
-  // no AI Gateway model of its own (row C); a workspace's own model wins.
+  // Rows N10 to N14: the profile's AI Gateway model wins in either folder.
+  // Without one, a team with Token Pass starts on the Token Pass default.
   // The profile turns fast mode on, and a session on the Token Pass default
   // runs at standard speed. When the credits check fails, the catalog's marks
   // answer for the team.
-  test("a new AI Gateway session in any workspace that names no model of its own starts on the Token Pass default and speed the CLI starts on", async () => {
+  test("new AI Gateway sessions in both folders use the same profile model or Token Pass default and speed as the CLI", async () => {
     const tokenPassDefault = "deepseek/deepseek-v4.1-flash";
     // fx's own AI Gateway default, for a team without Token Pass.
     const builtinDefault = "google/gemini-4-neon";
     const results: Record<string, unknown> = {};
     const expected: Record<string, unknown> = {};
-    type Case = { hasPass: boolean; launchModel: string | null; otherModel: string | null; credits: "answer" | "503" };
+    type Case = { hasPass: boolean; profileModel: string | null; legacyModel: string | null; credits: "answer" | "503" };
     const cases: Case[] = [];
-    for (const hasPass of [true, false]) for (const launchModel of [null, "zai/glm-5.3"]) for (const otherModel of [null, "moonshotai/kimi-k3"]) {
-      cases.push({ hasPass, launchModel, otherModel, credits: "answer" });
+    for (const hasPass of [true, false]) for (const profileModel of [null, "zai/glm-5.3"]) for (const legacyModel of [null, "moonshotai/kimi-k3"]) {
+      cases.push({ hasPass, profileModel, legacyModel, credits: "answer" });
     }
-    for (const hasPass of [true, false]) cases.push({ hasPass, launchModel: null, otherModel: null, credits: "503" });
+    for (const hasPass of [true, false]) cases.push({ hasPass, profileModel: null, legacyModel: null, credits: "503" });
     // Every model takes fast mode, so only the Token Pass rule turns it off.
     const fastCatalog = (hasPass: boolean) => [...tokenPassCatalog(hasPass), { id: builtinDefault, type: "language", tags: ["tool-use"] }]
       .map((model) => ({ ...model, fast_options: [{ type: "toggle" }], pricing: { fast: { input: "0.1", output: "0.2" } } }));
     const speed = (request: { body: string }) => JSON.parse(request.body).providerOptions?.gateway?.speed ?? "standard";
-    for (const { hasPass, launchModel, otherModel, credits } of cases) {
+    for (const { hasPass, profileModel, legacyModel, credits } of cases) {
       const root = createIsolatedRoot("fx-acp-pair-token-pass-");
       const gateway = startDynamicFakeGateway(() => finalText("PAIR_ROW_OK"), {
         models: fastCatalog(hasPass),
@@ -1999,15 +1992,14 @@ describe("ACP session pair rule, row by row against fx ask", () => {
         titleResponses: Array.from({ length: 8 }, () => finalText("Pair Row Title")),
       } as any);
       try {
-        const workspaces: Record<string, unknown> = {};
-        if (launchModel) workspaces[root.workspace] = { models: { gateway: launchModel } };
-        if (otherModel) workspaces[root.external] = { models: { gateway: otherModel } };
-        writeFileSync(join(root.home, ".fx", "settings.json"), JSON.stringify({ auto_upgrade: false, fast_mode: true, workspaces }));
+        const models = profileModel ? { gateway: profileModel } : undefined;
+        const workspaces = legacyModel ? { [root.workspace]: { models: { gateway: legacyModel } }, [root.external]: { models: { gateway: legacyModel } } } : undefined;
+        writeFileSync(join(root.home, ".fx", "settings.json"), JSON.stringify({ auto_upgrade: false, fast_mode: true, models, workspaces }));
         const env = { ...fakeGatewayEnv(root, gateway), FX_MODEL: undefined };
-        const key = `pass=${hasPass} launch=${launchModel ?? "-"} other=${otherModel ?? "-"}${credits === "503" ? " credits=503" : ""}`;
-        for (const [where, cwd, own] of [["launch", root.workspace, launchModel], ["other", root.external, otherModel]] as const) {
-          const model = own ?? (hasPass ? tokenPassDefault : builtinDefault);
-          const expectedSpeed = !own && hasPass ? "standard" : "fast";
+        const key = `pass=${hasPass} profile=${profileModel ?? "-"} legacy=${legacyModel ?? "-"}${credits === "503" ? " credits=503" : ""}`;
+        const model = profileModel ?? (hasPass ? tokenPassDefault : builtinDefault);
+        const expectedSpeed = !profileModel && hasPass ? "standard" : "fast";
+        for (const [where, cwd] of [["launch", root.workspace], ["other", root.external]] as const) {
           const cliSince = gateway.requests.length;
           const ask = await runFx(["ask", "--no-save", "row"], { cwd, env, timeoutMs: 20_000 });
           expect(ask.code).toBe(0);
@@ -2084,9 +2076,9 @@ describe("ACP session pair rule, row by row against fx ask", () => {
   // which turns off only the speeds no flag set. Each flag runs over the
   // profile speed it changes. Only an `openai/` model takes ultrafast mode:
   // `fx ask` refuses `--ultrafast` for any other, and `fx acp` refuses it at
-  // initialize for the launch workspace's model, as it refuses `--fast`. A
-  // new session in another workspace is not checked again, so there a model
-  // without the tier fails at its first prompt.
+  // initialize for the profile's model, as it refuses `--fast`. A session
+  // opened elsewhere reads the profile again. A new model without the tier
+  // fails at its first prompt.
   // FX_ULTRAFAST counts as a setting, not a flag: a Token Pass start model
   // turns it off.
   test("a speed flag sets a new session's speed as it does for fx ask, with or without Token Pass, on a start model or a chosen one", async () => {
@@ -2100,11 +2092,11 @@ describe("ACP session pair rule, row by row against fx ask", () => {
       { flag: "--no-ultrafast", profile: { ultrafast_mode: true } },
       { flag: null, env: { FX_ULTRAFAST: "1" }, profile: { fast_mode: true } },
     ];
-    // `start`: nothing chose the session's model. `own`: its workspace names one.
+    // Change the profile between initialize and session/new in another folder.
     const places = [
-      { where: "launch start", launchModel: null, otherModel: null, session: "launch" },
-      { where: "other own", launchModel: null, otherModel: chosenModel, session: "other" },
-      { where: "other start", launchModel: chosenModel, otherModel: null, session: "other" },
+      { where: "launch start", launchModel: null, sessionModel: null, session: "launch" },
+      { where: "other chosen", launchModel: null, sessionModel: chosenModel, session: "other" },
+      { where: "other start", launchModel: chosenModel, sessionModel: null, session: "other" },
     ] as const;
     const catalog = (hasPass: boolean) => [...tokenPassCatalog(hasPass), { id: builtinDefault, type: "language", tags: ["tool-use"] }]
       .map((model) => ({
@@ -2128,32 +2120,34 @@ describe("ACP session pair rule, row by row against fx ask", () => {
         titleResponses: Array.from({ length: 4 }, () => finalText("Pair Speed Title")),
       } as any);
       try {
-        const workspaces: Record<string, unknown> = {};
-        if (place.launchModel) workspaces[root.workspace] = { models: { gateway: place.launchModel } };
-        if (place.otherModel) workspaces[root.external] = { models: { gateway: place.otherModel } };
-        writeFileSync(join(root.home, ".fx", "settings.json"), JSON.stringify({ auto_upgrade: false, ...profile, workspaces }));
+        const writeProfile = (model: string | null) => {
+          const models = model ? { gateway: model } : undefined;
+          writeFileSync(join(root.home, ".fx", "settings.json"), JSON.stringify({ auto_upgrade: false, ...profile, models }));
+        };
         const env = { ...fakeGatewayEnv(root, gateway), FX_MODEL: undefined, ...flagEnv };
         const args = flag ? [flag] : [];
         const cwd = place.session === "launch" ? root.workspace : root.external;
         const key = `${flag ?? "FX_ULTRAFAST=1"} pass=${hasPass} ${place.where}`;
-        const own = place.session === "launch" ? place.launchModel : place.otherModel;
-        const model = own ?? (hasPass ? tokenPassDefault : builtinDefault);
+        const model = place.sessionModel ?? (hasPass ? tokenPassDefault : builtinDefault);
         // Whether a session runs ultrafast: the flag always, FX_ULTRAFAST
         // unless the session is on the Token Pass start model.
         const ultrafastOn = (startsOnPass: boolean) => flag === "--ultrafast" || (flag === null && !startsOnPass);
-        const runSpeed = flag === "--fast" ? "fast" : ultrafastOn(!own && hasPass) ? "ultrafast" : "standard";
+        const runSpeed = flag === "--fast" ? "fast" : ultrafastOn(!place.sessionModel && hasPass) ? "ultrafast" : "standard";
         const cliRun = runSpeed === "ultrafast" && !model.startsWith("openai/") ? "refused: fx: ultrafast unavailable" : `${model} ${runSpeed}`;
         const launchModel = place.launchModel ?? (hasPass ? tokenPassDefault : builtinDefault);
         const acpRun = ultrafastOn(!place.launchModel && hasPass) && !launchModel.startsWith("openai/") ? `refused: Ultrafast mode is not available for model "${launchModel}"`
           : runSpeed === "ultrafast" && !model.startsWith("openai/") ? "prompt failed: Ultrafast mode requires a verified compatible Gateway model"
           : cliRun;
+        writeProfile(place.sessionModel);
         const cliSince = gateway.requests.length;
         const ask = await runFx(["ask", "--no-save", ...args, "row"], { cwd, env, timeoutMs: 20_000 });
         const cli = ask.code === 0 ? sent(gateway.requests.slice(cliSince)) : `refused: ${ask.stderr.trim().split("\n")[0]!.replace(/^fx ask: /, "")}`;
         let acpSent: string;
+        writeProfile(place.launchModel);
         const acp = await AcpClient.create({ cwd: root.workspace, args: ["acp", ...args], env });
         try {
           const initialized = await acp.request("initialize", { protocolVersion: 1, clientCapabilities: {} }) as any;
+          if (!initialized.error && place.session === "other") writeProfile(place.sessionModel);
           const created = initialized.error ? initialized : await acp.request("session/new", { cwd, mcpServers: [] }) as any;
           if (created.error) {
             acpSent = `refused: ${created.error.message}`;
@@ -2214,8 +2208,8 @@ describe("ACP session pair rule, row by row against fx ask", () => {
         titleResponses: Array.from({ length: 4 }, () => finalText("Exclusive Speed Title")),
       } as any);
       try {
-        const workspaces = testCase.launchModel ? { [root.workspace]: { models: { gateway: testCase.launchModel } } } : {};
-        writeFileSync(join(root.home, ".fx", "settings.json"), JSON.stringify({ auto_upgrade: false, ...testCase.settings, workspaces }));
+        const models = testCase.launchModel ? { gateway: testCase.launchModel } : undefined;
+        writeFileSync(join(root.home, ".fx", "settings.json"), JSON.stringify({ auto_upgrade: false, ...testCase.settings, models }));
         if (testCase.saved) {
           // The answer fx saves for this key, under `token_pass.identity`.
           const identity = createHash("sha256").update(`api_key\0${apiKey}\0`).digest("hex").slice(0, 32);
@@ -3934,11 +3928,12 @@ describe("acp: model-independent", () => {
         .filter((message) => message.params?.update?.sessionUpdate === "session_info_update" && "title" in message.params.update)
         .map((message) => message.params.update.title);
       try {
-        // The launch workspace's model takes Ultrafast, so `--ultrafast` starts;
-        // a session in another workspace starts on a model that does not.
-        writeFileSync(join(root.home, ".fx", "settings.json"), JSON.stringify({ auto_upgrade: false, workspaces: { [root.workspace]: { models: { gateway: FAKE_GATEWAY_MODEL } } } }));
+        // Initialize on a model with Ultrafast, then change the profile before opening another folder.
+        const settingsPath = join(root.home, ".fx", "settings.json");
+        writeFileSync(settingsPath, JSON.stringify({ auto_upgrade: false, models: { gateway: FAKE_GATEWAY_MODEL } }));
         client = await AcpClient.create({ cwd: root.workspace, args: ["acp", "--ultrafast"], env: { ...fakeGatewayEnv(root, gateway), FX_MODEL: undefined } });
         expect((await client.request("initialize", { protocolVersion: 1, clientCapabilities: {} }) as any).error).toBeUndefined();
+        writeFileSync(settingsPath, JSON.stringify({ auto_upgrade: false, models: { gateway: "google/gemini-4-neon" } }));
         const external = await client.request("session/new", { cwd: root.external, mcpServers: [] }) as any;
         await client.readLine();
         const refused = await runPrompt(client, "a prompt the turn checks refuse", TIMEOUT);
@@ -10378,7 +10373,7 @@ describe("acp: model-independent", () => {
   );
 
   test(
-    "ACP added-root reads skip external deferral and added project instructions",
+    "ACP rejects --add-dir and ignores retired additional_directories when reading an external file",
     async () => {
       const root = createIsolatedRoot("fx-acp-added-root-");
       const sentinel = "ACP_ADDED_ROOT_AGENTS_SENTINEL";
@@ -10393,18 +10388,20 @@ describe("acp: model-independent", () => {
         finalText("ACP added root complete"),
       ]);
       try {
-        client = await AcpClient.create({
-          cwd: root.workspace,
-          args: ["--add-dir", root.external, "acp"],
-          env: {
-            ...fakeGatewayEnv(root, gateway),
-          },
-        });
+        const env = fakeGatewayEnv(root, gateway);
+        const rejected = await runFx(["--add-dir", root.external, "acp"], { cwd: root.workspace, env, timeoutMs: TIMEOUT });
+        expect(rejected.code).toBe(2);
+        expect(rejected.stdout).toBe("");
+        expect(rejected.stderr).toContain("unknown flag --add-dir");
+
+        writeFileSync(join(root.home, ".fx", "settings.json"), JSON.stringify({ additional_directories: [root.external] }));
+        client = await AcpClient.create({ cwd: root.workspace, env });
         await startAutoSession(client);
         const result = await runPrompt(client, "Read the requested fixture.", TIMEOUT);
 
         expect(result.promptResult.result.stopReason).toBe("end_turn");
         expect(gateway.requests).toHaveLength(2);
+        expect(gateway.requests[0]!.body).not.toContain(root.external);
         for (const request of gateway.requests) {
           expect(request.body).not.toContain(sentinel);
           expect(request.body).not.toContain("target outside workspace");
@@ -10464,10 +10461,10 @@ describe("acp: model-independent", () => {
       writeFileSync(
         join(root.home, ".fx", "settings.json"),
         JSON.stringify({
-          context_limits: { project_instruction_file_bytes: 96 },
+          context_limits: { project_instruction_file_bytes: 24 },
           workspaces: {
             [root.workspace]: {
-              context_limits: { project_instruction_file_bytes: 24 },
+              context_limits: { project_instruction_file_bytes: 96 },
             },
           },
         }),
@@ -10491,7 +10488,7 @@ describe("acp: model-independent", () => {
         );
         expect(firstNotices).toHaveLength(1);
         expect(firstNotices[0].params.update.content.text).toContain(
-          "over 24 bytes, the project_instruction_file_bytes limit set in this workspace's settings",
+          "over 24 bytes, the project_instruction_file_bytes limit set in your settings",
         );
         expect(JSON.stringify(first)).toContain("ACP_CONTEXT_LIMIT_FIRST");
 
@@ -13557,7 +13554,7 @@ describe("acp: model-independent", () => {
         const started = Date.now();
         try {
           const result = await runFx(
-            ["ask", "--json", "--auto", "--no-save", "Call the fixture's echo tool."],
+            ["ask", "--json", "--no-save", "Call the fixture's echo tool."],
             { cwd: root.workspace, env: fakeGatewayEnv(root, gateway), timeoutMs: 60_000 },
           );
           return {

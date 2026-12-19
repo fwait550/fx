@@ -231,23 +231,6 @@ async function waitForStatuslineMenu(
   throw new Error(`Timed out waiting for status line menu.\nPane:\n${latest.join("\n")}`);
 }
 
-async function waitForWorkspaceMenu(session: TmuxSession): Promise<string[]> {
-  const deadline = Date.now() + TIMEOUT;
-  let latest: string[] = [];
-  while (Date.now() < deadline) {
-    latest = await session.capturePaneGrid();
-    const pane = latest.join("\n");
-    if (
-      pane.includes("Workspace") &&
-      pane.includes("Additional directories") &&
-      pane.includes("Add directory…") &&
-      pane.includes("enter use")
-    ) return latest;
-    await Bun.sleep(100);
-  }
-  throw new Error(`Timed out waiting for workspace menu.\nPane:\n${latest.join("\n")}`);
-}
-
 type HeldSkillStream = {
   cancelled: boolean;
   release?: () => void;
@@ -949,35 +932,23 @@ async function clearRenameComposer(current: TmuxSession): Promise<void> {
 
 describe.skipIf(SKIP)("tui: slash menu", () => {
   test(
-    "a command that needs an argument waits for it when chosen from the slash menu, and /rename runs without one",
+    "/reload completes its shell argument, and /rename runs without one",
     async () => {
       const { stderrPath } = await startRenameMenuSession();
       const s = session!;
 
       let pane = "";
-      // Commands whose argument is required, picked by a prefix and the
-      // menu's own "enter use".
-      for (const [typed, command, description, usage] of [
-        ["/ima", "/image", "attach an image by path", "usage: /image <path>"],
-        ["/she", "/shell", "reload shell startup files", "usage: /shell reload"],
-      ] as const) {
-        await s.sendLiteralText(typed);
-        await s.waitForText(description, 5_000);
-        await s.sendKeys("Enter");
-        await s.sendLiteralText("arg");
-        pane = await s.waitForPane((current) => composerContains(current, "arg"), 5_000);
-        expect(pane).not.toContain(usage);
-        expect(composerContains(pane, `${command} arg`)).toBe(true);
-        await clearRenameComposer(s);
-      }
-
-      // A command whose argument is optional still runs on Enter.
-      await s.sendLiteralText("/permis");
-      await s.waitForText("choose what fx is allowed to do", 5_000);
+      await s.sendLiteralText("/relo");
+      await s.waitForText("reload shell startup files", 5_000);
+      await s.sendKeys("Tab");
+      await s.waitForPane((current) => composerContains(current, "/reload") && /^\s*shell\s*$/m.test(current), 5_000);
+      await s.sendLiteralText("sh");
+      await s.sendKeys("Tab");
+      await s.waitForPane((current) => composerContains(current, "/reload shell"), 5_000);
       await s.sendKeys("Enter");
-      await s.waitForText("Configured rules", 5_000);
-      await s.sendKeys("Escape");
-      await s.waitForPane((current) => hasEmptyComposer(current) && !current.includes("Configured rules"), 5_000);
+      await s.waitForText("The next command reloads your shell startup files.", 5_000);
+      await s.sendText("/reload bogus");
+      await s.waitForText("usage: /reload [shell]", 5_000);
 
       // /rename's title is optional: picked from the menu, typed in full, or
       // sent with a space after it, it runs at once and asks the title model
@@ -2986,20 +2957,20 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       expect(visibleTranscriptTailRow(afterSlash)).toBe(60);
       expect(composerRow(afterSlash)).toBe(64);
       await session.sendLiteralText("f");
-      await session.waitForText("/feedback", 5_000);
+      await session.waitForText("/fork", 5_000);
       const afterSlashF = await capture("after-slash-f");
-      await session.sendLiteralText("e");
-      await session.waitForText("/feedback", 5_000);
-      const afterSlashFe = await capture("after-slash-fe");
-      await session.sendLiteralText("edback");
-      await session.waitForText("/feedback", 5_000);
-      const afterSlashFeedback = await capture("after-slash-feedback");
+      await session.sendLiteralText("o");
+      await session.waitForText("/fork", 5_000);
+      const afterSlashFo = await capture("after-slash-fo");
+      await session.sendLiteralText("rk");
+      await session.waitForText("/fork", 5_000);
+      const afterSlashFork = await capture("after-slash-fork");
 
       await session.sendKeys("Escape");
       await session.waitForPane(
         (pane) =>
-          composerContains(pane, "/feedback") &&
-          !pane.includes("open the fx feedback form"),
+          composerContains(pane, "/fork") &&
+          !pane.includes("fork the session"),
         5_000,
       );
       const afterDismiss = await capture("after-dismiss");
@@ -3009,8 +2980,8 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       await session.sendLiteralText("x");
       await session.waitForPane(
         (pane) =>
-          composerContains(pane, "/feedbackx") &&
-          !pane.includes("open the fx feedback form"),
+          composerContains(pane, "/forkx") &&
+          !pane.includes("fork the session"),
         5_000,
       );
       const afterDismissEdit = await capture("after-dismiss-edit");
@@ -3025,14 +2996,14 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       const openComposerRows = [
         composerRow(afterSlash),
         composerRow(afterSlashF),
-        composerRow(afterSlashFe),
-        composerRow(afterSlashFeedback),
+        composerRow(afterSlashFo),
+        composerRow(afterSlashFork),
       ];
       const openFooterRows = [
         footerStatusRow(afterSlash),
         footerStatusRow(afterSlashF),
-        footerStatusRow(afterSlashFe),
-        footerStatusRow(afterSlashFeedback),
+        footerStatusRow(afterSlashFo),
+        footerStatusRow(afterSlashFork),
       ];
       expect(new Set(openComposerRows).size).toBe(1);
       expect(new Set(openFooterRows).size).toBe(1);
@@ -3048,8 +3019,8 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
         afterResponse,
         afterSlash,
         afterSlashF,
-        afterSlashFe,
-        afterSlashFeedback,
+        afterSlashFo,
+        afterSlashFork,
         afterDismiss,
         afterDismissEdit,
         afterClear,
@@ -3061,8 +3032,8 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
         "after-response",
         "after-slash",
         "after-slash-f",
-        "after-slash-fe",
-        "after-slash-feedback",
+        "after-slash-fo",
+        "after-slash-fork",
         "after-dismiss",
         "after-dismiss-edit",
         "after-clear",
@@ -3359,7 +3330,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
   );
 
   test(
-    "/allowlist notices draw escape bytes in rule names and patterns as text",
+    "removed /allowlist does not expose rules, echo control bytes or write settings",
     async () => {
       const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-allowlist-safe-")));
       workDirs.push(root);
@@ -3380,14 +3351,17 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
         height: 30,
       });
       await session.waitForComposer(10_000);
+      const settings = join(home, ".fx", "settings.json");
+      const before = readFileSync(settings, "utf8");
       await session.sendText("/allowlist view global");
-      await session.waitForText("make \\u{009b}31m\\u{202e}x", 10_000);
-      await session.waitForText("mcp_\\u{202e}tool: *", 5_000);
-      // A change names the pattern it saved the same way.
-      await session.sendText("/allowlist global add command \"deploy \u202e*\"");
-      await session.waitForText("command: \"deploy \\u{202e}*\" (scope=global)", 10_000);
-      const notices = (await session.capturePane()).split("\n").filter((line) => line.includes("allowlist:") || line.includes("mcp_") || line.includes("make "));
-      for (const line of notices) expect(line).not.toContain("\u202e");
+      const notice = "This command was removed. Try /help.";
+      const view = await session.waitForText(notice, 5_000);
+      expect(view).not.toContain("make ");
+      expect(view).not.toContain("mcp_");
+      await session.sendText('/allowlist global add command "deploy \u202e*"');
+      const add = await session.waitForPane((pane) => pane.split(notice).length === 3, 5_000);
+      expect(add).not.toContain("\u202e");
+      expect(readFileSync(settings, "utf8")).toBe(before);
     },
     TEST_TIMEOUT,
   );
@@ -3725,11 +3699,11 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       grid = await waitForHelpMenu(session, HELP_COMMAND_COUNT);
       expect(grid.join("\n")).toContain("[All]");
 
-      await session.sendLiteralText("clipboard");
+      await session.sendLiteralText("branches");
       grid = await waitForHelpMenu(session, 1);
       pane = grid.join("\n");
-      expect(composerContains(pane, "clipboard")).toBe(true);
-      expect(pane).toContain("/paste");
+      expect(composerContains(pane, "branches")).toBe(true);
+      expect(pane).toContain("/tree");
       expect(pane).not.toContain("/clear");
 
       await session.sendKeys("C-u");
@@ -3747,14 +3721,13 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       await session.sendKeys("C-u");
       await session.sendText("/help");
       await waitForHelpMenu(session, HELP_COMMAND_COUNT);
-      await session.sendLiteralText("additional directories");
+      await session.sendLiteralText("startup files");
       await waitForHelpMenu(session, 1);
       await session.sendKeys("Enter");
       pane = await session.waitForPane(
         (current) =>
-          composerContains(current, "/workspace") &&
-          current.includes("list") &&
-          current.includes("add") &&
+          composerContains(current, "/reload") &&
+          current.includes("shell") &&
           current.includes("𝒇x"),
         5_000,
       );
@@ -3785,14 +3758,14 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-settings-menu-")));
       workDirs.push(root);
       const home = join(root, "home");
-      const workspace = join(root, "workspace-statusline-visible");
+      const workspace = join(root, "folder-statusline-visible");
       const settingsPath = join(home, ".fx", "settings.json");
       mkdirSync(join(home, ".fx"), { recursive: true });
       mkdirSync(workspace, { recursive: true });
       writeFileSync(
         settingsPath,
         `${JSON.stringify({
-          status_line: { workspace: false },
+          status_line: { folder: false },
         })}\n`,
       );
 
@@ -3832,16 +3805,16 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       pane = (await waitForSettingsMenu(session)).join("\n");
       expect(pane).toContain("[All]");
       for (let index = 0; index < 2; index += 1) await session.sendKeys("Down");
-      await session.waitForText(/Status line workspace\s+off/, 5_000);
+      await session.waitForText(/Status line folder\s+off/, 5_000);
       await session.sendKeys("Right");
-      await waitForStatuslineValue(settingsPath, "workspace", true);
+      await waitForStatuslineValue(settingsPath, "folder", true);
 
       await session.sendKeys("Escape");
       pane = await session.waitForPane(
         (current) =>
           hasEmptyComposer(current) &&
           current.includes("𝒇x") &&
-          current.includes("workspace-statusline-visible") &&
+          current.includes("folder-statusline-visible") &&
           !current.includes("←→ change"),
         5_000,
       );
@@ -3915,14 +3888,14 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-statusline-menu-")));
       workDirs.push(root);
       const home = join(root, "home");
-      const workspace = join(root, "compact-statusline-workspace");
+      const workspace = join(root, "compact-statusline-folder");
       const settingsPath = join(home, ".fx", "settings.json");
       mkdirSync(join(home, ".fx"), { recursive: true });
       mkdirSync(workspace, { recursive: true });
       writeFileSync(
         settingsPath,
         `${JSON.stringify({
-          status_line: { sandbox: false, context: false, workspace: false },
+          status_line: { sandbox: false, context: false, folder: false },
         })}\n`,
       );
 
@@ -3944,7 +3917,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       let pane = grid.join("\n");
       expect(pane).not.toContain("Sandbox");
       expect(pane).toContain("Context");
-      expect(pane).toContain("Workspace");
+      expect(pane).toContain("Folder");
       expect(pane).toContain("off  on");
       expect(pane).not.toContain("❯");
       expect(pane).not.toContain("Choose what appears");
@@ -3966,27 +3939,27 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
 
       await session.sendKeys("Down");
       await session.sendKeys("Right");
-      grid = await waitForStatuslineMenu(session, "Workspace");
+      grid = await waitForStatuslineMenu(session, "Folder");
       pane = grid.join("\n");
       expect(pane).not.toContain("saved to global settings");
-      await waitForStatuslineValue(settingsPath, "workspace", true);
+      await waitForStatuslineValue(settingsPath, "folder", true);
 
       await session.sendKeys("Escape");
       await session.waitForPane(
         (current) =>
           hasEmptyComposer(current) &&
           current.includes("𝒇x") &&
-          current.includes("compact-statusline-workspace") &&
+          current.includes("compact-statusline-folder") &&
           !current.includes("←→ change"),
         5_000,
       );
       expect(session.isAlive()).toBe(true);
 
-      await session.sendText("/statusline workspace");
-      await session.waitForText("statusline: workspace: off", 5_000);
-      await waitForStatuslineValue(settingsPath, "workspace", false);
+      await session.sendText("/statusline folder");
+      await session.waitForText("statusline: folder: off", 5_000);
+      await waitForStatuslineValue(settingsPath, "folder", false);
       await session.waitForPane(
-        (current) => hasEmptyComposer(current) && !current.includes("compact-statusline-workspace"),
+        (current) => hasEmptyComposer(current) && !current.includes("compact-statusline-folder"),
         5_000,
       );
 
@@ -3998,81 +3971,27 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
   );
 
   test(
-    "workspace command opens a compact inline manager and prepares existing commands",
+    "retired slash commands and aliases stay local even with arguments",
     async () => {
-      const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-workspace-menu-")));
-      workDirs.push(root);
-      const home = join(root, "home");
-      const workspace = join(root, "workspace");
-      const shared = join(root, "shared");
-      mkdirSync(join(home, ".fx"), { recursive: true });
-      mkdirSync(workspace, { recursive: true });
-      mkdirSync(shared, { recursive: true });
-      const workspaceRoot = realpathSync(workspace);
-      const sharedRoot = realpathSync(shared);
-      writeFileSync(
-        join(home, ".fx", "settings.json"),
-        `${JSON.stringify({
-          workspaces: {
-            [workspaceRoot]: {
-              additional_directories: [sharedRoot],
-            },
-          },
-        })}\n`,
-      );
-
-      session = await TmuxSession.create({
-        cwd: workspaceRoot,
-        env: {
-          HOME: home,
-          AI_GATEWAY_API_KEY: undefined,
-          VERCEL_OIDC_TOKEN: undefined,
-          FX_AUTO_UPGRADE: "0",
-        },
-        width: 120,
-        height: 30,
-      });
-      await session.waitForComposer(10_000);
-
-      await session.sendText("/workspace");
-      let grid = await waitForWorkspaceMenu(session);
-      let pane = grid.join("\n");
-      expect(pane).toContain("❯ Add directory…");
-      expect(
-        grid.some((line) => line.includes("Primary") && line.includes("/")),
-      ).toBe(true);
-      expect(
-        grid.some((line) =>
-          line.includes("/") && line.includes("Active · Saved")
-        ),
-      ).toBe(true);
-      expect(pane).toMatch(/Additional directories\s+1 \/ 16/);
-
-      await session.sendKeys("Enter");
-      await session.waitForPane(
-        (current) =>
-          composerContains(current, "/workspace add") &&
-          !current.includes("enter use"),
-        5_000,
-      );
-
-      await session.sendKeys("C-u");
-      await session.sendText("/workspace");
-      await waitForWorkspaceMenu(session);
-      await session.sendKeys("Down");
-      await session.sendKeys("Enter");
-      pane = await session.waitForPane(
-        (current) =>
-          composerContains(current, `/workspace remove ${sharedRoot}`) &&
-          !current.includes("enter use"),
-        5_000,
-      );
-      expect(composerContains(pane, `/workspace remove ${sharedRoot}`)).toBe(true);
-
-      await session.sendKeys("C-u");
-      await session.sendText("/quit");
-      expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
-      session = null;
+      const { stderrPath } = await startRenameMenuSession();
+      const s = session!;
+      const notice = "This command was removed. Try /help.";
+      const commands = [
+        "/workspace add ./private", "/permissions ask", "/trust yes", "/copy all",
+        "/image file.png", "/img file.png", "/images clear", "/paste",
+        "/trace", "/feedback", "/credits", "/balance", "/allowlist view global",
+      ];
+      for (const [index, command] of commands.entries()) {
+        await s.sendText(command);
+        await s.waitForPane((pane) => pane.split(notice).length === index + 2 && hasEmptyComposer(pane), 5_000);
+      }
+      await s.sendText("/shell reload");
+      const pane = await s.waitForText("Use /reload shell to reload shell startup files.", 5_000);
+      expect(pane).not.toContain("Additional directories");
+      expect(pane).not.toContain("Configured rules");
+      expect(gateway!.requests).toHaveLength(0);
+      expect(gateway!.titleRequests).toHaveLength(0);
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
     },
     TEST_TIMEOUT,
   );
@@ -5124,7 +5043,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       expect(hasEmptyComposer(pane)).toBe(true);
       expect(pane).not.toContain("Reasoning effort");
       expect(pane).toContain(`Switched to ${selectedModel} (effort: default, speed: normal)`);
-      expect(pane.split("\n").find((line) => line.startsWith("auto · "))).toBe("auto · deepseek-v4-pro-0813");
+      expect(pane.split("\n")).toContain("deepseek-v4-pro-0813");
       expect(JSON.parse(readFileSync(fixture.settingsPath, "utf8")).models.gateway).toBe(selectedModel);
       expect(await session.paneTitle()).toBe(runningBinaryTitle(fixture.workspace));
       expect(session.isAlive()).toBe(true);
@@ -5176,7 +5095,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
 
       const pane = (await session.capturePaneGrid()).join("\n");
       expect(pane).toContain(`Switched to ${shown} (effort: default, speed: normal)`);
-      expect(pane.split("\n").find((line) => line.startsWith("auto · "))).toBe("auto · \\x1b[31mred\\x1b]0;owned\\x07");
+      expect(pane.split("\n")).toContain("\\x1b[31mred\\x1b]0;owned\\x07");
 
       // /effort says the model has no levels, with the id as text.
       await session.sendText("/effort");
@@ -6306,7 +6225,6 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
           FX_GATEWAY_CHAT_URL: gateway.chatUrl,
           FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
           FX_AUTO_UPGRADE: "0",
-          FX_PERMISSION_MODE: "auto",
         },
         width: 120,
         height: 32,
@@ -6576,7 +6494,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
   );
 
   test(
-    "/credits shows the Token Pass balance, and a reply without Token Pass drops its headings",
+    "removed /credits and /balance leave the launch Token Pass check and model ranking unchanged",
     async () => {
       const fixture = createModelsMenuFixture();
       const apiKey = "fake-token-pass-credits-key";
@@ -6588,11 +6506,9 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
         // say the team has a pass.
         models: () => [
           { id: "provider/plain-model", type: "language", released: 200, tags: ["tool-use"] },
-          { id: tokenPassModel, type: "language", released: 100, tags: ["tool-use"], context_window: 1_000_000, ...(creditsReplies <= 2 ? { token_pass: true } : {}) },
+          { id: tokenPassModel, type: "language", released: 100, tags: ["tool-use"], context_window: 1_000_000, token_pass: true },
         ],
-        // The launch check and the first /credits see Token Pass; the
-        // second /credits says the team no longer has an active one.
-        usage: tokenPassCredits(() => creditsReplies <= 2, undefined, () => { creditsReplies += 1; }),
+        usage: tokenPassCredits(() => true, undefined, () => { creditsReplies += 1; }),
       });
       session = await TmuxSession.create({
         cwd: fixture.workspace,
@@ -6605,9 +6521,13 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       await session.waitForComposer(10_000);
       await waitForTokenPassAnswer(tracePath, "has_pass");
 
+      const before = creditsReplies;
       await session.sendText("/credits");
-      await session.waitForText("token_pass_remaining=79.92906", 10_000);
-      await session.waitForText("token_pass_resets_at=2026-12-05T08:00:00.000Z", 5_000);
+      const notice = "This command was removed. Try /help.";
+      await session.waitForText(notice, 5_000);
+      await session.sendText("/balance");
+      await session.waitForPane((pane) => pane.split(notice).length === 3, 5_000);
+      expect(creditsReplies).toBe(before);
 
       // Token Pass models lead the default list, ahead of the newer model.
       await session.sendKeys("C-p");
@@ -6619,17 +6539,6 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       await session.sendKeys("Escape");
       await session.waitForPane((pane) => !/^models\s/m.test(pane), 5_000);
 
-      // `token_pass: null` means the team has no active Token Pass, so fx
-      // forgets it: no headings and no tags.
-      await session.sendText("/credits");
-      await session.waitForPane(() => creditsReplies === 3, 10_000);
-      await session.waitForPane((pane) => (pane.match(/balance=12\.50/g) ?? []).length >= 2, 10_000);
-      await session.sendKeys("C-p");
-      const plain = await waitForModelsMenu(session, 2);
-      expect(plain.join("\n")).not.toContain("Token Pass");
-      expect(plain.join("\n")).not.toContain("All Models");
-      await session.sendKeys("Escape");
-      await session.waitForPane((pane) => !/^models\s/m.test(pane), 5_000);
       expect(gateway.requests).toHaveLength(0);
       expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
       await session.sendText("/quit");
@@ -7732,7 +7641,6 @@ describe.skipIf(SKIP)("tui: custom shortcuts", () => {
         FX_GATEWAY_CHAT_URL: fake.chatUrl,
         FX_TEST_GATEWAY_MODELS_URL: `${fake.baseUrl}/coding-agent/v1/models`,
         FX_AUTO_UPGRADE: "0",
-        FX_PERMISSION_MODE: "auto",
       },
       width: 120,
       height: 32,
@@ -7847,11 +7755,11 @@ describe.skipIf(SKIP)("tui: custom shortcuts", () => {
     await session.sendKeys("Escape");
     await session.waitForPane((screen) => hasEmptyComposer(screen) && !screen.includes("the shortcuts map is ignored"), TIMEOUT);
 
-    // The key does nothing: no command runs, no draft is staged, and the permission mode stays auto.
+    // The key does nothing: no command runs, no draft is staged, and the model stays unchanged.
     await session.sendKeys("Up");
     const pane = await session.capturePane();
     expect(hasEmptyComposer(pane)).toBe(true);
-    expect(pane).toContain("auto · active-model");
+    expect(pane).toContain("active-model");
     expect(pane).not.toContain("/permissions ask");
     expect(fake.requests).toHaveLength(0);
     await session.sendKeys("Enter");
@@ -8126,7 +8034,7 @@ describe.skipIf(SKIP)("tui: custom shortcuts", () => {
     "custom shortcut to a preview command refuses while history browsing holds a draft behind the empty composer",
     async () => {
       const fixture = createModelsMenuFixture();
-      writeProfile(fixture.settingsPath, { shortcuts: { "ctrl+f": "/credits" } });
+      writeProfile(fixture.settingsPath, { shortcuts: { "ctrl+f": "/statusline" } });
       const fake = startFakeGateway([fakeGatewayFinalText("PRIOR_REPLY_DONE")], { models: CURRENT_CATALOG });
       session = await openShell(fixture, fake, CURRENT_FAST);
       const liveComposer = (pane: string) => {
@@ -8148,7 +8056,7 @@ describe.skipIf(SKIP)("tui: custom shortcuts", () => {
 
       await session.sendHexBytes(["06"]);
       const refused = await session.waitForText("clear the draft to use this shortcut's command", TIMEOUT);
-      expect(liveComposer(refused)).not.toContain("/credits");
+      expect(liveComposer(refused)).not.toContain("/statusline");
 
       // Down brings the draft back.
       await session.sendKeys("Down");
@@ -8337,7 +8245,7 @@ describe.skipIf(SKIP)("tui: /model columns follow the composer text", () => {
 
   const hasRow = (pane: string, label: string) => pane.split("\n").some((line) => line.trim() === label);
   const statusRow = (pane: string) =>
-    pane.split("\n").find((line) => line.startsWith("auto · ")) ?? "";
+    pane.split("\n").find((line) => /^(?:opus 4\.8|gpt-5\.4|fast-only|ultra-only)\b/i.test(line)) ?? "";
   const levelRows = ["default", "low", "medium", "high", "xhigh"];
   const speedRows = ["normal", "fast"];
 
@@ -9072,7 +8980,7 @@ describe.skipIf(SKIP)("tui: every menu search is the composer text", () => {
     await open.sendText("/settings");
     await waitForSettingsMenu(open);
     await open.sendLiteralText("model");
-    await open.waitForPane((pane) => /^\s*Model\s+openai\/gpt-alpha/m.test(pane) && !pane.includes("Permission mode"), 5_000);
+    await open.waitForPane((pane) => /^\s*Model\s+openai\/gpt-alpha/m.test(pane) && !pane.includes("Session titles"), 5_000);
     await open.sendKeys("Enter");
   }
 
@@ -9095,10 +9003,10 @@ describe.skipIf(SKIP)("tui: every menu search is the composer text", () => {
         (pane) => composerContains(pane, "beta") && nestedModelRow(pane, "anthropic/claude-beta") && !nestedModelRow(pane, "openai/gpt-alpha"),
         5_000,
       );
-      expect(filtered).toContain("Permission mode");
+      expect(filtered).toContain("Session titles");
       await open.sendKeys("BSpace");
       await open.waitForPane(
-        (pane) => composerContains(pane, "bet") && nestedModelRow(pane, "anthropic/claude-beta") && pane.includes("Permission mode"),
+        (pane) => composerContains(pane, "bet") && nestedModelRow(pane, "anthropic/claude-beta") && pane.includes("Session titles"),
         5_000,
       );
 
@@ -9108,7 +9016,7 @@ describe.skipIf(SKIP)("tui: every menu search is the composer text", () => {
         (pane) => /^\s*Model\s+anthropic\/claude-beta/m.test(pane) && hasEmptyComposer(pane),
         5_000,
       );
-      expect(chosen).toContain("Permission mode");
+      expect(chosen).toContain("Session titles");
       expect(nestedModelRow(chosen, "openai/gpt-alpha")).toBe(false);
       await quit(open, fixture);
     },

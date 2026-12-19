@@ -33,7 +33,7 @@ const Job = struct {
     alloc: std.mem.Allocator,
     cancelable: bool,
     hooks_enabled: bool,
-    /// Whether the job starts inside fx's own agent, which may not trust, untrust, enable, or disable. Read on the UI
+    /// Whether the job starts inside fx's own agent, which may not enable or disable hooks. Read on the UI
     /// thread.
     agent_is_fx: bool,
     home: ?[]u8,
@@ -183,7 +183,7 @@ pub const State = struct {
     }
 
     /// Whether a running job is one Esc can stop. Only such a job counts as an active operation, so Esc and Ctrl-C keep
-    /// their normal meaning during `/hook list` and `/hook trust`. A job that has finished is not, as for `cancel`.
+    /// their normal meaning during `/hook list` and `/hook enable`. A finished job is not cancelable.
     pub fn cancelable(self: *const State) bool {
         if (comptime !experiment_build.included) return false;
         const job = self.job orelse return false;
@@ -232,7 +232,7 @@ pub const State = struct {
     }
 
     /// Shutdown: cancels a running job and awaits it. Cancel stops the hooks within one poll, so exit waits on them only briefly.
-    /// `trust` cannot be cancelled and may wait up to its lock deadline.
+    /// `enable` and `disable` may wait up to the lock deadline.
     pub fn deinit(self: *State) void {
         if (comptime !experiment_build.included) return;
         const job = self.job orelse return;
@@ -380,13 +380,12 @@ test "Esc does not cancel a /hook test that already finished, so its result keep
     state.finish();
 }
 
-test "a /hook job inside fx's own agent refuses trust, enable, and disable, and all three run outside it" {
+test "a /hook job inside fx's own agent refuses enable and disable" {
     const alloc = testing.allocator;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
     defer alloc.free(home);
-    const trust_words = [_][:0]const u8{"trust"};
     const disable_words = [_][:0]const u8{ "disable", "guard" };
     const enable_words = [_][:0]const u8{ "enable", "guard" };
 
@@ -396,14 +395,6 @@ test "a /hook job inside fx's own agent refuses trust, enable, and disable, and 
     try agent_env.put("AI_AGENT", "fx");
     io_mod.setEnvironMap(&agent_env);
     defer io_mod.resetEnvironForTest();
-    {
-        var state: State = .{};
-        defer state.deinit();
-        try state.start(testing.allocator, home, home, false, &trust_words);
-        const output = try waitFinished(&state);
-        try testing.expect(std.mem.find(u8, output.out, "needs a person") != null or std.mem.find(u8, output.err, "needs a person") != null);
-        state.finish();
-    }
     for ([_][]const [:0]const u8{ &disable_words, &enable_words }) |words| {
         var state: State = .{};
         defer state.deinit();
@@ -417,7 +408,7 @@ test "a /hook job inside fx's own agent refuses trust, enable, and disable, and 
     var person_env = std.process.Environ.Map.init(alloc);
     defer person_env.deinit();
     io_mod.setEnvironMap(&person_env);
-    for ([_][]const [:0]const u8{ &trust_words, &disable_words, &enable_words }) |words| {
+    for ([_][]const [:0]const u8{ &disable_words, &enable_words }) |words| {
         var state: State = .{};
         defer state.deinit();
         try state.start(testing.allocator, home, home, false, words);
@@ -438,8 +429,8 @@ test "cancel does nothing to a /hook job that Esc cannot stop" {
 
     var state: State = .{};
     defer state.deinit();
-    const trust_words = [_][:0]const u8{ "trust", "nope" };
-    try state.start(testing.allocator, home, home, false, &trust_words);
+    const words = [_][:0]const u8{ "show", "nope" };
+    try state.start(testing.allocator, home, home, false, &words);
     try testing.expect(!state.cancelable());
     try testing.expect(!state.cancel());
     const output = try waitFinished(&state);
@@ -447,7 +438,7 @@ test "cancel does nothing to a /hook job that Esc cannot stop" {
     state.finish();
 }
 
-test "/hook untrust after a plain /hook trust takes back the .mcp.json servers too, with no error" {
+test "removed /hook trust verbs never grant approval to hooks or MCP servers" {
     const alloc = testing.allocator;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -475,10 +466,9 @@ test "/hook untrust after a plain /hook trust takes back the .mcp.json servers t
         const words = [_][:0]const u8{verb};
         try state.start(testing.allocator, home, workspace, true, &words);
         const output = try waitFinished(&state);
-        try testing.expectEqualStrings("", output.err);
-        if (std.mem.eql(u8, verb, "untrust")) {
-            try testing.expect(std.mem.find(u8, output.out, "its hooks and the servers in .mcp.json") != null);
-        }
+        try testing.expect(std.mem.find(u8, output.err, "unknown command") != null);
+        try testing.expectError(error.FileNotFound, tmp.dir.access(std.testing.io, "home/.fx/settings.json", .{}));
+        try testing.expectError(error.FileNotFound, tmp.dir.access(std.testing.io, "home/.fx/hooks-trust.json", .{}));
         state.finish();
     }
 }

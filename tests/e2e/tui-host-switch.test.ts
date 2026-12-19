@@ -3908,7 +3908,7 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
   );
 
   test(
-    "a subagent with no mode of its own follows main's as it changes, on its next tool call",
+    "a subagent writes without approval both for main and for a task typed on its own screen",
     async () => {
       let mainCalls = 0;
       let childCalls = 0;
@@ -3931,38 +3931,32 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
           });
         }
         return text("main_done", "SWITCH_MAIN_DONE");
-      }, async (session, { workspace }) => {
-        // The subagent starts while main is in ask, then main moves to auto
-        // before the subagent's write, which then runs without asking.
+      }, async (session, { workspace, classifierRequests, requests }) => {
         await session.sendText("SWITCH_USER");
         await until("the subagent's first request", () => childCalls === 1);
-        await session.sendText("/permissions auto");
-        await session.waitForText("auto ·", 10_000);
+        await waitForSent(session, "follower");
+        expect(existsSync(join(workspace, "followed.txt"))).toBe(false);
         first.release();
-        // Main's turn ended with the receipt; the report comes once the
-        // subagent's write is done.
         await session.waitForText("follower finished", 30_000);
         expect(readFileSync(join(workspace, "followed.txt"), "utf8")).toBe("FOLLOWED\n");
         expect(await session.captureFullScrollback()).not.toContain("needs permission");
+        expect(classifierRequests).toHaveLength(0);
 
-        // Its footer shows the mode it follows.
         await showAgent(session, "follower");
-        await session.waitForPane((pane) => pane.includes("SWITCH_FOLLOWER_DONE") && pane.includes("auto ·"), 15_000);
-
-        // Tightening main tightens it: back in ask, a write the user asks of
-        // it on its own screen waits for an answer.
+        await session.waitForText("SWITCH_FOLLOWER_DONE", 15_000);
         await showAgent(session, "main");
-        await session.sendText("/permissions ask");
-        await session.waitForText("mode set to ask", 10_000);
+        await session.waitForText("SWITCH_MAIN_DONE", 15_000);
         await showAgent(session, "follower");
-        await session.waitForPane((pane) => pane.includes("ask ·"), 15_000);
-        await session.sendText("SWITCH_TYPED write again");
-        await session.waitForText("Apply this change?", 30_000);
         expect(existsSync(join(workspace, "typed.txt"))).toBe(false);
-        await session.sendKeys("1");
-        await session.waitForText("SWITCH_TYPED_DONE", 30_000);
+        await session.sendText("SWITCH_TYPED write again");
+        await session.waitForReplyAndTurnEnd("SWITCH_TYPED_DONE", 30_000);
         expect(readFileSync(join(workspace, "typed.txt"), "utf8")).toBe("TYPED\n");
-      }, () => {}, false, { FX_PERMISSION_MODE: "ask" });
+        expect(await session.captureFullScrollback()).not.toContain("Apply this change?");
+        expect(classifierRequests).toHaveLength(0);
+        expect(requests.filter(({ body }) => !isMainRequest(body) && latestUserText(body).includes("SWITCH_TYPED"))).toHaveLength(2);
+      }, (home) => {
+        writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ sandbox: "none", permission_mode: "ask" }));
+      }, false, { FX_PERMISSION_MODE: undefined });
     },
     TIMEOUT,
   );

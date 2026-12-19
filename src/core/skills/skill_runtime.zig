@@ -4142,7 +4142,7 @@ pub fn limitedSkillDescription(alloc: Allocator, description: []const u8, limits
 test "a limited skill description encodes to the catalog's cut" {
     const alloc = std.testing.allocator;
     var limits: context_limits.Values = .{};
-    limits.skill_description_bytes = .{ .value = .{ .bytes = 16 }, .source = .user_workspace };
+    limits.skill_description_bytes = .{ .value = .{ .bytes = 16 }, .source = .user_global };
     const cut = try limitedSkillDescription(alloc, "Use <this> skill \x1b[31mfor reviews of every kind.", limits);
     defer alloc.free(cut.text);
     try std.testing.expect(cut.limited);
@@ -6572,14 +6572,14 @@ test "skill catalog one-byte overflow reports every omitted name in stable order
     var limits = context_limits.Values{};
     limits.skill_catalog_bytes = .{
         .value = .{ .bytes = exact.text.len - 1 },
-        .source = .user_workspace,
+        .source = .user_global,
     };
     var result = try buildSkillsSystemPromptSectionWithLimits(alloc, &skills, limits);
     defer result.deinit(alloc);
 
     try std.testing.expect(result.notice != null);
     try std.testing.expect(std.mem.find(u8, result.notice.?, "first, second") != null);
-    try std.testing.expect(std.mem.find(u8, result.notice.?, "the skill_catalog_bytes limit set in this workspace's settings") != null);
+    try std.testing.expect(std.mem.find(u8, result.notice.?, "the skill_catalog_bytes limit set in your settings") != null);
     try std.testing.expect(std.mem.find(u8, result.text, "FIRST BODY") == null);
     try std.testing.expect(std.mem.find(u8, result.text, "SECOND BODY") == null);
     try std.testing.expect(result.text.len <= limits.skill_catalog_bytes.effectiveBytes());

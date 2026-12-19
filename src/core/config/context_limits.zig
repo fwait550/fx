@@ -59,14 +59,12 @@ pub const catalog_skill_description_characters: usize = 200;
 pub const Source = enum {
     compiled_default,
     user_global,
-    user_workspace,
     command_line,
 
     pub fn label(self: Source) []const u8 {
         return switch (self) {
             .compiled_default => "compiled default",
             .user_global => "global settings",
-            .user_workspace => "workspace settings",
             .command_line => "command line",
         };
     }
@@ -76,7 +74,6 @@ pub const Source = enum {
         return switch (self) {
             .compiled_default => "set by default",
             .user_global => "set in your settings",
-            .user_workspace => "set in this workspace's settings",
             .command_line => "set on the command line",
         };
     }

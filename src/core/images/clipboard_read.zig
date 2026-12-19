@@ -1,4 +1,4 @@
-//! Reads the clipboard off the input loop, for `/paste` and Ctrl+V.
+//! Reads the clipboard off the input loop, for empty pastes and Ctrl+V.
 //!
 //! osascript can take seconds to export a large image, so `start` returns at
 //! once and an `std.Io` task runs the export. The export stops at `timeout`,
@@ -6,7 +6,7 @@
 //! poll (`image_attachments.loadClipboardImageAttachment`). The loop takes
 //! the finished read in its fact collection with `take` and attaches the
 //! image to the agent that asked (`image_commands.zig`). A read that finds
-//! no image ends as its `NoImage` says: `/paste` shows a notice, and for
+//! no image ends as its `NoImage` says: an empty paste shows a notice, and for
 //! Ctrl+V the loop checks that no secret entry holds the composer or opened
 //! since the press, then goes on with the text read alone in a new task
 //! (`continueWithText`), whose text it pastes instead. Where fx reads no
@@ -93,8 +93,8 @@ pub const Outcome = union(enum) {
     }
 };
 
-/// What the loop does when a read finds no image: `/paste` and an empty
-/// paste show a notice, and Ctrl+V pastes the clipboard text.
+/// What the loop does when a read finds no image: an empty paste
+/// shows a notice, and Ctrl+V pastes the clipboard text.
 pub const NoImage = enum { notice, paste_text };
 
 /// Where Ctrl+V's clipboard text goes: into the composer, or into the search
@@ -485,7 +485,7 @@ const ScriptedLoader = struct {
     }
 };
 
-/// A read of the image alone, as `/paste` starts.
+/// An image-only read for an empty paste.
 const image_only: Runtime.ReadPlan = .{ .text_reader = host.unavailable_clipboard, .text_only = false, .target = .composer, .guard = .none, .names = .new };
 
 /// How long a test here waits for the read or its loader to reach a state.

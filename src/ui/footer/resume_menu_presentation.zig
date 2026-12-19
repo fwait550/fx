@@ -384,8 +384,8 @@ fn appendScopeTab(alloc: Allocator, row: *std.ArrayList(u8), scope: session_cata
     try row.appendSlice(alloc, if (active) ui_render.selected_completion_style else ui_render.dim_style);
     if (active) try row.append(alloc, '[');
     try row.appendSlice(alloc, switch (scope) {
-        .current_workspace => "Current workspace",
-        .all_workspaces => "All workspaces",
+        .current_workspace => "Current folder",
+        .all_workspaces => "All folders",
     });
     if (active) try row.append(alloc, ']');
     try row.appendSlice(alloc, ui_render.reset_style);
@@ -402,6 +402,7 @@ const MetadataColumns = struct {
 };
 
 fn sessionWorkspaceLabel(summary: session_store.SessionSummary) []const u8 {
+    if (summary.workspace_root == null and summary.origin_workspace_root == null) return "(unknown folder)";
     return std.Io.Dir.path.basename(session_catalog.workspacePath(summary));
 }
 
@@ -722,8 +723,8 @@ test "resume menu renders each session on one line with a right metadata cluster
     var header = try composeSessionMenuRow(alloc, projection, 0, 120, 4);
     defer header.deinit(alloc);
     try std.testing.expect(std.mem.find(u8, header.items, "Sessions 1") != null);
-    try std.testing.expect(std.mem.find(u8, header.items, "[Current workspace]") != null);
-    try std.testing.expect(std.mem.find(u8, header.items, "All workspaces") != null);
+    try std.testing.expect(std.mem.find(u8, header.items, "[Current folder]") != null);
+    try std.testing.expect(std.mem.find(u8, header.items, "All folders") != null);
 
     var title = try composeSessionMenuRow(alloc, projection, 2, 120, 4);
     defer title.deinit(alloc);
@@ -733,6 +734,19 @@ test "resume menu renders each session on one line with a right metadata cluster
     try std.testing.expect(std.mem.find(u8, title.items, "resume-catalog · 8m · 24 turns") != null);
     try std.testing.expect(std.mem.find(u8, title.items, "●") == null);
     try std.testing.expect(std.mem.find(u8, title.items, "○") == null);
+}
+
+test "resume menu shows an unknown folder only when both saved paths are missing" {
+    var summary: session_store.SessionSummary = .{
+        .id = @constCast("one"),
+        .created_at_ms = 1,
+        .updated_at_ms = 1,
+        .conversation_language = .literal("en"),
+        .history_len = 1,
+    };
+    try std.testing.expectEqualStrings("(unknown folder)", sessionWorkspaceLabel(summary));
+    summary.origin_workspace_root = @constCast("/tmp/original");
+    try std.testing.expectEqualStrings("original", sessionWorkspaceLabel(summary));
 }
 
 test "resume menu renders loading empty and failure states" {

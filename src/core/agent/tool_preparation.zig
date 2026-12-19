@@ -895,7 +895,7 @@ test "a write to the hooks trust file is a terminal whose owner frees its text" 
         .terminal => |terminal| {
             try std.testing.expectEqual(TerminalKind.file_mutation_failure, terminal.kind);
             try std.testing.expectEqualStrings(
-                "the hooks trust file changes only through fx hook trust",
+                "the hooks trust file changes only through fx hook enable or fx hook disable",
                 terminal.model_output.?,
             );
         },

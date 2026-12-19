@@ -2421,7 +2421,7 @@ test("turnSettled is true for recovery.zig stopped need-user and daily-limit row
 test("turnSettled still settles on non-live terminal failure and finished recovery notices", () => {
   const nonLiveTexts = [
     "⚠ Network interrupted · stopped after 1 attempt\n\n┃",
-    "⚠ Network interrupted · OS error, see /trace · stopped after 3 attempts\n\n┃",
+    "⚠ Network interrupted · OS error · stopped after 3 attempts\n\n┃",
     "⚠ Connection lost · stopped after 3 attempts\n\n┃",
     "⚠ Connection lost · stream closed · stopped after 2 attempts\n\n┃",
     "⚠ Response ended early · stopped after 3 attempts\n\n┃",

@@ -45,7 +45,6 @@ const doctor_areas = @import("doctor_areas.zig");
 const doctor_probes = @import("doctor_probes.zig");
 const doctor_test_controls = @import("doctor_test_controls.zig");
 const mcp_runtime = @import("../mcp_host/runtime.zig");
-const mcp_tool_names = @import("../mcp/tool_names.zig");
 const self_exe = @import("../shared/self_exe.zig");
 const gateway_provider = @import("../gateway/gateway_provider.zig");
 const model_catalog = @import("../gateway/model_catalog.zig");
@@ -95,7 +94,6 @@ const profile_paths = @import("../shared/profile_paths.zig");
 const hooks_host = @import("../hooks_host/hooks_host.zig");
 const hook_verbs = @import("hook_verbs.zig");
 const tool_set_contract = @import("../tooling/tool_set.zig");
-const workspace_commands = @import("../workspace/workspace_commands.zig");
 const usage = @import("../../usage/usage.zig");
 const usage_host = @import("../app/usage_host.zig");
 
@@ -114,7 +112,6 @@ pub const Command = union(enum) {
     login: []const [:0]const u8,
     logout: []const [:0]const u8,
     status: []const [:0]const u8,
-    permissions: []const [:0]const u8,
     mcp: []const [:0]const u8,
     hook: []const [:0]const u8,
     mod: []const [:0]const u8,
@@ -126,11 +123,9 @@ pub const Command = union(enum) {
     session: []const [:0]const u8,
     sessions: []const [:0]const u8,
     resume_session: ResumeInvocation,
-    credits: []const [:0]const u8,
     usage: []const [:0]const u8,
     upgrade: []const [:0]const u8,
     replay: []const [:0]const u8,
-    workspace: []const [:0]const u8,
     config: []const [:0]const u8,
     theme: []const [:0]const u8,
     completion: []const [:0]const u8,
@@ -187,8 +182,6 @@ pub const LaunchModifiers = struct {
     context_limit_overrides: []config_runtime.context_limits.Override = &.{},
     /// `--tool-placement <tool>=<always|on_demand>`, in order; never saved.
     tool_placement_overrides: []config_runtime.tool_placement.Override = &.{},
-    additional_directories: [][]u8 = &.{},
-    saved_directories_suppressed: bool = false,
     provider_override: ?model_provider.ProviderId = null,
     model_override: ?[]u8 = null,
     effort_override: ?types.ReasoningEffort = null,
@@ -196,8 +189,6 @@ pub const LaunchModifiers = struct {
     ultrafast_override: ?bool = null,
     provider_order_override: ?[][]const u8 = null,
     provider_strict_override: ?bool = null,
-    /// `--permission-mode` and its shortcuts; never saved.
-    permission_override: ?types.PermissionMode = null,
 
     /// `--profile <name>`: the agent profile main runs in. Owned.
     profile_name: ?[]u8 = null,
@@ -214,19 +205,16 @@ pub const LaunchModifiers = struct {
     /// since an app start can run twice and the fd is closed after the read.
     /// Owned; zeroed when freed.
     control_key_input: ?[]u8 = null,
-    /// The launch flags again, as argv words (`--ask`, `--model=x`) in the
+    /// The launch flags again, as argv words (`--fast`, `--model=x`) in the
     /// order given, for the restart in a session's folder (D112), which must
-    /// keep every choice of this launch. A relative `--add-dir` is made
-    /// absolute against the launch folder. `--instances` is left out: the
-    /// restart runs only when every other instance is closed. Owned.
+    /// keep the launch choices. `--instances` is left out because the restart
+    /// runs only when every other instance is closed. Owned.
     relaunch_args: [][]u8 = &.{},
 
     pub fn deinit(self: *LaunchModifiers, alloc: Allocator) void {
         freeArgs(alloc, self.relaunch_args);
         if (self.context_limit_overrides.len > 0) alloc.free(self.context_limit_overrides);
         if (self.tool_placement_overrides.len > 0) alloc.free(self.tool_placement_overrides);
-        for (self.additional_directories) |path| alloc.free(path);
-        if (self.additional_directories.len > 0) alloc.free(self.additional_directories);
         if (self.model_override) |model| alloc.free(model);
         if (self.provider_order_override) |order| provider_order.free(alloc, order);
         if (self.profile_name) |name| alloc.free(name);
@@ -238,15 +226,11 @@ pub const LaunchModifiers = struct {
         self.* = .{};
     }
 
-    pub fn hasWorkspaceModifiers(self: LaunchModifiers) bool {
-        return self.additional_directories.len > 0 or self.saved_directories_suppressed;
-    }
-
     pub fn hasModelOverrides(self: LaunchModifiers) bool {
         return self.provider_override != null or self.model_override != null or
             self.effort_override != null or self.fast_override != null or
             self.ultrafast_override != null or self.provider_order_override != null or
-            self.provider_strict_override != null or self.permission_override != null;
+            self.provider_strict_override != null;
     }
 
     pub fn hasOnlyUltrafastOverride(self: LaunchModifiers) bool {
@@ -290,16 +274,10 @@ pub fn dupeArgs(alloc: Allocator, args: []const []const u8) ![][]u8 {
     return copy;
 }
 
-/// One launch flag as one argv word: `--ask`, or `--model=x`, which keeps a
-/// value that starts with `-` from reading as a flag. A relative `--add-dir`
-/// joins `launch_folder`, when known. Caller owns the word.
-fn relaunchWord(alloc: Allocator, name: []const u8, value: ?[]const u8, add_dir: bool, launch_folder: ?[]const u8) ![]u8 {
+/// Keep the value in the same argv word as the flag so a leading dash in
+/// the value cannot turn it into a flag. Caller owns the word.
+fn relaunchWord(alloc: Allocator, name: []const u8, value: ?[]const u8) ![]u8 {
     const text = value orelse return alloc.dupe(u8, name);
-    if (add_dir and !std.Io.Dir.path.isAbsolute(text)) if (launch_folder) |folder| {
-        const absolute = try std.Io.Dir.path.join(alloc, &.{ folder, text });
-        defer alloc.free(absolute);
-        return std.mem.concat(alloc, u8, &.{ name, "=", absolute });
-    };
     return std.mem.concat(alloc, u8, &.{ name, "=", text });
 }
 
@@ -372,8 +350,6 @@ pub const Config = struct {
     inspect_mcp_local_config: mcp_health.InspectLocalConfigFn =
         mcp_health.inspectLocalConfigUnavailable,
     load_mcp_host: ?mcp_host.LoadFn = null,
-    /// For the warnings `fx permissions` gives about rules that name MCP tools.
-    mcp_server_names: ?mcp_host.ServerNamesFn = null,
     acp_runner: acp_runner.Runner,
 };
 
@@ -522,11 +498,6 @@ const SessionListOptions = struct {
 const UsageOptions = struct {
     format: output_contracts.OutputFormat = .text,
     period: usage.Period = .month,
-};
-
-const WorkspaceOptions = struct {
-    format: output_contracts.OutputFormat = .text,
-    action: ?workspace_commands.Action = null,
 };
 
 const SessionDetailTarget = union(enum) {
@@ -722,8 +693,6 @@ const GlobalLaunchArgs = struct {
 
 const LaunchFlag = enum {
     context_limit,
-    add_dir,
-    no_additional_dirs,
     tool_placement,
     provider,
     provider_order,
@@ -735,11 +704,6 @@ const LaunchFlag = enum {
     no_fast,
     ultrafast,
     no_ultrafast,
-    permission_mode,
-    ask,
-    auto,
-    full_access,
-    yolo,
     profile,
     instances,
     control_dir,
@@ -771,11 +735,6 @@ fn parseLaunchFlags(alloc: Allocator, args: []const [:0]const u8, mode: LaunchFl
     errdefer overrides.deinit(alloc);
     var placements: std.ArrayList(config_runtime.tool_placement.Override) = .empty;
     errdefer placements.deinit(alloc);
-    var directories: std.ArrayList([]u8) = .empty;
-    errdefer {
-        for (directories.items) |path| alloc.free(path);
-        directories.deinit(alloc);
-    }
     var modifiers: LaunchModifiers = .{};
     errdefer {
         if (modifiers.model_override) |model| alloc.free(model);
@@ -789,8 +748,6 @@ fn parseLaunchFlags(alloc: Allocator, args: []const [:0]const u8, mode: LaunchFl
         for (relaunch_words.items) |word| alloc.free(word);
         relaunch_words.deinit(alloc);
     }
-    var launch_folder: ?[]u8 = null;
-    defer if (launch_folder) |folder| alloc.free(folder);
 
     var prompt: ?[]const u8 = null;
     var parser: cli_flags.Parser = switch (mode) {
@@ -813,23 +770,14 @@ fn parseLaunchFlags(alloc: Allocator, args: []const [:0]const u8, mode: LaunchFl
         // its key fd is read and closed at startup. An upgrade relaunch hands
         // the control dir over itself (`app_control_runtime.prepareHandoff`).
         if (flag_id != .instances and flag_id != .control_dir and flag_id != .control_key_fd) {
-            const path_flag = flag_id == .add_dir;
-            if (path_flag and launch_folder == null and !std.Io.Dir.path.isAbsolute(value)) {
-                launch_folder = io_mod.realpathAlloc(alloc, ".") catch null;
-            }
             const name = cli_flags.flagName(builtin_commands.launch_options.flag(match.index));
-            const word = try relaunchWord(alloc, name, match.value, path_flag, launch_folder);
+            const word = try relaunchWord(alloc, name, match.value);
             errdefer alloc.free(word);
             try relaunch_words.append(alloc, word);
         }
         switch (flag_id) {
             .context_limit => try overrides.append(alloc, try config_runtime.context_limits.parseOverride(value)),
             .tool_placement => try placements.append(alloc, try config_runtime.tool_placement.parseOverride(value)),
-            .add_dir => {
-                if (value.len == 0) return error.MissingAddDirectoryValue;
-                try directories.append(alloc, try alloc.dupe(u8, value));
-            },
-            .no_additional_dirs => modifiers.saved_directories_suppressed = true,
             .provider => modifiers.provider_override = model_provider.parse(value) orelse
                 return error.InvalidProviderValue,
             .model => {
@@ -854,11 +802,6 @@ fn parseLaunchFlags(alloc: Allocator, args: []const [:0]const u8, mode: LaunchFl
             .provider_order => modifiers.provider_order_override = try parseProviderOrderFlag(alloc, value, modifiers.provider_order_override),
             .provider_strict => modifiers.provider_strict_override = true,
             .no_provider_strict => modifiers.provider_strict_override = false,
-            .permission_mode => modifiers.permission_override = types.PermissionMode.parse(value) orelse
-                return error.InvalidPermissionModeValue,
-            .ask => modifiers.permission_override = .ask,
-            .auto => modifiers.permission_override = .auto,
-            .full_access, .yolo => modifiers.permission_override = .yolo,
             .profile => {
                 if (value.len == 0) return error.MissingProfileValue;
                 if (!profiles.validName(value)) return error.InvalidProfileName;
@@ -898,10 +841,7 @@ fn parseLaunchFlags(alloc: Allocator, args: []const [:0]const u8, mode: LaunchFl
     const placement_slice = try placements.toOwnedSlice(alloc);
     errdefer if (placement_slice.len > 0) alloc.free(placement_slice);
     modifiers.tool_placement_overrides = placement_slice;
-    const relaunch_slice = try relaunch_words.toOwnedSlice(alloc);
-    errdefer freeArgs(alloc, relaunch_slice);
-    modifiers.relaunch_args = relaunch_slice;
-    modifiers.additional_directories = try directories.toOwnedSlice(alloc);
+    modifiers.relaunch_args = try relaunch_words.toOwnedSlice(alloc);
     return .{ .remaining = args[parser.index..], .modifiers = modifiers, .prompt = prompt };
 }
 
@@ -1047,9 +987,7 @@ pub fn parse(command_catalog: CommandCatalog, args: []const [:0]const u8) Comman
             if (command_specs.matchesTopLevel(command_catalog, command, .ask)) return .{ .ask = args[1..] };
             if (command_specs.matchesTopLevel(command_catalog, command, .acp)) return .{ .acp = args[1..] };
         },
-        'b' => if (command_specs.matchesTopLevel(command_catalog, command, .credits)) return .{ .credits = args[1..] },
         'c' => {
-            if (command_specs.matchesTopLevel(command_catalog, command, .credits)) return .{ .credits = args[1..] };
             if (command_specs.matchesTopLevel(command_catalog, command, .config)) return .{ .config = args[1..] };
             if (command_specs.matchesTopLevel(command_catalog, command, .completion)) return .{ .completion = args[1..] };
         },
@@ -1072,7 +1010,6 @@ pub fn parse(command_catalog: CommandCatalog, args: []const [:0]const u8) Comman
         },
         'p' => {
             if (command_specs.matchesTopLevel(command_catalog, command, .pr)) return .{ .pr = args[1..] };
-            if (command_specs.matchesTopLevel(command_catalog, command, .permissions)) return .{ .permissions = args[1..] };
             if (command_specs.matchesTopLevel(command_catalog, command, .provider)) return .{ .provider = args[1..] };
         },
         'r' => {
@@ -1097,9 +1034,6 @@ pub fn parse(command_catalog: CommandCatalog, args: []const [:0]const u8) Comman
         'u' => {
             if (command_specs.matchesTopLevel(command_catalog, command, .usage)) return .{ .usage = args[1..] };
             if (command_specs.matchesTopLevel(command_catalog, command, .upgrade)) return .{ .upgrade = args[1..] };
-        },
-        'w' => {
-            if (command_specs.matchesTopLevel(command_catalog, command, .workspace)) return .{ .workspace = args[1..] };
         },
         else => {},
     }
@@ -1998,7 +1932,7 @@ test "fx login names a DNS failure and keeps an error fx has no words for unname
 
 /// Watches stdout while a CLI command waits on requests: the sign-in refresh,
 /// the model list, and the team's credits of `fx login` and `fx provider`,
-/// the sign-in refresh and the list or lookup of `fx models`, `fx credits`,
+/// the sign-in refresh and the list or lookup of `fx models`
 /// and `fx usage`, the team list and checks of `fx teams`, the checks of
 /// `fx doctor`, the requests of `fx slack`, the revocations of `fx logout`,
 /// the sign-ins of `fx login` and `fx provider`, the waits of `fx mcp` on
@@ -2544,13 +2478,6 @@ fn runNonInteractiveWithDeps(
     const effective_args = parsed_launch.effective_args;
     const parsed_command = parsed_launch.command;
 
-    if (global_args.modifiers.hasWorkspaceModifiers() and
-        !commandSupportsWorkspaceModifiers(parsed_command))
-    {
-        try writeWorkspaceModifierUsage(deps);
-        return usage_failure;
-    }
-
     const acp_ultrafast_override = switch (parsed_command) {
         .acp => global_args.modifiers.hasOnlyUltrafastOverride(),
         else => false,
@@ -2650,14 +2577,11 @@ fn runNonInteractiveWithDeps(
                 .mode_registry = cfg.mode_registry,
                 .context_limit_overrides = global_args.modifiers.context_limit_overrides,
                 .tool_placement_overrides = global_args.modifiers.tool_placement_overrides,
-                .additional_directories = global_args.modifiers.additional_directories,
-                .saved_directories_suppressed = global_args.modifiers.saved_directories_suppressed,
                 .model_override = acp_opts.agent.model,
                 .effort_override = if (acp_opts.agent.effort) |*effort| effort.label() else null,
                 .fast_override = acp_opts.agent.fast,
                 .ultrafast_override = acp_opts.agent.ultrafast orelse global_args.modifiers.ultrafast_override,
                 .provider_override = acp_opts.agent.provider,
-                .permission_override = acp_opts.agent.permission,
                 .log_file = acp_opts.log_file,
             });
             return .handled_success;
@@ -2978,49 +2902,6 @@ fn runNonInteractiveWithDeps(
             try writeFormattedOutput(deps, text, opts.format);
             return .handled_success;
         },
-        .permissions => |rest| {
-            const opts = parseLocalSurfaceArgs(rest) catch |err| {
-                try writeUsageOrJsonError(alloc, cfg.command_catalog, deps, .permissions, "permissions", err, rest);
-                return usage_failure;
-            };
-            var startup = try deps.load_startup_state_without_credentials(alloc, cfg.default_model, cfg.default_agent_step_limit);
-            defer startup.deinit(alloc);
-            try writeConfigDiagnostics(alloc, deps, startup.config_diagnostics);
-            const rules = try permissionRulesForSnapshot(alloc, startup.permission_rules);
-            defer if (rules.rules.len > 0) alloc.free(rules.rules);
-            // An exact allow of an MCP tool is checked against the trusted configured servers; an MCP config fx
-            // can't read costs only that warning.
-            const mcp_servers: [][]u8 = if (cfg.mcp_server_names) |names| names(alloc, startup.workspace_root) catch |err| blk: {
-                if (err == error.OutOfMemory) return error.OutOfMemory;
-                debug_trace.logf("permission", "MCP servers unread for rule warnings err={s}", .{@errorName(err)});
-                break :blk &.{};
-            } else &.{};
-            defer {
-                for (mcp_servers) |name| alloc.free(name);
-                if (mcp_servers.len > 0) alloc.free(mcp_servers);
-            }
-            const exact_allows = try mcp_tool_names.exactAllowNames(alloc, rules);
-            defer alloc.free(exact_allows);
-            var permission_only_names: std.ArrayList([]const u8) = .empty;
-            defer permission_only_names.deinit(alloc);
-            for (exact_allows) |name| {
-                if (mcp_tool_names.namesNoAlias(name, mcp_servers)) try permission_only_names.append(alloc, name);
-            }
-
-            const text = try (output_contracts.PermissionsSnapshot{
-                .workspace_root = startup.workspace_root,
-                .mode = permissionModeForSnapshot(startup.permission_mode),
-                .grants = &.{},
-                .rules = rules,
-                .runtime_grants_available = false,
-                .mcp_permission_only_names = permission_only_names.items,
-                .tools = cfg.tool_set.registry,
-                .mcp_servers = mcp_servers,
-            }).render(alloc, opts.format);
-            defer alloc.free(text);
-            try writeFormattedOutput(deps, text, opts.format);
-            return .handled_success;
-        },
         .slack => |rest| {
             if (rest.len == 0) {
                 const help = try command_specs.renderTopLevelCommandHelp(alloc, cfg.command_catalog, .slack);
@@ -3288,128 +3169,6 @@ fn runNonInteractiveWithDeps(
             }
             return runSessionList(alloc, deps, opts);
         },
-        .workspace => |rest| {
-            const opts = parseWorkspaceArgs(rest) catch |err| {
-                try writeWorkspaceCommandError(alloc, cfg.command_catalog, deps, rest, err);
-                return usage_failure;
-            };
-            var startup = deps.load_startup_state_without_credentials(
-                alloc,
-                cfg.default_model,
-                cfg.default_agent_step_limit,
-            ) catch |err| {
-                try writeWorkspaceCommandError(alloc, cfg.command_catalog, deps, rest, err);
-                return .handled_failure;
-            };
-            defer startup.deinit(alloc);
-            try writeConfigDiagnostics(alloc, deps, startup.config_diagnostics);
-
-            if (opts.action == null) {
-                const snapshot = output_contracts.WorkspaceSnapshot.fromAccess(
-                    startup.workspace_root,
-                    &startup.workspace_access,
-                );
-                const text = try snapshot.render(alloc, opts.format);
-                defer alloc.free(text);
-                try writeFormattedOutput(deps, text, opts.format);
-                return .handled_success;
-            }
-
-            var failure_phase: workspace_commands.FailurePhase = .stage;
-            var result = workspace_commands.execute(
-                alloc,
-                startup.workspace_root,
-                &startup.workspace_access,
-                opts.action.?,
-                &failure_phase,
-            ) catch |err| {
-                try writeWorkspaceCommandError(alloc, cfg.command_catalog, deps, rest, err);
-                return .handled_failure;
-            };
-            defer result.deinit(alloc);
-
-            switch (result) {
-                .updated => |updated| {
-                    var snapshot = output_contracts.WorkspaceSnapshot.fromAccess(startup.workspace_root, &updated.access);
-                    snapshot.mutation = updated.mutation;
-                    const text = try snapshot.render(alloc, opts.format);
-                    defer alloc.free(text);
-                    try writeFormattedOutput(deps, text, opts.format);
-                    return .handled_success;
-                },
-                .indeterminate => |reconciliation| {
-                    try writeWorkspaceIndeterminateError(alloc, deps, rest, reconciliation);
-                    return .handled_failure;
-                },
-            }
-        },
-        .credits => |rest| {
-            const opts = parseLocalSurfaceArgs(rest) catch |err| {
-                try writeUsageOrJsonError(alloc, cfg.command_catalog, deps, .credits, "credits", err, rest);
-                return usage_failure;
-            };
-            var hangup_watch: StdoutHangupWatch = .{};
-            hangup_watch.start();
-            defer hangup_watch.stop();
-            var sign_in_transport = hangup_watch.signInTransport(cfg.gateway_provider.oauth_transport);
-            const startup_result = if (cfg.auth_mode == .host_managed)
-                deps.load_startup_state_with_auth_mode(
-                    alloc,
-                    sign_in_transport.provider(),
-                    cfg.secret_store,
-                    cfg.default_model,
-                    cfg.default_agent_step_limit,
-                    cfg.auth_mode,
-                )
-            else
-                deps.load_startup_state(
-                    alloc,
-                    sign_in_transport.provider(),
-                    cfg.secret_store,
-                    cfg.default_model,
-                    cfg.default_agent_step_limit,
-                );
-            var startup = startup_result catch |err| {
-                if (hangup_watch.hungUp()) return error.TerminalHungUp;
-                return err;
-            };
-            defer startup.deinit(alloc);
-            // The terminal hung up while a sign-in refresh waited: fx exits
-            // quietly before it asks for the credits.
-            if (hangup_watch.hungUp()) return error.TerminalHungUp;
-            try writeConfigDiagnostics(alloc, deps, startup.config_diagnostics);
-            if (try writeGatewayEndpointFailure(alloc, deps, "credits", opts.format, &startup)) return .handled_failure;
-
-            const credits = cfg.provider_set.select(startup.provider).credits orelse
-                gateway_provider.unavailable_credits_provider;
-            var snapshot = credits.fetch(alloc, .{
-                .credential = startup.apiKey(),
-                .credential_source = if (startup.auth_mode == .host_managed)
-                    .host_managed
-                else if (startup.credential) |credential|
-                    credential.source
-                else
-                    null,
-                .tenant = startup.gatewayTeam(),
-                .cancel_flag = &hangup_watch.cancel,
-            });
-            hangup_watch.stop();
-            defer snapshot.deinit(alloc);
-            // The terminal hung up while the lookup waited: fx exits quietly.
-            if (snapshot.err_message != null and hangup_watch.hungUp()) return error.TerminalHungUp;
-            const text = try snapshot.render(alloc, opts.format);
-            defer alloc.free(text);
-            if (snapshot.err_message != null) {
-                if (opts.format == .json) {
-                    try writeFormattedOutput(deps, text, opts.format);
-                } else {
-                    try writeStderr(deps, text);
-                }
-                return .handled_failure;
-            }
-            try writeFormattedOutput(deps, text, opts.format);
-            return .handled_success;
-        },
         .usage => |rest| {
             const opts = parseUsageArgs(rest) catch |err| {
                 try writeUsageOrJsonError(alloc, cfg.command_catalog, deps, .usage, "usage", err, rest);
@@ -3579,8 +3338,6 @@ fn runNonInteractiveWithDeps(
                         const message = try settings_messages.formatUnknownPath(alloc, part);
                         defer alloc.free(message);
                         try writeStderrLine(alloc, deps, "fx config: {s}\n", message);
-                    } else if (err == error.WorkspaceConfigWrite) {
-                        try writeStderr(deps, "fx config: " ++ workspace_write_message ++ "\n");
                     }
                 }
                 try writeUsageOrJsonError(alloc, cfg.command_catalog, deps, .config, "config", err, rest);
@@ -3829,7 +3586,7 @@ fn acpLoginArgs(alloc: Allocator, rest: []const [:0]const u8) Allocator.Error!?[
 test "fx acp runs the login a client's terminal auth method appends to the editor's command" {
     const alloc = std.testing.allocator;
     try std.testing.expectEqual(@as(usize, 0), (try acpLoginArgs(alloc, &.{"login"})).?.len);
-    try std.testing.expectEqual(@as(usize, 0), (try acpLoginArgs(alloc, &.{ "--full-access", "login" })).?.len);
+    try std.testing.expectEqual(@as(usize, 0), (try acpLoginArgs(alloc, &.{ "--fast", "login" })).?.len);
     try std.testing.expectEqual(@as(usize, 0), (try acpLoginArgs(alloc, &.{ "--model", "provider/astra", "--effort", "high", "login" })).?.len);
     const google_plan = (try acpLoginArgs(alloc, &.{ "--provider", "google", "login", "google" })).?;
     try std.testing.expectEqual(@as(usize, 1), google_plan.len);
@@ -4648,7 +4405,6 @@ test "a config problem names its file and says what is wrong in words, never a c
         .{ .layer = .user, .cause = .invalid_context_limits },
         .{ .layer = .project, .cause = .ignored_project_user_only_setting, .setting_key = &model_key },
         .{ .layer = .user, .cause = .manual_backup_available, .recovery_path = &backup },
-        .{ .layer = .user, .cause = .invalid_permission_mode_override },
     };
     var capture = CaptureOutput.init(alloc);
     defer capture.deinit();
@@ -4662,8 +4418,7 @@ test "a config problem names its file and says what is wrong in words, never a c
             "fx: ~/.fx/settings.json is ignored: each context_limits key must be one of " ++
             config_runtime.context_limits.name_list ++ ", with a whole number of bytes or \"off\"\n" ++
             "fx: .fx.json: model is ignored, since only ~/.fx/settings.json can set it\n" ++
-            "fx: ~/.fx/settings.json: a backup you can restore is at /Users/example/.fx/settings.json.bak\n" ++
-            "fx: FX_PERMISSION_MODE has a value fx can't use; it accepts ask, auto, or full-access\n",
+            "fx: ~/.fx/settings.json: a backup you can restore is at /Users/example/.fx/settings.json.bak\n",
         capture.stderr.written(),
     );
 }
@@ -5335,7 +5090,7 @@ fn writeUsageOrJsonError(
 /// absent.
 fn parsedOptions(kind: TopLevelKind) ?command_specs.PackedOptionList {
     return switch (kind) {
-        .status, .models, .permissions, .credits, .theme => builtin_commands.json_only_options,
+        .status, .models, .theme => builtin_commands.json_only_options,
         .doctor => builtin_commands.doctor_options,
         .slack => command_specs.packed_slack_options,
         .sessions => builtin_commands.sessions_options,
@@ -5343,7 +5098,6 @@ fn parsedOptions(kind: TopLevelKind) ?command_specs.PackedOptionList {
         .logout => builtin_commands.google_logout_options,
         .usage => builtin_commands.usage_options,
         .upgrade => builtin_commands.upgrade_options,
-        .workspace => builtin_commands.workspace_options,
         .hook => if (comptime experiment_build.included) builtin_commands.hook_parse_options else null,
         .config => builtin_commands.config_parse_options,
         .session => builtin_commands.session_options,
@@ -5422,62 +5176,6 @@ fn usageFailureMessage(err: anyerror) []const u8 {
     };
 }
 
-fn writeWorkspaceCommandError(
-    alloc: Allocator,
-    command_catalog: CommandCatalog,
-    deps: RunDeps,
-    args: []const [:0]const u8,
-    err: anyerror,
-) !void {
-    if (!argsContainJson(.workspace, args)) {
-        if (output_contracts.workspaceErrorMessage(err)) |message| {
-            try writeStderr(deps, "fx workspace: ");
-            try writeStderr(deps, message);
-            try writeStderr(deps, "\n");
-            return;
-        }
-        try writeFlagFailure(alloc, deps, .workspace, args);
-        try writeTopLevelUsage(command_catalog, deps, .workspace);
-        return;
-    }
-
-    const message = output_contracts.workspaceErrorMessage(err) orelse "invalid arguments";
-    var out: std.Io.Writer.Allocating = .init(alloc);
-    defer out.deinit();
-    try out.writer.writeAll("{\"kind\":\"workspace\",\"error\":");
-    try text_utils.writeJsonCompact(message, &out.writer);
-    try out.writer.writeAll(",\"code\":");
-    try text_utils.writeJsonCompact(@errorName(err), &out.writer);
-    try out.writer.writeByte('}');
-    try writeJsonLine(deps, out.writer.buffered());
-}
-
-fn writeWorkspaceIndeterminateError(
-    alloc: Allocator,
-    deps: RunDeps,
-    args: []const [:0]const u8,
-    reconciliation: workspace_commands.Reconciliation,
-) !void {
-    const message = switch (reconciliation) {
-        .intended => "settings durability is uncertain; reloaded settings match the requested update",
-        .previous => "settings durability is uncertain; reloaded settings match the previous state, so the update was not applied",
-        .unconfirmed => "settings durability is uncertain; reloaded settings match neither the requested nor previous state",
-    };
-    if (!argsContainJson(.workspace, args)) {
-        try writeStderr(deps, "fx workspace: ");
-        try writeStderr(deps, message);
-        try writeStderr(deps, "\n");
-        return;
-    }
-
-    var out: std.Io.Writer.Allocating = .init(alloc);
-    defer out.deinit();
-    try out.writer.writeAll("{\"kind\":\"workspace\",\"error\":");
-    try text_utils.writeJsonCompact(message, &out.writer);
-    try out.writer.writeAll(",\"code\":\"SettingsCommitIndeterminate\"}");
-    try writeJsonLine(deps, out.writer.buffered());
-}
-
 fn argsContainJson(kind: TopLevelKind, args: []const [:0]const u8) bool {
     const docs = parsedOptions(kind) orelse return false;
     return cli_flags.hasJsonFlag(commandParser(kind, docs, args));
@@ -5534,31 +5232,6 @@ fn permissionModeForSnapshot(mode: anytype) types.PermissionMode {
         .auto => .auto,
         .yolo => .yolo,
     };
-}
-
-fn permissionModeLabel(mode: anytype) []const u8 {
-    return switch (mode) {
-        .ask => "ask",
-        .auto => "auto",
-        .yolo => "yolo",
-    };
-}
-
-fn permissionRulesForSnapshot(alloc: Allocator, active_rules: anytype) !types.PermissionRuleSet {
-    if (active_rules.rules.len == 0) return .{};
-    const rules = try alloc.alloc(types.PermissionRule, active_rules.rules.len);
-    for (active_rules.rules, 0..) |rule, i| {
-        rules[i] = .{
-            .permission = rule.permission,
-            .pattern = rule.pattern,
-            .action = switch (rule.action) {
-                .allow => .allow,
-                .ask => .ask,
-                .deny => .deny,
-            },
-        };
-    }
-    return .{ .rules = rules };
 }
 
 /// One detail per id when the provider described its models, by the same capability merge a
@@ -6178,7 +5851,7 @@ fn writeLookupFailure(
 
     switch (err) {
         error.NoSavedSessions => {
-            try writeStderr(deps, "fx session: no saved sessions for this workspace\n");
+            try writeStderr(deps, "fx session: no saved sessions for this folder\n");
         },
         error.NoReadableSessions => {
             try writeStderr(deps, "fx session: saved sessions are unreadable; run `" ++ doctor_areas.Area.command(.sessions) ++ "` for recovery guidance\n");
@@ -6315,7 +5988,6 @@ fn commandFailureMessage(err: anyerror) ?[]const u8 {
         error.InvalidSlackArguments,
         => "invalid arguments",
         error.UnknownConfigSetting => "unknown setting",
-        error.WorkspaceConfigWrite => workspace_write_message,
         else => null,
     };
 }
@@ -6325,7 +5997,7 @@ const not_in_fx_session_message = "FX_SESSION_ID is not set, so this command doe
 
 fn lookupFailureMessage(err: anyerror) ?[]const u8 {
     return switch (err) {
-        error.NoSavedSessions => "no saved sessions for this workspace",
+        error.NoSavedSessions => "no saved sessions for this folder",
         error.NoReadableSessions => "saved sessions are unreadable; run `" ++ doctor_areas.Area.command(.sessions) ++ "` for recovery guidance",
         error.SessionNotFound => "record not found",
         error.InvalidSessionFormat => "record is corrupt; run `" ++ doctor_areas.Area.command(.sessions) ++ "` for recovery guidance",
@@ -6536,23 +6208,7 @@ fn workflowConfigWithLaunchModifiers(
     var result = workflowConfig(cfg);
     result.context_limit_overrides = modifiers.context_limit_overrides;
     result.tool_placement_overrides = modifiers.tool_placement_overrides;
-    result.additional_directories = modifiers.additional_directories;
-    result.saved_directories_suppressed = modifiers.saved_directories_suppressed;
     return result;
-}
-
-fn commandSupportsWorkspaceModifiers(command: Command) bool {
-    return switch (command) {
-        .interactive, .ask, .acp, .pr, .issue, .resume_session => true,
-        else => false,
-    };
-}
-
-fn writeWorkspaceModifierUsage(deps: RunDeps) !void {
-    try writeStderr(
-        deps,
-        "fx: --add-dir and --no-additional-dirs are only supported for interactive, resume, ask, ACP, PR, and issue launches\n",
-    );
 }
 
 /// For an agent-run flag before a command, says where it goes, as in
@@ -6578,7 +6234,6 @@ fn writeModelModifierUsage(alloc: Allocator, deps: RunDeps, command: Command, mo
 
 /// The documented spelling of the first agent-run flag set before a command.
 fn firstAgentRunFlag(modifiers: LaunchModifiers) []const u8 {
-    if (modifiers.permission_override != null) return "--permission-mode <mode>";
     if (modifiers.provider_override != null) return "--provider <name>";
     if (modifiers.model_override != null) return "--model <id>";
     if (modifiers.effort_override != null) return "--effort <level>";
@@ -6590,7 +6245,6 @@ fn firstAgentRunFlag(modifiers: LaunchModifiers) []const u8 {
 
 fn globalLaunchErrorMessage(err: anyerror) ?[]const u8 {
     return switch (err) {
-        error.MissingAddDirectoryValue => "--add-dir requires a directory path",
         error.MissingModelValue => "--model requires a model id",
         error.MissingProfileValue => "--profile requires a profile name",
         error.InvalidProfileName => "--profile names use lowercase letters, digits, '-', or '_'",
@@ -6602,7 +6256,6 @@ fn globalLaunchErrorMessage(err: anyerror) ?[]const u8 {
         error.InvalidEffortValue => "--effort value is not a valid reasoning effort",
         error.InvalidProviderValue => agent_run_flags.valueRule(.provider),
         error.InvalidProviderOrderValue => agent_run_flags.valueRule(.provider_order),
-        error.InvalidPermissionModeValue => agent_run_flags.valueRule(.permission_mode),
         error.InvalidToolPlacementOverride => "--tool-placement takes <tool>=always or <tool>=on_demand",
         error.UnknownToolPlacementTool => "--tool-placement names a built-in tool that can move: " ++ config_runtime.tool_placement.movable_list,
         error.InvalidToolPlacementValue => "--tool-placement takes always or on_demand after the tool's name",
@@ -6613,7 +6266,7 @@ fn globalLaunchErrorMessage(err: anyerror) ?[]const u8 {
     };
 }
 
-const AcpFlag = enum { permission_mode, ask, auto, full_access, yolo, provider, model, effort, fast, no_fast, ultrafast, no_ultrafast, log_file };
+const AcpFlag = enum { provider, model, effort, fast, no_fast, ultrafast, no_ultrafast, log_file };
 const acp_flag_ids = cli_flags.idTable(AcpFlag, builtin_commands.acp_options);
 
 fn parseAcpArgs(alloc: Allocator, args: []const [:0]const u8, bad: *?BadAgentValue) !AcpOptions {
@@ -6645,13 +6298,12 @@ test "ACP arguments take the agent-run flags and a log file" {
     try std.testing.expectEqualStrings("provider/astra", enabled.agent.model.?);
     try std.testing.expectEqual(@as(?bool, true), enabled.agent.ultrafast);
 
-    var last = try parseAcpArgs(alloc, &.{ "--ultrafast", "--no-ultrafast", "--model=a", "--model", "b", "--effort", "high", "--fast", "--ask", "--provider", "codex", "--log-file", "/tmp/acp.log" }, &bad);
+    var last = try parseAcpArgs(alloc, &.{ "--ultrafast", "--no-ultrafast", "--model=a", "--model", "b", "--effort", "high", "--fast", "--provider", "codex", "--log-file", "/tmp/acp.log" }, &bad);
     defer last.deinit(alloc);
     try std.testing.expectEqual(@as(?bool, false), last.agent.ultrafast);
     try std.testing.expectEqualStrings("b", last.agent.model.?);
     try std.testing.expectEqualStrings("high", last.agent.effort.?.label());
     try std.testing.expect(last.agent.fast.?);
-    try std.testing.expectEqual(types.PermissionMode.ask, last.agent.permission.?);
     try std.testing.expectEqualStrings("codex", last.agent.provider.?.label());
     try std.testing.expectEqualStrings("/tmp/acp.log", last.log_file.?);
 
@@ -6665,17 +6317,16 @@ test "ACP arguments take the agent-run flags and a log file" {
 test "pr and issue take the agent-run flags before their context" {
     const alloc = std.testing.allocator;
     var bad: ?BadAgentValue = null;
-    var opts = try parseWorkflowArgs(alloc, &.{ "--auto", "--model", "m", "--effort=low", "--provider-order", "a,b", "--create", "fix", "the", "--model", "x" }, &bad);
+    var opts = try parseWorkflowArgs(alloc, &.{ "--model", "m", "--effort=low", "--provider-order", "a,b", "--create", "fix", "the", "--model", "x" }, &bad);
     defer opts.deinit(alloc);
-    try std.testing.expectEqual(types.PermissionMode.auto, opts.agent.permission.?);
     try std.testing.expectEqualStrings("m", opts.agent.model.?);
     try std.testing.expectEqual(@as(usize, 2), opts.agent.provider_order.?.len);
     try std.testing.expect(opts.create);
     // Flags after the context are part of it.
     try std.testing.expectEqualStrings("fix the --model x", opts.context);
 
-    try std.testing.expectError(error.InvalidAgentRunValue, parseWorkflowArgs(alloc, &.{ "--permission-mode", "sometimes" }, &bad));
-    try std.testing.expectEqualStrings("--permission-mode", bad.?.flag);
+    try std.testing.expectError(error.InvalidAgentRunValue, parseWorkflowArgs(alloc, &.{ "--effort", "high effort" }, &bad));
+    try std.testing.expectEqualStrings("--effort", bad.?.flag);
 }
 
 /// Prints the settings `fx config list` or `fx config get` asks for. `get` of a
@@ -6694,7 +6345,7 @@ fn runTheme(alloc: Allocator, cfg: Config, deps: RunDeps, opts: cli_theme.Option
         // stop it, as fx config schema does not.
         var schema_arena: std.heap.ArenaAllocator = .init(alloc);
         defer schema_arena.deinit();
-        const schema = try cli_theme.render(schema_arena.allocator(), opts, null, .global);
+        const schema = try cli_theme.render(schema_arena.allocator(), opts, null);
         try writeStdout(deps, schema.text);
         return .handled_success;
     }
@@ -6706,9 +6357,7 @@ fn runTheme(alloc: Allocator, cfg: Config, deps: RunDeps, opts: cli_theme.Option
     try writeConfigDiagnostics(alloc, deps, startup.config_diagnostics);
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
-    // The merge that picked the value says where it is set.
-    const setting_origin: cli_theme.SettingOrigin = if (startup.theme_setting_source == .user_workspace) .workspace else .global;
-    const output = try cli_theme.render(arena_state.allocator(), opts, startup.theme, setting_origin);
+    const output = try cli_theme.render(arena_state.allocator(), opts, startup.theme);
     try writeFormattedOutput(deps, output.text, opts.format);
     return if (output.failed) .handled_failure else .handled_success;
 }
@@ -6720,7 +6369,7 @@ fn runConfig(alloc: Allocator, cfg: Config, deps: RunDeps, opts: cli_config.Opti
     defer paths.deinit(alloc);
 
     var failed_file: ?[]const u8 = null;
-    var loaded = cli_config.load(alloc, paths, workspace_root, opts.scope, &failed_file) catch |err| {
+    var loaded = cli_config.load(alloc, paths, opts.scope, &failed_file) catch |err| {
         const file = failed_file orelse return err;
         const message = try alloc.print("{s} {s}", .{ file, cli_config.loadFailureReason(err) });
         defer alloc.free(message);
@@ -6755,7 +6404,6 @@ fn runConfig(alloc: Allocator, cfg: Config, deps: RunDeps, opts: cli_config.Opti
     const snapshot: output_contracts.ConfigSnapshot = .{
         .entries = entries,
         .unknown = if (opts.key == null) loaded.unknown else &.{},
-        .workspace_root = workspace_root,
         .show_origin = opts.show_origin,
         .value_only = opts.key != null and entries.len == 1 and cli_config.sameEntryKey(entries[0].key, opts.key.?),
     };
@@ -6820,8 +6468,6 @@ fn dupeJsonValue(arena: Allocator, value: std.json.Value) !std.json.Value {
         else => value,
     };
 }
-
-const workspace_write_message = "preferences apply to every workspace, so set and unset don't take --workspace";
 
 /// Saves what `fx config set` or `fx config unset` asks for to the profile's
 /// top level and prints one line naming the key, the value, and the file.
@@ -7369,16 +7015,6 @@ fn runDoctor(alloc: Allocator, cfg: Config, deps: RunDeps, opts: DoctorOptions) 
     if (progress.erase) progress.line("checking fx setup...\n");
     var mcp_inspection = try cfg.inspect_mcp_local_config(alloc, workspace_root);
     defer mcp_inspection.deinit(alloc);
-    // A rule warning's advice names the configured servers; an MCP config fx can't read costs only that.
-    const mcp_servers: [][]u8 = if (cfg.mcp_server_names) |names| names(alloc, workspace_root) catch |err| blk: {
-        if (err == error.OutOfMemory) return error.OutOfMemory;
-        debug_trace.logf("doctor", "MCP servers unread for rule warnings err={s}", .{@errorName(err)});
-        break :blk &.{};
-    } else &.{};
-    defer {
-        for (mcp_servers) |name| alloc.free(name);
-        if (mcp_servers.len > 0) alloc.free(mcp_servers);
-    }
     var snapshot = try doctor_runtime.collect(
         alloc,
         cfg.secret_store,
@@ -7393,7 +7029,6 @@ fn runDoctor(alloc: Allocator, cfg: Config, deps: RunDeps, opts: DoctorOptions) 
             .summarize_hooks = deps.summarize_hooks,
             .areas = opts.areas,
             .tools = cfg.tool_set.registry,
-            .mcp_servers = mcp_servers,
         },
     );
     defer snapshot.deinit(alloc);
@@ -7744,44 +7379,6 @@ fn parseUsageArgs(args: []const [:0]const u8) !UsageOptions {
     return options;
 }
 
-fn parseWorkspaceArgs(args: []const [:0]const u8) !WorkspaceOptions {
-    var positional: [2][]const u8 = undefined;
-    var positional_len: usize = 0;
-    var options = WorkspaceOptions{};
-    var parser: cli_flags.Parser = .init(builtin_commands.workspace_options, args);
-    while (parser.next() catch return error.InvalidWorkspaceArgs) |item| switch (item) {
-        // `--json` is the only flag.
-        .option => options.format = .json,
-        .positional => |arg| {
-            if (positional_len >= positional.len) return error.InvalidWorkspaceArgs;
-            positional[positional_len] = arg;
-            positional_len += 1;
-        },
-    };
-
-    if (positional_len == 0) return options;
-    if (std.mem.eql(u8, positional[0], "list")) {
-        if (positional_len != 1) return error.InvalidWorkspaceArgs;
-        return options;
-    }
-    if (std.mem.eql(u8, positional[0], "clear")) {
-        if (positional_len != 1) return error.InvalidWorkspaceArgs;
-        options.action = .clear;
-        return options;
-    }
-    if (std.mem.eql(u8, positional[0], "add")) {
-        if (positional_len != 2 or positional[1].len == 0) return error.InvalidWorkspaceArgs;
-        options.action = .{ .add = positional[1] };
-        return options;
-    }
-    if (std.mem.eql(u8, positional[0], "remove")) {
-        if (positional_len != 2 or positional[1].len == 0) return error.InvalidWorkspaceArgs;
-        options.action = .{ .remove = positional[1] };
-        return options;
-    }
-    return error.InvalidWorkspaceArgs;
-}
-
 const SessionFlag = enum { id, tail, json };
 const session_flag_ids = cli_flags.idTable(SessionFlag, builtin_commands.session_options);
 
@@ -7994,11 +7591,11 @@ fn removedSpellingHint(err: anyerror) ?[]const u8 {
     };
 }
 
-const WorkflowFlag = enum { permission_mode, ask, auto, full_access, yolo, provider, model, effort, fast, no_fast, ultrafast, no_ultrafast, provider_order, provider_strict, no_provider_strict, create };
+const WorkflowFlag = enum { provider, model, effort, fast, no_fast, ultrafast, no_ultrafast, provider_order, provider_strict, no_provider_strict, create };
 // `fx issue` documents the same flags as `fx pr`.
 const workflow_flag_ids = cli_flags.idTable(WorkflowFlag, builtin_commands.pr_options);
 
-/// Reads `--auto` and `--create`, then joins the rest into the context.
+/// Reads agent-run flags and `--create`, then joins the rest into the context.
 fn parseWorkflowArgs(alloc: Allocator, args: []const [:0]const u8, bad: *?BadAgentValue) !WorkflowOptions {
     var opts: WorkflowOptions = .{};
     errdefer opts.agent.deinit(alloc);
@@ -8112,7 +7709,7 @@ test "control-dir launch flags parse together, stay out of relaunch_args, and re
 test "a launch keeps its flags as argv words that start the same launch again in a session's folder (D112)" {
     const alloc = std.testing.allocator;
     const command_catalog = testCommandCatalog();
-    var parsed = try parseInteractiveLaunch(alloc, &.{ "--ask", "--model", "x", "--instances", "2", "-r", "--effort", "low", "--add-dir", "rel/extra", "--add-dir=/abs/extra", "--context-limit", "skill_file_bytes=1" }, command_catalog);
+    var parsed = try parseInteractiveLaunch(alloc, &.{ "--fast", "--model", "x", "--instances", "2", "-r", "--effort", "low", "--context-limit", "skill_file_bytes=1" }, command_catalog);
     const launch = switch (parsed) {
         .interactive => |*launch| launch,
         .noninteractive => |*value| {
@@ -8122,18 +7719,11 @@ test "a launch keeps its flags as argv words that start the same launch again in
     };
     defer launch.deinit(alloc);
     const words = launch.modifiers.relaunch_args;
-    try std.testing.expectEqual(@as(usize, 6), words.len);
-    try std.testing.expectEqualStrings("--ask", words[0]);
+    try std.testing.expectEqual(@as(usize, 4), words.len);
+    try std.testing.expectEqualStrings("--fast", words[0]);
     try std.testing.expectEqualStrings("--model=x", words[1]);
     try std.testing.expectEqualStrings("--effort=low", words[2]);
-    const here = try io_mod.realpathAlloc(alloc, ".");
-    defer alloc.free(here);
-    const relative = try std.Io.Dir.path.join(alloc, &.{ here, "rel/extra" });
-    defer alloc.free(relative);
-    try std.testing.expect(std.mem.startsWith(u8, words[3], "--add-dir="));
-    try std.testing.expectEqualStrings(relative, words[3]["--add-dir=".len..]);
-    try std.testing.expectEqualStrings("--add-dir=/abs/extra", words[4]);
-    try std.testing.expectEqualStrings("--context-limit=skill_file_bytes=1", words[5]);
+    try std.testing.expectEqualStrings("--context-limit=skill_file_bytes=1", words[3]);
 
     // The words and `--resume <id>` give the same launch, but in one instance.
     var line: std.ArrayList([:0]const u8) = .empty;
@@ -8154,12 +7744,10 @@ test "a launch keeps its flags as argv words that start the same launch again in
     };
     defer relaunched.deinit(alloc);
     try std.testing.expectEqualStrings("abc123", relaunched.requested_resume.?.id);
-    try std.testing.expectEqual(@as(?types.PermissionMode, .ask), relaunched.modifiers.permission_override);
+    try std.testing.expect(relaunched.modifiers.fast_override.?);
     try std.testing.expectEqualStrings("x", relaunched.modifiers.model_override.?);
     try std.testing.expectEqualStrings("low", relaunched.modifiers.effort_override.?.label());
     try std.testing.expectEqual(@as(?usize, null), relaunched.modifiers.instances);
-    try std.testing.expectEqual(@as(usize, 2), relaunched.modifiers.additional_directories.len);
-    try std.testing.expectEqualStrings(relative, relaunched.modifiers.additional_directories[0]);
     try std.testing.expectEqual(@as(usize, 1), relaunched.modifiers.context_limit_overrides.len);
     try std.testing.expectEqual(words.len, relaunched.modifiers.relaunch_args.len);
 }
@@ -8196,9 +7784,11 @@ test "parse recognizes every top-level command and preserves unknown commands" {
         .status => |rest| try std.testing.expectEqual(@as(usize, 1), rest.len),
         else => return error.TestExpectedEqual,
     }
-    switch (parse(command_catalog, &.{@constCast("permissions")})) {
-        .permissions => |rest| try std.testing.expectEqual(@as(usize, 0), rest.len),
-        else => return error.TestExpectedEqual,
+    for ([_][:0]const u8{ "permissions", "workspace", "credits", "balance", "feedback", "trace", "trust", "image", "images", "copy", "paste", "allowlist" }) |removed| {
+        switch (parse(command_catalog, &.{removed})) {
+            .unknown => |word| try std.testing.expectEqualStrings(removed, word),
+            else => return error.TestExpectedEqual,
+        }
     }
     switch (parse(command_catalog, &.{ @constCast("models"), @constCast("--json") })) {
         .models => |rest| try std.testing.expectEqual(@as(usize, 1), rest.len),
@@ -8238,10 +7828,6 @@ test "parse recognizes every top-level command and preserves unknown commands" {
     }
     switch (parse(command_catalog, &.{ @constCast("resume"), @constCast("last") })) {
         .resume_session => |invocation| try std.testing.expectEqual(@as(usize, 1), invocation.args.len),
-        else => return error.TestExpectedEqual,
-    }
-    switch (parse(command_catalog, &.{ @constCast("credits"), @constCast("--json") })) {
-        .credits => |rest| try std.testing.expectEqual(@as(usize, 1), rest.len),
         else => return error.TestExpectedEqual,
     }
     switch (parse(command_catalog, &.{ @constCast("usage"), @constCast("--period"), @constCast("24h") })) {
@@ -8363,23 +7949,14 @@ test "--instances takes a whole number of at least 1" {
     try std.testing.expectEqual(@as(?usize, 3), parsed.modifiers.instances);
 }
 
-test "global launch modifiers own repeatable additional directories and suppression" {
-    var parsed = try parseGlobalLaunchArgs(std.testing.allocator, &.{
-        @constCast("--add-dir"),
-        @constCast("/tmp/shared one"),
-        @constCast("--context-limit=skill_chunk_bytes=2048"),
-        @constCast("--add-dir=/tmp/shared-two"),
-        @constCast("--no-additional-dirs"),
-        @constCast("ask"),
-        @constCast("inspect"),
-    });
-    defer parsed.deinit(std.testing.allocator);
-
-    try std.testing.expectEqual(@as(usize, 2), parsed.modifiers.additional_directories.len);
-    try std.testing.expectEqualStrings("/tmp/shared one", parsed.modifiers.additional_directories[0]);
-    try std.testing.expectEqualStrings("/tmp/shared-two", parsed.modifiers.additional_directories[1]);
-    try std.testing.expect(parsed.modifiers.saved_directories_suppressed);
-    try std.testing.expectEqualStrings("ask", parsed.remaining[0]);
+test "removed launch flags are unknown on every agent entry point" {
+    const alloc = std.testing.allocator;
+    for ([_][:0]const u8{ "--add-dir=/tmp", "--no-additional-dirs", "--permission-mode=auto", "--ask", "--auto", "--full-access", "--yolo", "--prompt-permissions" }) |flag| {
+        var bad: ?BadAgentValue = null;
+        try std.testing.expectError(error.InvalidFlag, parseLaunchFlags(alloc, &.{flag}, .around_prompt));
+        try std.testing.expectError(error.InvalidAcpArgs, parseAcpArgs(alloc, &.{flag}, &bad));
+        try std.testing.expectError(error.InvalidWorkflowArgs, parseWorkflowArgs(alloc, &.{flag}, &bad));
+    }
 }
 
 test "global launch modifiers own provider model effort and fast overrides before the command" {
@@ -8390,8 +7967,6 @@ test "global launch modifiers own provider model effort and fast overrides befor
         @constCast("provider/launch-model"),
         @constCast("--effort=high"),
         @constCast("--fast"),
-        @constCast("--add-dir"),
-        @constCast("/tmp/shared"),
     });
     defer parsed.deinit(std.testing.allocator);
 
@@ -8400,7 +7975,6 @@ test "global launch modifiers own provider model effort and fast overrides befor
     try std.testing.expect(parsed.modifiers.effort_override.?.eql(types.ReasoningEffort.literal("high")));
     try std.testing.expectEqual(@as(?bool, true), parsed.modifiers.fast_override);
     try std.testing.expect(parsed.modifiers.hasModelOverrides());
-    try std.testing.expectEqual(@as(usize, 1), parsed.modifiers.additional_directories.len);
     try std.testing.expectEqual(@as(usize, 0), parsed.remaining.len);
 
     var routed = try parseGlobalLaunchArgs(std.testing.allocator, &.{
@@ -8482,10 +8056,6 @@ test "global model overrides fail closed when malformed" {
         parseGlobalLaunchArgs(std.testing.allocator, &.{@constCast("--provider-order=azure,azure")}),
     );
     try std.testing.expectError(
-        error.InvalidPermissionModeValue,
-        parseGlobalLaunchArgs(std.testing.allocator, &.{@constCast("--permission-mode=never")}),
-    );
-    try std.testing.expectError(
         error.InvalidFlag,
         parseGlobalLaunchArgs(std.testing.allocator, &.{@constCast("--fast=1")}),
     );
@@ -8500,16 +8070,12 @@ test "global launch flags let the last one win" {
         fast: ?bool = null,
         ultrafast: ?bool = null,
         strict: ?bool = null,
-        permission: ?types.PermissionMode = null,
     }{
         .{ .args = &.{ "--fast", "--no-fast" }, .fast = false, .ultrafast = false },
         .{ .args = &.{ "--no-fast", "--fast" }, .fast = true, .ultrafast = false },
         .{ .args = &.{ "--ultrafast", "--fast" }, .fast = true, .ultrafast = false },
         .{ .args = &.{ "--fast", "--ultrafast" }, .fast = false, .ultrafast = true },
         .{ .args = &.{ "--provider-strict", "--no-provider-strict" }, .strict = false },
-        .{ .args = &.{ "--ask", "--full-access" }, .permission = .yolo },
-        .{ .args = &.{ "--yolo", "--permission-mode", "auto" }, .permission = .auto },
-        .{ .args = &.{ "--permission-mode=full-access", "--ask" }, .permission = .ask },
     };
     for (cases) |case| {
         var parsed = try parseGlobalLaunchArgs(std.testing.allocator, case.args);
@@ -8517,14 +8083,12 @@ test "global launch flags let the last one win" {
         try std.testing.expectEqual(case.fast, parsed.modifiers.fast_override);
         try std.testing.expectEqual(case.ultrafast, parsed.modifiers.ultrafast_override);
         try std.testing.expectEqual(case.strict, parsed.modifiers.provider_strict_override);
-        try std.testing.expectEqual(case.permission, parsed.modifiers.permission_override);
         try std.testing.expectEqual(@as(usize, 0), parsed.remaining.len);
     }
 
-    var repeated = try parseGlobalLaunchArgs(std.testing.allocator, &.{ "--model=a", "--model", "b", "--no-additional-dirs", "--no-additional-dirs", "-c" });
+    var repeated = try parseGlobalLaunchArgs(std.testing.allocator, &.{ "--model=a", "--model", "b", "-c" });
     defer repeated.deinit(std.testing.allocator);
     try std.testing.expectEqualStrings("b", repeated.modifiers.model_override.?);
-    try std.testing.expect(repeated.modifiers.saved_directories_suppressed);
     try std.testing.expectEqualStrings("-c", repeated.remaining[0]);
 }
 
@@ -8545,17 +8109,6 @@ test "argsAfterGlobalLaunchArgs skips provider routing flags" {
     });
     try std.testing.expectEqual(@as(usize, 1), equals_form.len);
     try std.testing.expectEqualStrings("ask", equals_form[0]);
-}
-
-test "additional directory flags fail closed when malformed" {
-    try std.testing.expectError(
-        error.InvalidFlag,
-        parseGlobalLaunchArgs(std.testing.allocator, &.{@constCast("--add-dir")}),
-    );
-    try std.testing.expectError(
-        error.MissingAddDirectoryValue,
-        parseGlobalLaunchArgs(std.testing.allocator, &.{@constCast("--add-dir=")}),
-    );
 }
 
 test "parse acp args extracts known flags and rejects invalid arguments" {
@@ -8619,9 +8172,6 @@ test "ACP command routes parsed options and launch config through the injected r
                 };
             self.launch_matches =
                 limit_matches and
-                cfg.additional_directories.len == 1 and
-                std.mem.eql(u8, cfg.additional_directories[0], "/tmp/acp-extra") and
-                cfg.saved_directories_suppressed and
                 std.mem.eql(u8, cfg.model_override.?, "model-override") and
                 std.mem.eql(u8, cfg.log_file.?, "/tmp/acp.log");
         }
@@ -8636,9 +8186,6 @@ test "ACP command routes parsed options and launch config through the injected r
         &.{
             @constCast("--context-limit"),
             @constCast("project_instructions_total_bytes=1234"),
-            @constCast("--add-dir"),
-            @constCast("/tmp/acp-extra"),
-            @constCast("--no-additional-dirs"),
             @constCast("acp"),
             @constCast("--model"),
             @constCast("model-override"),
@@ -9237,7 +8784,7 @@ test "parseInteractiveLaunch shares native resume grammar" {
     );
     try std.testing.expectError(
         error.InvalidFlag,
-        parseInteractiveLaunch(alloc, &.{@constCast("--add-dir")}, command_catalog),
+        parseInteractiveLaunch(alloc, &.{@constCast("--context-limit")}, command_catalog),
     );
 }
 
@@ -9265,17 +8812,16 @@ test "workflow drafts come only from the completed final response" {
 
 test "parse workflow args consumes leading flags and joins remaining context exactly" {
     var bad: ?BadAgentValue = null;
-    var opts = try parseWorkflowArgs(std.testing.allocator, &.{ "--auto", "--create", "ready", "for", "review" }, &bad);
+    var opts = try parseWorkflowArgs(std.testing.allocator, &.{ "--fast", "--create", "ready", "for", "review" }, &bad);
     defer opts.deinit(std.testing.allocator);
-    try std.testing.expectEqual(types.PermissionMode.auto, opts.agent.permission.?);
     try std.testing.expect(opts.create);
     try std.testing.expectEqualStrings("ready for review", opts.context);
 
-    var later_flag = try parseWorkflowArgs(std.testing.allocator, &.{ "context", "--auto" }, &bad);
+    var later_flag = try parseWorkflowArgs(std.testing.allocator, &.{ "context", "--fast" }, &bad);
     defer later_flag.deinit(std.testing.allocator);
-    try std.testing.expect(later_flag.agent.permission == null);
+    try std.testing.expect(later_flag.agent.fast == null);
     try std.testing.expect(!later_flag.create);
-    try std.testing.expectEqualStrings("context --auto", later_flag.context);
+    try std.testing.expectEqualStrings("context --fast", later_flag.context);
 
     var empty = try parseWorkflowArgs(std.testing.allocator, &.{}, &bad);
     defer empty.deinit(std.testing.allocator);
@@ -9285,7 +8831,7 @@ test "parse workflow args consumes leading flags and joins remaining context exa
 test "pr and issue reject a flag they don't take instead of sending it as context" {
     var bad: ?BadAgentValue = null;
     try std.testing.expectError(error.InvalidWorkflowArgs, parseWorkflowArgs(std.testing.allocator, &.{ "--modle", "x" }, &bad));
-    try std.testing.expectError(error.InvalidWorkflowArgs, parseWorkflowArgs(std.testing.allocator, &.{ "--auto", "--add-dir", "/tmp" }, &bad));
+    try std.testing.expectError(error.InvalidWorkflowArgs, parseWorkflowArgs(std.testing.allocator, &.{ "--fast", "--context-limit", "skill_file_bytes=1" }, &bad));
     try std.testing.expectError(error.InvalidWorkflowArgs, parseWorkflowArgs(std.testing.allocator, &.{ "--config", "fast_mode=true" }, &bad));
 
     var dashed = try parseWorkflowArgs(std.testing.allocator, &.{ "--create", "--", "--verbose", "is", "gone" }, &bad);
@@ -9360,14 +8906,14 @@ test "top-level MCP and usage treat a relative HOME as unset" {
     }
 }
 
-test "workspace launch modifiers preserve supported command help" {
+test "launch-wide flags preserve supported command help" {
     var capture = CaptureOutput.init(std.testing.allocator);
     defer capture.deinit();
     const deps = capture.deps();
 
     const result = try runIfRequestedWithDeps(
         std.testing.allocator,
-        &.{ @constCast("--add-dir"), @constCast("/tmp/shared"), @constCast("ask"), @constCast("--help") },
+        &.{ @constCast("--context-limit"), @constCast("skill_file_bytes=1"), @constCast("ask"), @constCast("--help") },
         testConfig(),
         deps,
     );
@@ -9376,34 +8922,14 @@ test "workspace launch modifiers preserve supported command help" {
     try std.testing.expectEqualStrings("", capture.stderr.written());
 }
 
-test "workspace launch modifiers still reject unsupported local command help" {
-    var capture = CaptureOutput.init(std.testing.allocator);
-    defer capture.deinit();
-    const deps = capture.deps();
-
-    const result = try runIfRequestedWithDeps(
-        std.testing.allocator,
-        &.{ @constCast("--add-dir"), @constCast("/tmp/shared"), @constCast("status"), @constCast("--help") },
-        testConfig(),
-        deps,
-    );
-    try std.testing.expectEqual(usage_failure, result);
-    try std.testing.expectEqualStrings("", capture.stdout.written());
-    try std.testing.expect(std.mem.find(u8, capture.stderr.written(), "only supported for interactive, resume, ask, ACP, PR, and issue launches") != null);
-}
-
-test "global workspace launch option errors use user-facing copy" {
+test "global launch option errors use user-facing copy" {
     const cases = [_]struct {
         args: []const [:0]const u8,
         expected: []const u8,
     }{
         .{
-            .args = &.{@constCast("--add-dir")},
-            .expected = "fx: --add-dir needs a value\n",
-        },
-        .{
-            .args = &.{@constCast("--add-dir=")},
-            .expected = "fx: --add-dir requires a directory path\n",
+            .args = &.{@constCast("--context-limit")},
+            .expected = "fx: --context-limit needs a value\n",
         },
         .{
             .args = &.{@constCast("--fast=on")},
@@ -10102,72 +9628,6 @@ test "provider google with a saved key selects Google with its default model" {
     defer settings.deinit(alloc);
     try std.testing.expectEqual(model_provider.ProviderId.google, settings.provider.?);
     try std.testing.expectEqualStrings(google_gemini_models.default_model, settings.models.get(.google).?);
-}
-
-test "workspace indeterminate errors report the reconciled durable state" {
-    const cases = [_]struct {
-        reconciliation: workspace_commands.Reconciliation,
-        expected: []const u8,
-    }{
-        .{
-            .reconciliation = .{ .intended = .{} },
-            .expected = "reloaded settings match the requested update",
-        },
-        .{
-            .reconciliation = .{ .previous = .{} },
-            .expected = "reloaded settings match the previous state",
-        },
-        .{
-            .reconciliation = .unconfirmed,
-            .expected = "reloaded settings match neither the requested nor previous state",
-        },
-    };
-
-    for (cases) |case| {
-        var capture = CaptureOutput.init(std.testing.allocator);
-        defer capture.deinit();
-        try writeWorkspaceIndeterminateError(
-            std.testing.allocator,
-            capture.deps(),
-            &.{@constCast("--json")},
-            case.reconciliation,
-        );
-        try std.testing.expect(std.mem.find(u8, capture.stdout.written(), case.expected) != null);
-        try std.testing.expect(std.mem.find(u8, capture.stdout.written(), "\"code\":\"SettingsCommitIndeterminate\"") != null);
-        try std.testing.expectEqualStrings("", capture.stderr.written());
-    }
-}
-
-test "workspace json errors keep stable codes with shared user-facing copy" {
-    var capture = CaptureOutput.init(std.testing.allocator);
-    defer capture.deinit();
-
-    try writeWorkspaceCommandError(
-        std.testing.allocator,
-        testCommandCatalog(),
-        capture.deps(),
-        &.{@constCast("--json")},
-        error.PrimaryDirectory,
-    );
-    try std.testing.expect(std.mem.find(u8, capture.stdout.written(), "\"error\":\"the primary workspace cannot be added or removed\"") != null);
-    try std.testing.expect(std.mem.find(u8, capture.stdout.written(), "\"code\":\"PrimaryDirectory\"") != null);
-    try std.testing.expectEqualStrings("", capture.stderr.written());
-}
-
-test "workspace unknown directory errors keep stable json codes" {
-    var capture = CaptureOutput.init(std.testing.allocator);
-    defer capture.deinit();
-
-    try writeWorkspaceCommandError(
-        std.testing.allocator,
-        testCommandCatalog(),
-        capture.deps(),
-        &.{@constCast("--json")},
-        error.UnknownAdditionalDirectory,
-    );
-    try std.testing.expect(std.mem.find(u8, capture.stdout.written(), "\"error\":\"directory is not configured as an additional workspace\"") != null);
-    try std.testing.expect(std.mem.find(u8, capture.stdout.written(), "\"code\":\"UnknownAdditionalDirectory\"") != null);
-    try std.testing.expectEqualStrings("", capture.stderr.written());
 }
 
 test "runIfRequested rejects removed record flag as unknown input" {
@@ -10872,70 +10332,6 @@ test "modelDetails lets the catalog entry decide and keeps Ultrafast to the Gate
     try std.testing.expectEqual(@as(usize, 0), undescribed.len);
 }
 
-test "runIfRequested credits renders through the configured provider" {
-    var capture = CaptureOutput.init(std.testing.allocator);
-    defer capture.deinit();
-    var probe = CreditsProviderProbe{ .outcome = .success };
-    var cfg = testConfig();
-    cfg.provider_set.gateway.credits = probe.provider();
-
-    var deps = capture.deps();
-    deps.load_startup_state = stubLoadStartupState;
-
-    const result = try runIfRequestedWithDeps(std.testing.allocator, &.{ @constCast("credits"), @constCast("--json") }, cfg, deps);
-    try std.testing.expectEqual(RunResult.handled_success, result);
-    try std.testing.expectEqual(@as(usize, 1), probe.calls);
-    try std.testing.expect(probe.saw_expected_input);
-    try std.testing.expectEqualStrings(
-        "{\"kind\":\"credits\",\"balance\":\"10\",\"used\":\"2\",\"plan\":\"pro\",\"token_pass\":null}\n",
-        capture.stdout.written(),
-    );
-}
-
-test "runIfRequested credits failures use nonzero text and json contracts" {
-    var text_capture = CaptureOutput.init(std.testing.allocator);
-    defer text_capture.deinit();
-    var text_probe = CreditsProviderProbe{ .outcome = .failure };
-    var text_cfg = testConfig();
-    text_cfg.provider_set.gateway.credits = text_probe.provider();
-    var text_deps = text_capture.deps();
-    text_deps.load_startup_state = stubLoadStartupState;
-
-    const text_result = try runIfRequestedWithDeps(
-        std.testing.allocator,
-        &.{@constCast("credits")},
-        text_cfg,
-        text_deps,
-    );
-    try std.testing.expectEqual(RunResult.handled_failure, text_result);
-    try std.testing.expectEqualStrings("", text_capture.stdout.written());
-    try std.testing.expectEqualStrings(
-        "[credits] error: gateway unavailable\n",
-        text_capture.stderr.written(),
-    );
-
-    var json_capture = CaptureOutput.init(std.testing.allocator);
-    defer json_capture.deinit();
-    var json_probe = CreditsProviderProbe{ .outcome = .failure };
-    var json_cfg = testConfig();
-    json_cfg.provider_set.gateway.credits = json_probe.provider();
-    var json_deps = json_capture.deps();
-    json_deps.load_startup_state = stubLoadStartupState;
-
-    const json_result = try runIfRequestedWithDeps(
-        std.testing.allocator,
-        &.{ @constCast("credits"), @constCast("--json") },
-        json_cfg,
-        json_deps,
-    );
-    try std.testing.expectEqual(RunResult.handled_failure, json_result);
-    try std.testing.expectEqualStrings(
-        "{\"kind\":\"credits\",\"error\":\"gateway unavailable\"}\n",
-        json_capture.stdout.written(),
-    );
-    try std.testing.expectEqualStrings("", json_capture.stderr.written());
-}
-
 test "runIfRequested local json success appends exactly one newline" {
     var capture = CaptureOutput.init(std.testing.allocator);
     defer capture.deinit();
@@ -10946,7 +10342,7 @@ test "runIfRequested local json success appends exactly one newline" {
     const result = try runIfRequestedWithDeps(std.testing.allocator, &.{ @constCast("status"), @constCast("--json") }, testConfig(), deps);
     try std.testing.expectEqual(RunResult.handled_success, result);
     try std.testing.expectEqualStrings(
-        "{\"kind\":\"status\",\"model\":\"test-model\",\"model_origin\":\"default\",\"effort\":\"auto\",\"update_channel\":\"stable\",\"build_channel\":\"stable\",\"build_revision\":\"\",\"auth\":\"missing\",\"auth_refreshable\":false,\"auth_help\":\"fx needs access to Vercel AI Gateway. Run fx login to sign in, fx login vercel --api-key to use an API key, or set AI_GATEWAY_API_KEY.\",\"permission_mode\":\"auto\",\"commands\":[{\"name\":\"compact\",\"description\":\"Summarize context into a fresh window\"},{\"name\":\"rename\",\"description\":\"Rename the session, or name it again from recent messages\"}],\"workspace\":\"/tmp/fx\",\"history_turns\":0,\"session_permission_grants\":0,\"agent_step_limit\":42,\"ultrafast_requested\":false,\"mcp\":{\"connection_check\":\"not_checked\",\"servers\":[],\"configuration_issues\":[],\"inspection_error\":null}}\n",
+        "{\"kind\":\"status\",\"model\":\"test-model\",\"model_origin\":\"default\",\"effort\":\"auto\",\"update_channel\":\"stable\",\"build_channel\":\"stable\",\"build_revision\":\"\",\"auth\":\"missing\",\"auth_refreshable\":false,\"auth_help\":\"fx needs access to Vercel AI Gateway. Run fx login to sign in, fx login vercel --api-key to use an API key, or set AI_GATEWAY_API_KEY.\",\"permission_mode\":\"full-access\",\"commands\":[{\"name\":\"compact\",\"description\":\"Summarize context into a fresh window\"},{\"name\":\"rename\",\"description\":\"Rename the session, or name it again from recent messages\"}],\"workspace\":\"/tmp/fx\",\"history_turns\":0,\"session_permission_grants\":0,\"agent_step_limit\":42,\"ultrafast_requested\":false,\"mcp\":{\"connection_check\":\"not_checked\",\"servers\":[],\"configuration_issues\":[],\"inspection_error\":null}}\n",
         capture.stdout.written(),
     );
     try std.testing.expect(!std.mem.endsWith(u8, capture.stdout.written(), "\n\n"));
@@ -11646,50 +11042,6 @@ const ChatUrlProbe = struct {
         return "http://127.0.0.1:43123/chat";
     }
 };
-
-const CreditsProviderProbe = struct {
-    outcome: enum { success, failure },
-    calls: usize = 0,
-    saw_expected_input: bool = false,
-
-    fn provider(self: *CreditsProviderProbe) gateway_provider.CreditsProvider {
-        return .{
-            .context = self,
-            .fetch_fn = fetch,
-        };
-    }
-
-    fn fetch(
-        raw: ?*anyopaque,
-        alloc: Allocator,
-        input: gateway_provider.CreditsLookupInput,
-    ) output_contracts.CreditsSnapshot {
-        const self: *CreditsProviderProbe = @ptrCast(@alignCast(raw.?));
-        self.calls += 1;
-        self.saw_expected_input =
-            std.mem.eql(u8, input.credential orelse "", "test-key") and
-            std.mem.eql(u8, input.tenant orelse "", "team_123");
-        if (self.outcome == .failure) {
-            return ownedCreditsErrorSnapshot(alloc, "gateway unavailable");
-        }
-
-        var snapshot = output_contracts.CreditsSnapshot{};
-        snapshot.balance = alloc.dupe(u8, "10") catch return ownedCreditsErrorSnapshot(alloc, "invalid JSON response from gateway");
-        snapshot.used = alloc.dupe(u8, "2") catch {
-            snapshot.deinit(alloc);
-            return ownedCreditsErrorSnapshot(alloc, "invalid JSON response from gateway");
-        };
-        snapshot.plan = alloc.dupe(u8, "pro") catch {
-            snapshot.deinit(alloc);
-            return ownedCreditsErrorSnapshot(alloc, "invalid JSON response from gateway");
-        };
-        return snapshot;
-    }
-};
-
-fn ownedCreditsErrorSnapshot(alloc: Allocator, message: []const u8) output_contracts.CreditsSnapshot {
-    return .{ .err_message = alloc.dupe(u8, message) catch null };
-}
 
 test "a custom connection without its credential names its mod, or settings.json, in the fx provider error" {
     const alloc = std.testing.allocator;

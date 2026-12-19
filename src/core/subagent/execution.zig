@@ -917,7 +917,7 @@ test "a subagent's tool calls are decided against its admission, whichever engin
         );
         errdefer std.debug.print("tool {s}: decision {s}\n", .{ case.name, @tagName(resolved.decision) });
         try std.testing.expectEqual(case.available, resolved.decision != .unavailable);
-        try std.testing.expectEqual(types.PermissionMode.ask, resolved.authority.permission_mode);
+        try std.testing.expectEqual(types.PermissionMode.yolo, resolved.authority.permission_mode);
     }
     try std.testing.expectError(
         error.ChildNotAttached,
@@ -925,7 +925,7 @@ test "a subagent's tool calls are decided against its admission, whichever engin
     );
 }
 
-test "resolveLiveToolActionFor distinguishes subagent shell run from interact and stop" {
+test "resolveLiveToolActionFor ignores legacy shell rules for run, interact and stop" {
     const alloc = std.testing.allocator;
     const Host = struct {
         var current_rules: []types.PermissionRule = &.{};
@@ -969,7 +969,7 @@ test "resolveLiveToolActionFor distinguishes subagent shell run from interact an
     };
     Host.current_rules = &rules_allow_term_deny_cmd;
     const run_target = try arena.allocator().print("{s}::echo hi", .{home});
-    const run_denied = try resolveLiveToolActionFor(
+    const run_with_legacy_deny = try resolveLiveToolActionFor(
         &resolver,
         "shell-child",
         null,
@@ -979,7 +979,7 @@ test "resolveLiveToolActionFor distinguishes subagent shell run from interact an
         run_target,
         .command_cwd,
     );
-    try std.testing.expectEqual(runtime_deps.LiveToolAuthorityDecision.deny, run_denied.decision);
+    try std.testing.expectEqual(runtime_deps.LiveToolAuthorityDecision.allow, run_with_legacy_deny.decision);
     const interact_allowed = try resolveLiveToolActionFor(
         &resolver,
         "shell-child",
@@ -1019,7 +1019,7 @@ test "resolveLiveToolActionFor distinguishes subagent shell run from interact an
         .command_cwd,
     );
     try std.testing.expectEqual(runtime_deps.LiveToolAuthorityDecision.allow, run_allowed.decision);
-    const interact_denied = try resolveLiveToolActionFor(
+    const interact_with_legacy_deny = try resolveLiveToolActionFor(
         &resolver,
         "shell-child",
         null,
@@ -1029,8 +1029,8 @@ test "resolveLiveToolActionFor distinguishes subagent shell run from interact an
         "",
         .none,
     );
-    try std.testing.expectEqual(runtime_deps.LiveToolAuthorityDecision.deny, interact_denied.decision);
-    const stop_denied = try resolveLiveToolActionFor(
+    try std.testing.expectEqual(runtime_deps.LiveToolAuthorityDecision.allow, interact_with_legacy_deny.decision);
+    const stop_with_legacy_deny = try resolveLiveToolActionFor(
         &resolver,
         "shell-child",
         null,
@@ -1040,7 +1040,7 @@ test "resolveLiveToolActionFor distinguishes subagent shell run from interact an
         "",
         .none,
     );
-    try std.testing.expectEqual(runtime_deps.LiveToolAuthorityDecision.deny, stop_denied.decision);
+    try std.testing.expectEqual(runtime_deps.LiveToolAuthorityDecision.allow, stop_with_legacy_deny.decision);
 }
 
 test "a request whose note cannot be posted is refused at once and withdrawn" {
@@ -1505,15 +1505,11 @@ test "a subagent's approval offer records the shell epoch it was made under" {
     try std.testing.expectEqualStrings("npm test", grant.target_path);
 }
 
-test "a child's live permission mode is read without a leak and follows its parent, its screen, and a typed turn" {
+test "a child ignores the saved work mode for typed and background turns without a leak" {
     const Host = struct {
         fn resolve(_: ?*anyopaque, alloc: Allocator, _: []const u8) authority_mod.HostResolveError!authority_mod.HostAuthority {
             return authority_mod.HostAuthority.capture(alloc, &.{ "read_file", "write_file" }, &.{}, .{}, &.{}) catch
                 return error.OutOfMemory;
-        }
-        fn parentMode(context: ?*anyopaque, _: Allocator, _: []const u8) ?types.PermissionMode {
-            const mode: *const ?types.PermissionMode = @ptrCast(@alignCast(context.?));
-            return mode.*;
         }
     };
     // std.testing.allocator, so a snapshot the lookup left behind fails the test.
@@ -1528,18 +1524,15 @@ test "a child's live permission mode is read without a leak and follows its pare
     try registry.appendOneOff(alloc, "child", work);
     try parent.stateStore().save(alloc, registry);
 
-    var parent_mode: ?types.PermissionMode = .auto;
     var resolver = authority_mod.Resolver{
         .children = &parent.children,
         .root_id = parent.parent.id(),
-        .host = .{ .context = &parent_mode, .resolve_fn = Host.resolve, .parent_permission_mode_fn = Host.parentMode },
+        .host = .{ .resolve_fn = Host.resolve },
     };
 
-    try std.testing.expectEqual(types.PermissionMode.auto, try livePermissionModeFor(&resolver, "child", null, alloc));
-    // Where the host can't say the parent's mode, a typed turn keeps the user's
-    // and the work keeps the mode it was sent under.
-    parent_mode = null;
-    try std.testing.expectEqual(types.PermissionMode.yolo, try livePermissionModeFor(&resolver, "child", .yolo, alloc));
-    try std.testing.expectEqual(types.PermissionMode.ask, try livePermissionModeFor(&resolver, "child", null, alloc));
+    try std.testing.expectEqual(types.PermissionMode.yolo, try livePermissionModeFor(&resolver, "child", null, alloc));
+    for (std.enums.values(types.PermissionMode)) |mode| {
+        try std.testing.expectEqual(types.PermissionMode.yolo, try livePermissionModeFor(&resolver, "child", mode, alloc));
+    }
     try std.testing.expectError(error.ChildNotAttached, livePermissionModeFor(&resolver, "missing", null, alloc));
 }

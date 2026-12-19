@@ -41,7 +41,7 @@ pub const Seed = struct {
     effort_process_override: ?types.ReasoningEffort = null,
     fast_process_override: ?bool = null,
     provider_process_override: ?model_provider.ProviderId = null,
-    permission_mode: types.PermissionMode = .ask,
+    permission_mode: types.PermissionMode = types.PermissionMode.runtime,
     /// The first instance's turn settings, a copy that owns its lists.
     turn_settings: worker_runtime.AgentTurnSettings = .{},
     agent_effort: types.ReasoningEffort = .auto,
@@ -296,7 +296,7 @@ pub fn Runtime(comptime App: type) type {
             try SessionRuntime.resumeSessionById(app, agent, resumed.opening.session_id);
         }
 
-        fn launchWith(app: *App, profile_name: ?[]const u8, opening: ?Opening, starter: Starter) !*ChildAgent {
+        fn launchWith(app: *App, profile_name: ?[]const u8, opening: ?Opening, _: Starter) !*ChildAgent {
             const seed = &app.instances.seed;
             if (!seed.captured) return error.HostNotStarted;
             const child = try AgentsRuntime.addInstance(app);
@@ -348,7 +348,7 @@ pub fn Runtime(comptime App: type) type {
                 const own = (if (name != null) agent.profile.profile.effort else null) orelse seed.effort;
                 agent.worker.syncQueuedPromptLaunchEffort(launch_effort, own);
             } else agent.worker.syncQueuedPromptEffort(agent.effort);
-            agent.permission_mode = app.instanceProfileMode(agent, seed.permission_mode, starter);
+            agent.permission_mode = seed.permission_mode;
             if (fork_source) |source| app_permission_runtime.Runtime(App).carryForkMode(app, source, agent);
             try SessionRuntime.initializePersistence(app, agent, opening != null);
             if (opening) |value| {

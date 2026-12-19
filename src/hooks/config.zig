@@ -8,7 +8,7 @@ const match = @import("match.zig");
 const limits = @import("limits.zig");
 
 /// Where a hook comes from. Later layers run after earlier ones.
-pub const Layer = enum { profile, workspace, project };
+pub const Layer = enum { profile, project };
 
 /// The profile key that once made fx read hooks from Claude Code settings files. fx reads hooks only from its own
 /// files now (`RULES.md` R4.10), so a file that still sets it is told why its Claude Code hooks stopped.
@@ -64,8 +64,6 @@ pub const File = struct {
 
 pub const ParseOptions = struct {
     layer: Layer,
-    /// For the profile file: also read `workspaces["<workspace_root>"].hooks`.
-    workspace_root: ?[]const u8 = null,
 };
 
 /// Parses `bytes`. The caller owns the result. Only running out of memory is an error;
@@ -240,9 +238,6 @@ const Builder = struct {
         if (root.object.get("hooks")) |hooks_value| {
             try self.readEvents(hooks_value, self.options.layer, "hooks");
         }
-        if (root.object.get("workspaces")) |workspaces_value| {
-            try self.readWorkspaces(workspaces_value);
-        }
         if (root.object.get(removed_claude_settings_key) != null) {
             try self.report(removed_claude_settings_key, removed_claude_settings_message);
         }
@@ -250,37 +245,6 @@ const Builder = struct {
             if (std.mem.eql(u8, key, "hooks") or std.mem.eql(u8, key, "workspaces") or
                 std.mem.eql(u8, key, removed_claude_settings_key) or std.mem.eql(u8, key, "$schema")) continue;
             try self.reportParts(key, "unknown key \"", key, "\"");
-        }
-    }
-
-    fn readWorkspaces(self: *Builder, value: std.json.Value) std.mem.Allocator.Error!void {
-        if (self.options.layer != .profile) {
-            try self.report("workspaces", "workspaces is read only from the profile hook file");
-            return;
-        }
-        if (value != .object) {
-            try self.report("workspaces", "workspaces must be an object");
-            return;
-        }
-        const root = self.options.workspace_root orelse return;
-        const entry = value.object.get(root) orelse return;
-        if (entry != .object) {
-            try self.report("workspaces", "a workspace must be an object");
-            return;
-        }
-
-        const prefix = try self.concat3("workspaces[\"", root, "\"].hooks");
-        defer self.alloc.free(prefix);
-        if (entry.object.get("hooks")) |hooks_value| {
-            try self.readEvents(hooks_value, .workspace, prefix);
-        }
-        for (entry.object.keys()) |key| {
-            if (std.mem.eql(u8, key, "hooks")) continue;
-            const where = try self.concat3("workspaces[\"", root, "\"]");
-            defer self.alloc.free(where);
-            const key_path = try self.concat3(where, ".", key);
-            defer self.alloc.free(key_path);
-            try self.reportParts(key_path, "unknown key \"", key, "\"");
         }
     }
 
@@ -963,40 +927,29 @@ test "unknown keys are reported" {
     try std.testing.expectEqualStrings("unknown key \"foo\"", file.diagnostics[0].message);
 }
 
-test "the profile file reads the workspace hooks for its root" {
+test "profile hooks ignore legacy workspace entries" {
     const alloc = std.testing.allocator;
     const text =
         \\{"workspaces":{"/Users/example/proj":{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"a"}]}]}},"/Users/example/other":{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"b"}]}]}}},"hooks":{"PreToolUse":[{"hooks":[{"type":"command","command":"top"}]}]}}
     ;
 
-    {
-        var file = try parse(alloc, text, .{ .layer = .profile, .workspace_root = "/Users/example/proj" });
-        defer file.deinit(alloc);
-        try std.testing.expectEqual(@as(usize, 2), file.hooks.len);
-        try std.testing.expectEqual(@as(usize, 0), file.diagnostics.len);
-        try std.testing.expectEqual(event.EventName.pre_tool_use, file.hooks[0].event);
-        try std.testing.expectEqual(Layer.profile, file.hooks[0].layer);
-        try std.testing.expectEqual(event.EventName.stop, file.hooks[1].event);
-        try std.testing.expectEqual(Layer.workspace, file.hooks[1].layer);
-        try std.testing.expectEqualStrings("a", file.hooks[1].command.shell);
-        try std.testing.expect(std.mem.startsWith(u8, file.hooks[1].where, "workspaces[\"/Users/example/proj\"].hooks"));
-    }
-    {
-        var file = try parse(alloc, text, .{ .layer = .profile });
-        defer file.deinit(alloc);
-        try std.testing.expectEqual(@as(usize, 1), file.hooks.len);
-    }
+    var file = try parse(alloc, text, .{ .layer = .profile });
+    defer file.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 1), file.hooks.len);
+    try std.testing.expectEqual(@as(usize, 0), file.diagnostics.len);
+    try std.testing.expectEqual(event.EventName.pre_tool_use, file.hooks[0].event);
+    try std.testing.expectEqual(Layer.profile, file.hooks[0].layer);
+    try std.testing.expectEqualStrings("top", file.hooks[0].command.shell);
 }
 
-test "workspaces is read only from the profile file" {
+test "project hooks ignore legacy workspace entries" {
     const alloc = std.testing.allocator;
     const text = "{\"workspaces\":{\"/Users/example/proj\":{\"hooks\":{}}}}";
-    var file = try parse(alloc, text, .{ .layer = .project, .workspace_root = "/Users/example/proj" });
+    var file = try parse(alloc, text, .{ .layer = .project });
     defer file.deinit(alloc);
 
     try std.testing.expectEqual(@as(usize, 0), file.hooks.len);
-    try std.testing.expectEqual(@as(usize, 1), file.diagnostics.len);
-    try std.testing.expectEqualStrings("workspaces is read only from the profile hook file", file.diagnostics[0].message);
+    try std.testing.expectEqual(@as(usize, 0), file.diagnostics.len);
 }
 
 test "hook ids come from the hash or from the file" {

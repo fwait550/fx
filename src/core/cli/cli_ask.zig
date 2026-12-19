@@ -337,8 +337,6 @@ pub const Config = struct {
     load_mcp_host: ?mcp_host.LoadFn = null,
     context_limit_overrides: []const config_runtime.context_limits.Override = &.{},
     tool_placement_overrides: []const config_runtime.tool_placement.Override = &.{},
-    additional_directories: []const []const u8 = &.{},
-    saved_directories_suppressed: bool = false,
 };
 
 fn runAskChild(
@@ -547,7 +545,7 @@ const ResumeTarget = session_store.ResumeTarget;
 const AskOptions = struct {
     prompt: []u8,
     resume_target: ?ResumeTarget = null,
-    /// `--model`, `--effort`, the permission mode, and the rest of the
+    /// `--model`, `--effort`, and the rest of the
     /// agent-run flags.
     agent: agent_run_flags.Overrides = .{},
     image_paths: std.ArrayList([]u8) = .empty,
@@ -555,7 +553,6 @@ const AskOptions = struct {
     system_prompt_override: ?[]u8 = null,
     json_output: bool = false,
     stream_events: bool = false,
-    prompt_permissions: bool = false,
     timeout_ms: ?usize = null,
     quiet: bool = false,
     no_save: bool = false,
@@ -731,7 +728,6 @@ const LoadSkillsFn = *const fn (
     skill_contract.RootPolicy,
 ) skill_loading.LoadSkillsError!skill_loading.LoadedSkills;
 const ProcessQueuedPromptFn = *const fn (*agent_runtime.Agent, *const agent_runtime.AgentRuntimeDeps, ?agent_runtime.SemanticPresentationSink, agent_runtime.LifecycleContext, agent_runtime.Config, worker_runtime.QueuedPrompt) anyerror!void;
-const PersistYoloAcknowledgmentFn = *const fn (Allocator) config_runtime.CommitAttempt;
 
 const RunDeps = struct {
     stdin_ctx: ?*anyopaque = null,
@@ -755,7 +751,6 @@ const RunDeps = struct {
     tool_set: tool_set_contract.ToolSet,
     load_mcp_host: ?mcp_host.LoadFn = null,
     process_queued_prompt: ProcessQueuedPromptFn = processQueuedPromptDefault,
-    persist_yolo_acknowledgment: PersistYoloAcknowledgmentFn = persistYoloAcknowledgmentDefault,
     install_headless_interrupt: bool = false,
     stdin_source: StdinSource = .real,
 };
@@ -783,12 +778,10 @@ const OutputMode = enum {
 
 const RunOptions = struct {
     output_mode: OutputMode,
-    prompt_permissions: bool = false,
     images: []const ImageAttachment = &.{},
     command_timeout_ms: ?usize = null,
     save_session: bool = true,
     resume_target: ?ResumeTarget = null,
-    color_enabled: bool = true,
     provider_override: ?model_provider.ProviderId = null,
     model_override: ?[]const u8 = null,
     /// `--config key=value` values, applied as the top settings layer.
@@ -921,7 +914,7 @@ const AskContext = struct {
     /// Owned name of the model that answered in place of the requested one,
     /// from the latest model call that had one.
     served_model: ?[]u8 = null,
-    permission_mode: PermissionMode = .ask,
+    permission_mode: PermissionMode = PermissionMode.runtime,
     permission_rules: types.PermissionRuleSet = .{},
     mode_id: []const u8,
     auto_classifier: permission_auto_classifier.Classifier =
@@ -982,7 +975,6 @@ const AskContext = struct {
     turn_failure_told: bool = false,
     auth_failure: ?auth_runtime.FailureSnapshot = null,
     output_mode: OutputMode = .raw,
-    prompt_permissions: bool = false,
     presenter: ?*ask_presentation.Runtime = null,
     pending_tool_progress: std.ArrayList(PendingToolProgress) = .empty,
     deferred_tool_progress: std.ArrayList([]u8) = .empty,
@@ -1069,7 +1061,7 @@ const AskContext = struct {
             .workspace_root = workspace_root,
             .model = cfg.default_model,
             .seed_model = cfg.default_model,
-            .mode_id = cfg.mode_registry.default_mode_id,
+            .mode_id = cfg.mode_registry.startingModeId(PermissionMode.runtime),
             .session = session_runtime.SessionRuntime.init(cfg.max_history_turns),
             .web_search_runtime = web_search_runtime.Runtime.init(.{
                 .provider = cfg.provider_set.gateway.fx_search.?,
@@ -1899,17 +1891,14 @@ fn runWithDeps(alloc: Allocator, args: []const [:0]const u8, cfg: Config, deps: 
 /// so on stderr. A folder that is gone leaves the run here with a warning
 /// (`resume_folder.zig`). No terminal can answer a question here (R5.2), so
 /// the run takes the default the terminal app offers: the session's folder.
-/// Returns the folder the run started in when the run moved away from it,
-/// so paths the person typed keep naming what they named there; the caller
-/// owns it.
-fn enterSessionFolder(alloc: Allocator, id: []const u8, relative_directories: bool, deps: RunDeps) !?[]u8 {
-    const home = io_mod.homeDir() orelse return null;
+fn enterSessionFolder(alloc: Allocator, id: []const u8, deps: RunDeps) !void {
+    const home = io_mod.homeDir() orelse return;
     const saved = session_adapter.sessionFolderInProfile(alloc, home, id) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => {
             // The resume itself reports a session it cannot read.
             debug_trace.logf("session", "event=resume_folder_unread err={s}", .{@errorName(err)});
-            return null;
+            return;
         },
     };
     defer if (saved) |folder| alloc.free(folder);
@@ -1919,31 +1908,23 @@ fn enterSessionFolder(alloc: Allocator, id: []const u8, relative_directories: bo
         error.OutOfMemory => return err,
         else => null,
     };
-    errdefer if (here) |folder| alloc.free(folder);
+    defer if (here) |folder| alloc.free(folder);
     const saved_real = if (saved) |folder| try io_mod.realFolderAlloc(alloc, folder) else null;
     defer if (saved_real) |folder| alloc.free(folder);
     var line: std.Io.Writer.Allocating = .init(alloc);
     defer line.deinit();
     try line.writer.writeAll("fx ask: ");
     switch (resume_folder.choose(saved, saved_real, here)) {
-        .here => {
-            if (here) |folder| alloc.free(folder);
-            return null;
-        },
+        .here => return,
         .elsewhere => |folder| {
-            // From a folder that is gone, a relative --add-dir names nothing,
-            // and the run reports it as before, never finds it in the
-            // session's folder.
-            if (here == null and relative_directories) return null;
             std.process.setCurrentPath(io_mod.getIo(), folder) catch |err| {
                 debug_trace.logf("session", "event=resume_folder_enter_failed err={s}", .{@errorName(err)});
                 if (here) |current| {
                     try resume_folder.writeGone(&line.writer, folder, current);
                     try line.writer.writeByte('\n');
                     try deps.write_stderr(deps.stderr_ctx, line.written());
-                    alloc.free(current);
                 }
-                return null;
+                return;
             };
             try resume_folder.writeWentBack(&line.writer, folder);
         },
@@ -1952,54 +1933,11 @@ fn enterSessionFolder(alloc: Allocator, id: []const u8, relative_directories: bo
             try resume_folder.writeGone(&line.writer, folder, here.?);
             try line.writer.writeByte('\n');
             try deps.write_stderr(deps.stderr_ctx, line.written());
-            alloc.free(here.?);
-            return null;
+            return;
         },
     }
     try line.writer.writeByte('\n');
     try deps.write_stderr(deps.stderr_ctx, line.written());
-    return here;
-}
-
-/// `directories` as the person meant them in `launch_folder`: a relative
-/// path there names a folder under it, wherever the run then works. Caller
-/// owns the list and each path.
-fn directoriesFrom(alloc: Allocator, launch_folder: []const u8, directories: []const []const u8) ![][]const u8 {
-    const resolved = try alloc.alloc([]const u8, directories.len);
-    var filled: usize = 0;
-    errdefer {
-        for (resolved[0..filled]) |path| alloc.free(path);
-        alloc.free(resolved);
-    }
-    for (directories) |path| {
-        resolved[filled] = if (std.Io.Dir.path.isAbsolute(path))
-            try alloc.dupe(u8, path)
-        else
-            try std.Io.Dir.path.resolveAlloc(alloc, &.{ launch_folder, path });
-        filled += 1;
-    }
-    return resolved;
-}
-
-fn hasRelativePath(paths: []const []const u8) bool {
-    for (paths) |path| {
-        if (!std.Io.Dir.path.isAbsolute(path)) return true;
-    }
-    return false;
-}
-
-fn freeDirectories(alloc: Allocator, directories: [][]const u8) void {
-    for (directories) |path| alloc.free(path);
-    alloc.free(directories);
-}
-
-test "a relative --add-dir names the folder under the one the run started in" {
-    const alloc = std.testing.allocator;
-    const resolved = try directoriesFrom(alloc, "/b", &.{ "./extra", "/abs", "../up" });
-    defer freeDirectories(alloc, resolved);
-    try std.testing.expectEqualStrings("/b/extra", resolved[0]);
-    try std.testing.expectEqualStrings("/abs", resolved[1]);
-    try std.testing.expectEqualStrings("/up", resolved[2]);
 }
 
 fn runWithParsedOptions(
@@ -2015,21 +1953,14 @@ fn runWithParsedOptions(
         defer alloc.free(workspace_root);
         if (!try preflightAskImages(alloc, workspace_root, options, deps)) return 1;
     }
-    const launch_folder: ?[]u8 = if (options.resume_target) |target| switch (target) {
-        .id => |id| try enterSessionFolder(alloc, id, hasRelativePath(cfg.additional_directories), deps),
+    if (options.resume_target) |target| switch (target) {
+        .id => |id| try enterSessionFolder(alloc, id, deps),
         // The newest session of this folder already works here.
-        .last => null,
-    } else null;
-    defer if (launch_folder) |folder| alloc.free(folder);
-    const directories: ?[][]const u8 = if (launch_folder) |folder|
-        try directoriesFrom(alloc, folder, cfg.additional_directories)
-    else
-        null;
-    defer if (directories) |list| freeDirectories(alloc, list);
+        .last => {},
+    };
     if (interrupt_scope.requested()) return interruptStreamResultExitCode(options.stream_events);
 
     var effective_cfg = cfg;
-    if (directories) |list| effective_cfg.additional_directories = list;
     if (options.system_prompt_override) |sp| {
         effective_cfg.prompt_policy.system_prompt = sp;
     }
@@ -2044,14 +1975,12 @@ fn runWithParsedOptions(
         .no_color = no_color,
     });
     var refused_image: ?usize = null;
-    const result = runPromptInternal(alloc, options.prompt, options.agent.permission, effective_cfg, .{
+    const result = runPromptInternal(alloc, options.prompt, effective_cfg, .{
         .output_mode = output_mode,
-        .prompt_permissions = options.prompt_permissions,
         .images = if (options.images.items.len > 0) options.images.items else &.{},
         .command_timeout_ms = options.timeout_ms,
         .save_session = !options.no_save,
         .resume_target = options.resume_target,
-        .color_enabled = !no_color,
         .provider_override = options.agent.provider,
         .model_override = options.agent.model,
         .effort_override = options.agent.effort,
@@ -2244,7 +2173,7 @@ fn runPromptWithRunFlags(
     tool_set: tool_set_contract.ToolSet,
     output_mode: OutputMode,
 ) !PromptRunResult {
-    return runPromptInternal(alloc, prompt, agent.permission, cfg, .{
+    return runPromptInternal(alloc, prompt, cfg, .{
         .output_mode = output_mode,
         .images = &.{},
         .provider_override = agent.provider,
@@ -2385,7 +2314,7 @@ fn takeStartupRead(scope: *AskExitScope, provider: model_provider.ProviderId, pr
     return read;
 }
 
-fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: ?PermissionMode, initial_cfg: Config, options: RunOptions) !PromptRunResult {
+fn runPromptInternal(alloc: Allocator, prompt: []const u8, initial_cfg: Config, options: RunOptions) !PromptRunResult {
     var cfg = initial_cfg;
     var scope: AskExitScope = .{ .alloc = alloc };
     defer scope.release();
@@ -2452,14 +2381,6 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
         } else |_| {}
     }
 
-    var permission_mode = toCorePermissionMode(startup.permission_mode);
-    const mode_id: []const u8 = cfg.mode_registry.default_mode_id;
-    if (permission_override) |explicit| permission_mode = explicit;
-
-    if (permission_mode == .yolo and !startup.yolo_acknowledged) {
-        try emitHeadlessYoloWarning(alloc, options);
-    }
-
     if (options.older_config_words.count() > 0) {
         var warning: std.Io.Writer.Allocating = .init(alloc);
         defer warning.deinit();
@@ -2484,12 +2405,6 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
         try options.deps.write_stderr(options.deps.stderr_ctx, notice);
     }
 
-    try startup_state.applyWorkspaceLaunch(
-        &startup,
-        alloc,
-        cfg.additional_directories,
-        cfg.saved_directories_suppressed,
-    );
     try checkHeadlessCancellation(options.deps);
 
     if (cfg.auth_mode == .local and
@@ -2515,7 +2430,6 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
     var worker_events_drained = false;
     ctx.workspace_access = startup.takeWorkspaceAccess();
     ctx.output_mode = options.output_mode;
-    ctx.prompt_permissions = options.prompt_permissions;
     ctx.mcp_elicitation_capabilities = askElicitationCapabilities(
         options.output_mode,
         options.deps.stdin_is_tty(options.deps.stdin_ctx),
@@ -2535,9 +2449,7 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
     ctx.context_limits.applyCommandLine(cfg.context_limit_overrides);
     ctx.toolbox_behind = config_runtime.tool_placement.behindToolbox(startup.tool_placement, cfg.tool_placement_overrides);
     ctx.turn_settings = worker_runtime.AgentTurnSettings.fromStartup(&startup);
-    ctx.permission_mode = permission_mode;
-    ctx.mode_id = mode_id;
-    ctx.permission_rules = try takeCorePermissionRules(alloc, &startup);
+    ctx.permission_rules = startup.takePermissionRules();
     ctx.context_enabled = startup.context_enabled;
     if (comptime experiment_build.included) {
         ctx.workspace_capture = startup.workspace_capture;
@@ -3762,8 +3674,7 @@ fn cliAdmissionContext(
         advertised_dynamic_tool_names,
     );
     tool_ctx.permission_review_turn = review_turn;
-    const hung_up_prompt = cliPermissionPromptHungUp(ctx.output_mode, ctx.prompt_permissions, std.Io.File.stdin().handle);
-    if (cliContextPermissionPromptAllowed(ctx) or hung_up_prompt) {
+    if (cliPermissionPromptAllowed(ctx.output_mode)) {
         tool_ctx.permission_prompter = .{
             .context = @ptrCast(ctx),
             .request_fn = requestCliPermission,
@@ -3780,7 +3691,6 @@ fn requestPreparedFileMutationPermissionOutcomeForRuntime(raw_ctx: *anyopaque, a
         tool_ctx,
         arena,
         call,
-        permission_mode,
         try tool_admission.requestPreparedFileMutationPermissionOutcome(
             tool_ctx.admissionInputWithLiveAuthority(live_authority),
             arena,
@@ -3800,7 +3710,6 @@ fn requestToolPermissionOutcome(raw_ctx: *anyopaque, arena: Allocator, call: Too
         tool_ctx,
         arena,
         call,
-        permission_mode,
         try tool_admission.requestPermissionOutcome(
             tool_ctx.admissionInput(),
             arena,
@@ -3820,7 +3729,6 @@ fn requestToolPermissionOutcomeWithRequest(raw_ctx: *anyopaque, arena: Allocator
         tool_ctx,
         arena,
         call,
-        permission_mode,
         if (revalidation) |request| switch (request) {
             .action => |action| try tool_admission.revalidateLiveActionPermissionOutcome(
                 tool_ctx.admissionInputWithLiveAuthority(live_authority),
@@ -3868,7 +3776,6 @@ fn finishCliPermissionOutcome(
     tool_ctx: tool_runtime.Context,
     arena: Allocator,
     call: ToolCall,
-    permission_mode: PermissionMode,
     outcome: command_admission.PermissionOutcome,
 ) !command_admission.PermissionOutcome {
     if (outcome.decision != .permission_required) return outcome;
@@ -3877,23 +3784,15 @@ fn finishCliPermissionOutcome(
         .call = try tool_runtime.withMcpToolName(tool_ctx, arena, call),
         .workspace_root = tool_ctx.workspace_root,
     });
-    switch (outcome.requirement orelse .approval_required) {
-        .configured_rule => try writeBlockedActionGuidance(
-            ctx,
-            "fx ask: a permission rule asks before this action, and fx ask can't ask you",
-            label,
-            "fx ask: to allow it, approve it in an interactive fx session, or add a narrow permission rule that allows it\n",
-        ),
-        .approval_required => try writeBlockedActionGuidance(
-            ctx,
-            "fx ask: this action needs your approval, and fx ask can't ask you",
-            label,
-            if (permission_mode == .auto)
-                "fx ask: the safety review needs a person to approve this action; approve it in an interactive fx session, or add a narrow permission rule that allows it\n"
-            else
-                "fx ask: rerun with --auto to let the safety review check this exact action, or approve it in an interactive fx session\n",
-        ),
-    }
+    try writeBlockedActionGuidance(
+        ctx,
+        switch (outcome.requirement orelse .approval_required) {
+            .configured_rule => "fx ask: a permission rule asks before this action, and fx ask can't ask you",
+            .approval_required => "fx ask: this action needs your approval, and fx ask can't ask you",
+        },
+        label,
+        "fx ask: approve this action in an interactive fx session\n",
+    );
     try recordToolCallRejected(
         @ptrCast(ctx),
         arena,
@@ -4001,8 +3900,8 @@ fn promptCliPermissionApproval(
     label: []const u8,
     cancel: ?*const std.atomic.Value(bool),
 ) !PermissionApprovalPromptResult {
-    if (cliPermissionPromptHungUp(ctx.output_mode, ctx.prompt_permissions, std.Io.File.stdin().handle)) return error.TerminalHungUp;
-    if (!cliContextPermissionPromptAllowed(ctx)) return .unavailable;
+    if (cliPermissionPromptHungUp(ctx.output_mode, std.Io.File.stdin().handle)) return error.TerminalHungUp;
+    if (!cliPermissionPromptAllowed(ctx.output_mode)) return .unavailable;
     const ends: ?PromptCancel = if (cancel) |flag| .{ .request = flag, .run = ctx.cancelFlag() } else null;
     ctx.cli_prompt_mutex.lockUncancelable(io_mod.getIo());
     defer ctx.cli_prompt_mutex.unlock(io_mod.getIo());
@@ -4044,30 +3943,18 @@ fn notifyAskPermissionAttention(raw: ?*anyopaque) void {
     ctx.dispatchAttentionRequired(.permission);
 }
 
-fn cliPermissionPromptAllowed(
-    output_mode: OutputMode,
-    prompt_permissions: bool,
-    stdin_is_tty: bool,
-) bool {
+fn cliPermissionPromptAllowed(output_mode: OutputMode) bool {
     return switch (output_mode) {
         .raw, .terminal, .terminal_no_color => true,
-        .json, .stream_events, .quiet => prompt_permissions and stdin_is_tty,
+        .json, .stream_events, .quiet => false,
     };
 }
 
 /// Whether a permission prompt that would be allowed on a terminal stdin finds
 /// stdin hung up. Such a prompt ends the run quietly instead of refusing the
 /// action as noninteractive (`tests/tla/cli_hangup/CliHangup.tla` `GoneIsQuiet`).
-fn cliPermissionPromptHungUp(output_mode: OutputMode, prompt_permissions: bool, stdin_fd: std.posix.fd_t) bool {
-    return cliPermissionPromptAllowed(output_mode, prompt_permissions, true) and terminal_hangup.terminalHungUp(stdin_fd);
-}
-
-fn cliContextPermissionPromptAllowed(ctx: *const AskContext) bool {
-    return cliPermissionPromptAllowed(
-        ctx.output_mode,
-        ctx.prompt_permissions,
-        ctx.deps.stdin_is_tty(ctx.deps.stdin_ctx),
-    );
+fn cliPermissionPromptHungUp(output_mode: OutputMode, stdin_fd: std.posix.fd_t) bool {
+    return cliPermissionPromptAllowed(output_mode) and terminal_hangup.terminalHungUp(stdin_fd);
 }
 
 fn describeToolAction(raw_ctx: *anyopaque, arena: Allocator, call: ToolCall, display_target: ?[]const u8, _: []const []const u8) ![]const u8 {
@@ -6081,11 +5968,6 @@ const AskUsageProblem = union(enum) {
 
 const AskFlag = enum {
     config,
-    permission_mode,
-    ask,
-    auto,
-    full_access,
-    yolo,
     provider,
     model,
     effort,
@@ -6101,7 +5983,6 @@ const AskFlag = enum {
     json,
     stream_events,
     quiet,
-    prompt_permissions,
     timeout,
     no_save,
     no_color,
@@ -6148,7 +6029,7 @@ fn parseAskOptions(alloc: Allocator, args: []const [:0]const u8, stdin: StdinSou
             continue;
         }
         switch (id) {
-            .permission_mode, .ask, .auto, .full_access, .yolo, .provider, .model, .effort, .fast, .no_fast, .ultrafast, .no_ultrafast, .provider_order, .provider_strict, .no_provider_strict => unreachable,
+            .provider, .model, .effort, .fast, .no_fast, .ultrafast, .no_ultrafast, .provider_order, .provider_strict, .no_provider_strict => unreachable,
             .image => try opts.image_paths.append(alloc, try alloc.dupe(u8, value)),
             .system => {
                 const owned_prompt = try alloc.dupe(u8, value);
@@ -6164,7 +6045,6 @@ fn parseAskOptions(alloc: Allocator, args: []const [:0]const u8, stdin: StdinSou
                 opts.json_output = false;
             },
             .quiet => opts.quiet = true,
-            .prompt_permissions => opts.prompt_permissions = true,
             .timeout => opts.timeout_ms = parseTimeoutMs(value) orelse
                 return invalidAskValue(problem, match, value, null),
             .no_save => opts.no_save = true,
@@ -6255,39 +6135,6 @@ fn invalidAskValue(problem: *AskUsageProblem, match: cli_flags.Match, value: []c
         .rule = rule,
     } };
     return error.InvalidAskArgs;
-}
-
-fn emitHeadlessYoloWarning(alloc: Allocator, options: RunOptions) !void {
-    if (options.color_enabled and options.deps.stderr_is_tty(options.deps.stderr_ctx)) {
-        try options.deps.write_stderr(
-            options.deps.stderr_ctx,
-            "\x1b[38;5;252m" ++ permissions.yolo_warning_text ++ "\x1b[0m\n",
-        );
-    } else {
-        try options.deps.write_stderr(options.deps.stderr_ctx, permissions.yolo_warning_text ++ "\n");
-    }
-
-    var attempt = options.deps.persist_yolo_acknowledgment(alloc);
-    defer attempt.deinit(alloc);
-    switch (attempt) {
-        .outcome => {},
-        .failure => |failure| {
-            var message: std.Io.Writer.Allocating = .init(alloc);
-            defer message.deinit();
-            try message.writer.print(
-                "fx ask: failed to save full access acknowledgment: {s}\n",
-                .{@errorName(failure.err)},
-            );
-            try options.deps.write_stderr(options.deps.stderr_ctx, message.written());
-        },
-    }
-}
-
-fn persistYoloAcknowledgmentDefault(alloc: Allocator) config_runtime.CommitAttempt {
-    return config_runtime.attemptUserPreferences(
-        alloc,
-        .{ .yolo_acknowledged = true },
-    );
 }
 
 const ParseErrorMode = enum { text, json, stream_events };
@@ -6616,18 +6463,6 @@ fn writeUsageJson(writer: *std.Io.Writer, usage: types.Usage) !void {
     try writer.writeAll("}");
 }
 
-fn toCorePermissionMode(mode: anytype) PermissionMode {
-    return switch (mode) {
-        .ask => .ask,
-        .auto => .auto,
-        .yolo => .yolo,
-    };
-}
-
-fn takeCorePermissionRules(_: Allocator, startup: *startup_state.StartupState) !types.PermissionRuleSet {
-    return startup.takePermissionRules();
-}
-
 /// Theme selection mirrors the interactive bootstrap: FX_THEME wins over the
 /// settings "theme" key. light/dark pin the builtin variant immediately; a
 /// named theme records its source so the presentation layer can resolve it
@@ -6947,33 +6782,6 @@ const TestTty = struct {
     }
 };
 
-const TestYoloPersistence = struct {
-    var calls: usize = 0;
-    var warning_capture: ?*const TestCapture = null;
-    var observed_warning_before_persist: bool = false;
-
-    fn reset() void {
-        calls = 0;
-        warning_capture = null;
-        observed_warning_before_persist = false;
-    }
-
-    fn persist(_: Allocator) config_runtime.CommitAttempt {
-        calls += 1;
-        if (warning_capture) |capture| {
-            observed_warning_before_persist =
-                std.mem.find(u8, capture.bytes.items, permissions.yolo_warning_text) != null;
-        }
-        return .{ .outcome = .unchanged };
-    }
-};
-
-const TestFailingStderr = struct {
-    fn write(_: ?*anyopaque, _: []const u8) !void {
-        return error.TestStderrWriteFailed;
-    }
-};
-
 const AskAttentionCapture = struct {
     calls: usize = 0,
     turn_id: u64 = 0,
@@ -7006,7 +6814,7 @@ fn testModelPromptOverlay(model: []const u8) ?[]const u8 {
 
 fn testConfig() Config {
     return .{
-        .command_usage = "ask [--auto|--full-access] [--image PATH] [--json] [--quiet] [--prompt-permissions] [--no-save] [--no-color] [--resume <last|<id>>] [--] <prompt>",
+        .command_usage = "ask [--image PATH] [--json] [--quiet] [--no-save] [--no-color] [--resume <last|<id>>] [--] <prompt>",
         .default_model = "model",
         .default_agent_step_limit = 4,
         .gateway_retry_count = 1,
@@ -7051,12 +6859,6 @@ fn testPresentKeyStartup(alloc: Allocator, _: oauth_transport.Provider, _: host.
     };
     state.selected_model = try alloc.dupe(u8, default_model);
     state.context_enabled = true;
-    return state;
-}
-
-fn testMissingKeyAcknowledgedStartup(alloc: Allocator, transport: oauth_transport.Provider, secret_store: host.SecretStore, default_model: []const u8, default_agent_step_limit: usize, _: ?model_provider.ProviderId, _: ?[]const u8, _: []const config_runtime.SettingOverride) !startup_state.StartupState {
-    var state = try testMissingKeyStartup(alloc, transport, secret_store, default_model, default_agent_step_limit, null, null, &.{});
-    state.yolo_acknowledged = true;
     return state;
 }
 
@@ -8127,7 +7929,6 @@ test "fx ask deps reject malformed native web_search calls" {
 
 test "parse options preserves active ask flags and operands" {
     var options = try parseOptionsWithStdin(std.testing.allocator, &.{
-        "--auto",
         "--image",
         "a.png",
         "--system",
@@ -8135,7 +7936,6 @@ test "parse options preserves active ask flags and operands" {
         "--system",
         "second",
         "--json",
-        "--prompt-permissions",
         "--quiet",
         "--no-save",
         "--no-color",
@@ -8146,9 +7946,7 @@ test "parse options preserves active ask flags and operands" {
     }, .tty);
     defer options.deinit(std.testing.allocator);
 
-    try std.testing.expectEqual(@as(?PermissionMode, .auto), options.agent.permission);
     try std.testing.expect(options.json_output);
-    try std.testing.expect(options.prompt_permissions);
     try std.testing.expect(options.quiet);
     try std.testing.expect(options.no_save);
     try std.testing.expect(options.no_color);
@@ -8160,51 +7958,13 @@ test "parse options preserves active ask flags and operands" {
     try std.testing.expectEqualStrings("hello world", options.prompt);
 }
 
-test "parse options accepts permission modes and the last one wins" {
+test "fx ask rejects removed flags but preserves them after the prompt delimiter" {
     const alloc = std.testing.allocator;
-    const aliases = [_][:0]const u8{ "--full-access", "--yolo" };
-    for (aliases) |alias| {
-        var options = try parseOptionsWithStdin(alloc, &.{ alias, "hello" }, .tty);
-        defer options.deinit(alloc);
-        try std.testing.expectEqual(@as(?PermissionMode, .yolo), options.agent.permission);
-        try std.testing.expectEqualStrings("hello", options.prompt);
-    }
-
-    const cases = [_]struct { args: []const [:0]const u8, mode: PermissionMode }{
-        .{ .args = &.{ "--auto", "--full-access", "hello" }, .mode = .yolo },
-        .{ .args = &.{ "--yolo", "--auto", "hello" }, .mode = .auto },
-        .{ .args = &.{ "--auto", "--ask", "hello" }, .mode = .ask },
-        .{ .args = &.{ "--permission-mode", "full-access", "hello" }, .mode = .yolo },
-        .{ .args = &.{ "--full-access", "--permission-mode=ask", "hello" }, .mode = .ask },
-    };
-    for (cases) |case| {
-        var options = try parseOptionsWithStdin(alloc, case.args, .tty);
-        defer options.deinit(alloc);
-        try std.testing.expectEqual(@as(?PermissionMode, case.mode), options.agent.permission);
-    }
-    try std.testing.expectError(error.InvalidAskArgs, parseOptionsWithStdin(alloc, &.{ "--permission-mode", "sometimes", "hello" }, .tty));
-}
-
-test "parse options preserves full access aliases after the delimiter as prompt text" {
-    const alloc = std.testing.allocator;
-    var literal = try parseOptionsWithStdin(alloc, &.{ "--", "--full-access", "--yolo", "--auto" }, .tty);
-    defer literal.deinit(alloc);
-    try std.testing.expectEqual(@as(?PermissionMode, null), literal.agent.permission);
-    try std.testing.expectEqualStrings("--full-access --yolo --auto", literal.prompt);
-
-    const cases = [_]struct {
-        flag: [:0]const u8,
-        mode: PermissionMode,
-    }{
-        .{ .flag = "--auto", .mode = .auto },
-        .{ .flag = "--full-access", .mode = .yolo },
-        .{ .flag = "--yolo", .mode = .yolo },
-    };
-    for (cases) |case| {
-        var options = try parseOptionsWithStdin(alloc, &.{ case.flag, "--", "--full-access", "--yolo", "--auto" }, .tty);
-        defer options.deinit(alloc);
-        try std.testing.expectEqual(@as(?PermissionMode, case.mode), options.agent.permission);
-        try std.testing.expectEqualStrings("--full-access --yolo --auto", options.prompt);
+    for ([_][:0]const u8{ "--ask", "--auto", "--full-access", "--yolo", "--prompt-permissions", "--permission-mode=auto", "--add-dir=/tmp", "--no-additional-dirs" }) |flag| {
+        try std.testing.expectError(error.InvalidAskArgs, parseOptionsWithStdin(alloc, &.{ flag, "hello" }, .tty));
+        var literal = try parseOptionsWithStdin(alloc, &.{ "--", flag }, .tty);
+        defer literal.deinit(alloc);
+        try std.testing.expectEqualStrings(flag, literal.prompt);
     }
 }
 
@@ -8314,54 +8074,21 @@ test "parse options rejects invalid model and effort values and keeps the last f
     try std.testing.expectEqualStrings("--model --fast", literal.prompt);
 }
 
-test "headless yolo warning reaches stderr before acknowledgment persistence" {
+test "headless startup reports configuration diagnostics without a permission warning" {
     const alloc = std.testing.allocator;
     var stdout_capture: TestCapture = .{};
     defer stdout_capture.deinit(alloc);
     var stderr_capture: TestCapture = .{};
     defer stderr_capture.deinit(alloc);
-    TestYoloPersistence.reset();
-    defer TestYoloPersistence.reset();
-    TestYoloPersistence.warning_capture = &stderr_capture;
 
-    var deps = testPromptRunDeps(&stdout_capture, &stderr_capture, testMissingKeyStartup);
-    deps.persist_yolo_acknowledgment = TestYoloPersistence.persist;
-    const exit_code = try runWithDeps(
-        alloc,
-        &.{ "--json", "--yolo", "hello" },
-        testConfig(),
-        deps,
-    );
-
-    try std.testing.expectEqual(@as(u8, 1), exit_code);
-    try std.testing.expectEqual(@as(usize, 1), TestYoloPersistence.calls);
-    try std.testing.expect(TestYoloPersistence.observed_warning_before_persist);
-    try std.testing.expect(std.mem.startsWith(
-        u8,
-        stderr_capture.bytes.items,
-        permissions.yolo_warning_text ++ "\n",
-    ));
-    try std.testing.expect(std.mem.find(u8, stdout_capture.bytes.items, permissions.yolo_warning_text) == null);
-}
-
-test "headless yolo warning precedes startup configuration diagnostics" {
-    const alloc = std.testing.allocator;
-    var stdout_capture: TestCapture = .{};
-    defer stdout_capture.deinit(alloc);
-    var stderr_capture: TestCapture = .{};
-    defer stderr_capture.deinit(alloc);
-    TestYoloPersistence.reset();
-    defer TestYoloPersistence.reset();
-
-    var deps = testPromptRunDeps(
+    const deps = testPromptRunDeps(
         &stdout_capture,
         &stderr_capture,
         testMissingKeyDiagnosticStartup,
     );
-    deps.persist_yolo_acknowledgment = TestYoloPersistence.persist;
     _ = try runWithDeps(
         alloc,
-        &.{ "--yolo", "hello" },
+        &.{"hello"},
         testConfig(),
         deps,
     );
@@ -8369,97 +8096,8 @@ test "headless yolo warning precedes startup configuration diagnostics" {
     try std.testing.expect(std.mem.startsWith(
         u8,
         stderr_capture.bytes.items,
-        permissions.yolo_warning_text ++ "\n" ++
-            "fx ask: ~/.fx/settings.json is ignored: fx can't read it as settings\n",
+        "fx ask: ~/.fx/settings.json is ignored: fx can't read it as settings\n",
     ));
-}
-
-test "headless yolo persistence is skipped when warning emission fails" {
-    TestYoloPersistence.reset();
-    defer TestYoloPersistence.reset();
-    var stdout_capture: TestCapture = .{};
-    defer stdout_capture.deinit(std.testing.allocator);
-    var stderr_capture: TestCapture = .{};
-    defer stderr_capture.deinit(std.testing.allocator);
-    var deps = testPromptRunDeps(
-        &stdout_capture,
-        &stderr_capture,
-        testMissingKeyStartup,
-    );
-    deps.stderr_ctx = null;
-    deps.write_stderr = TestFailingStderr.write;
-    deps.persist_yolo_acknowledgment = TestYoloPersistence.persist;
-
-    try std.testing.expectError(
-        error.TestStderrWriteFailed,
-        emitHeadlessYoloWarning(std.testing.allocator, .{
-            .output_mode = .raw,
-            .deps = deps,
-        }),
-    );
-    try std.testing.expectEqual(@as(usize, 0), TestYoloPersistence.calls);
-}
-
-test "headless yolo warning respects acknowledgment and no-color" {
-    const alloc = std.testing.allocator;
-    var stdout_capture: TestCapture = .{};
-    defer stdout_capture.deinit(alloc);
-    var stderr_capture: TestCapture = .{};
-    defer stderr_capture.deinit(alloc);
-    TestYoloPersistence.reset();
-    defer TestYoloPersistence.reset();
-
-    var acknowledged_deps = testPromptRunDeps(
-        &stdout_capture,
-        &stderr_capture,
-        testMissingKeyAcknowledgedStartup,
-    );
-    acknowledged_deps.persist_yolo_acknowledgment = TestYoloPersistence.persist;
-    _ = try runWithDeps(
-        alloc,
-        &.{ "--yolo", "hello" },
-        testConfig(),
-        acknowledged_deps,
-    );
-    try std.testing.expect(std.mem.find(u8, stderr_capture.bytes.items, permissions.yolo_warning_text) == null);
-    try std.testing.expectEqual(@as(usize, 0), TestYoloPersistence.calls);
-
-    stderr_capture.bytes.clearRetainingCapacity();
-    var color_deps = testPromptRunDeps(
-        &stdout_capture,
-        &stderr_capture,
-        testMissingKeyStartup,
-    );
-    color_deps.stderr_is_tty = TestTty.yes;
-    color_deps.persist_yolo_acknowledgment = TestYoloPersistence.persist;
-    _ = try runWithDeps(
-        alloc,
-        &.{ "--yolo", "hello" },
-        testConfig(),
-        color_deps,
-    );
-    try std.testing.expect(std.mem.startsWith(
-        u8,
-        stderr_capture.bytes.items,
-        "\x1b[38;5;252m" ++ permissions.yolo_warning_text ++ "\x1b[0m\n",
-    ));
-
-    stderr_capture.bytes.clearRetainingCapacity();
-    var no_color_deps = testPromptRunDeps(
-        &stdout_capture,
-        &stderr_capture,
-        testMissingKeyStartup,
-    );
-    no_color_deps.stderr_is_tty = TestTty.yes;
-    no_color_deps.persist_yolo_acknowledgment = TestYoloPersistence.persist;
-    _ = try runWithDeps(
-        alloc,
-        &.{ "--no-color", "--yolo", "hello" },
-        testConfig(),
-        no_color_deps,
-    );
-    try std.testing.expect(std.mem.find(u8, stderr_capture.bytes.items, "\x1b[31m") == null);
-    try std.testing.expect(std.mem.find(u8, stderr_capture.bytes.items, permissions.yolo_warning_text) != null);
 }
 
 test "runWithDeps reports a missing image before startup after cleaning prior attachments" {
@@ -10202,35 +9840,9 @@ test "fx ask captured and quiet permission paths bypass terminal prompt" {
     try std.testing.expect(std.mem.find(u8, stderr_capture.bytes.items, "reason=") == null);
 }
 
-test "fx ask permission prompt policy requires explicit captured-mode opt in and TTY stdin" {
-    const Case = struct {
-        output_mode: OutputMode,
-        prompt_permissions: bool,
-        stdin_is_tty: bool,
-        expected: bool,
-    };
-    const cases = [_]Case{
-        .{ .output_mode = .raw, .prompt_permissions = false, .stdin_is_tty = false, .expected = true },
-        .{ .output_mode = .terminal, .prompt_permissions = false, .stdin_is_tty = false, .expected = true },
-        .{ .output_mode = .terminal_no_color, .prompt_permissions = false, .stdin_is_tty = false, .expected = true },
-        .{ .output_mode = .json, .prompt_permissions = false, .stdin_is_tty = true, .expected = false },
-        .{ .output_mode = .quiet, .prompt_permissions = false, .stdin_is_tty = true, .expected = false },
-        .{ .output_mode = .json, .prompt_permissions = true, .stdin_is_tty = false, .expected = false },
-        .{ .output_mode = .quiet, .prompt_permissions = true, .stdin_is_tty = false, .expected = false },
-        .{ .output_mode = .json, .prompt_permissions = true, .stdin_is_tty = true, .expected = true },
-        .{ .output_mode = .quiet, .prompt_permissions = true, .stdin_is_tty = true, .expected = true },
-    };
-
-    for (cases) |case| {
-        try std.testing.expectEqual(
-            case.expected,
-            cliPermissionPromptAllowed(
-                case.output_mode,
-                case.prompt_permissions,
-                case.stdin_is_tty,
-            ),
-        );
-    }
+test "fx ask never prompts for permissions in captured output modes" {
+    for ([_]OutputMode{ .json, .stream_events, .quiet }) |mode| try std.testing.expect(!cliPermissionPromptAllowed(mode));
+    for ([_]OutputMode{ .raw, .terminal, .terminal_no_color }) |mode| try std.testing.expect(cliPermissionPromptAllowed(mode));
 }
 
 test "a permission prompt that stdin would allow is a hang-up only when stdin hung up" {
@@ -10239,18 +9851,13 @@ test "a permission prompt that stdin would allow is a hang-up only when stdin hu
 
     const pty = try test_pty.TestPty.open();
     defer _ = std.c.close(pty.slave);
-    try std.testing.expect(!cliPermissionPromptHungUp(.json, true, pty.slave));
-    try std.testing.expect(!cliPermissionPromptHungUp(.json, false, pty.slave));
+    try std.testing.expect(!cliPermissionPromptHungUp(.terminal, pty.slave));
     _ = std.c.close(pty.master);
-    try std.testing.expect(cliPermissionPromptHungUp(.json, true, pty.slave));
-    try std.testing.expect(cliPermissionPromptHungUp(.stream_events, true, pty.slave));
-    try std.testing.expect(cliPermissionPromptHungUp(.quiet, true, pty.slave));
-    try std.testing.expect(cliPermissionPromptHungUp(.terminal, false, pty.slave));
-    try std.testing.expect(!cliPermissionPromptHungUp(.json, false, pty.slave));
-    try std.testing.expect(!cliPermissionPromptHungUp(.quiet, false, pty.slave));
+    try std.testing.expect(cliPermissionPromptHungUp(.terminal, pty.slave));
+    for ([_]OutputMode{ .json, .stream_events, .quiet }) |mode| try std.testing.expect(!cliPermissionPromptHungUp(mode, pty.slave));
 }
 
-test "fx ask captured permission prompt opt in uses the existing prompter" {
+test "fx ask never invokes the captured-mode prompter even on a terminal" {
     const alloc = std.testing.allocator;
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
@@ -10266,36 +9873,16 @@ test "fx ask captured permission prompt opt in uses the existing prompter" {
     deps.stdin_is_tty = TestTty.yes;
     var ctx = AskContext.init(alloc, testConfig(), deps, "/tmp/workspace");
     defer ctx.deinit();
-    ctx.prompt_permissions = true;
-
-    ctx.output_mode = .json;
-    const approved = try requestToolPermissionOutcome(&ctx, arena, .{
-        .id = "captured-approved",
-        .name = "shell",
-        .arguments_json = "{\"action\":\"run\",\"command\":\"touch captured-approved.txt\"}",
-    }, .ask, &.{}, &.{});
-    try std.testing.expectEqual(ToolPermissionDecision.once, approved.decision);
-    try std.testing.expectEqual(@as(usize, 1), prompt.calls);
-    try std.testing.expect(std.mem.find(u8, stderr_capture.bytes.items, "Approve? [y/N]") != null);
+    for ([_]OutputMode{ .json, .stream_events, .quiet }) |mode| {
+        ctx.output_mode = mode;
+        try std.testing.expectError(error.NonInteractivePermissionRequired, requestToolPermissionOutcome(&ctx, arena, .{
+            .id = "captured",
+            .name = "shell",
+            .arguments_json = "{\"action\":\"run\",\"command\":\"touch captured.txt\"}",
+        }, .ask, &.{}, &.{}));
+    }
+    try std.testing.expectEqual(@as(usize, 0), prompt.calls);
     try std.testing.expectEqualStrings("", stdout_capture.bytes.items);
-
-    prompt.result = .deny;
-    ctx.output_mode = .quiet;
-    const denied = try requestToolPermissionOutcome(&ctx, arena, .{
-        .id = "quiet-denied",
-        .name = "shell",
-        .arguments_json = "{\"action\":\"run\",\"command\":\"touch quiet-denied.txt\"}",
-    }, .ask, &.{}, &.{});
-    try std.testing.expectEqual(ToolPermissionDecision.deny, denied.decision);
-    try std.testing.expectEqual(@as(usize, 2), prompt.calls);
-
-    ctx.deps.stdin_is_tty = TestTty.no;
-    try std.testing.expectError(error.NonInteractivePermissionRequired, requestToolPermissionOutcome(&ctx, arena, .{
-        .id = "quiet-non-tty",
-        .name = "shell",
-        .arguments_json = "{\"action\":\"run\",\"command\":\"touch quiet-non-tty.txt\"}",
-    }, .ask, &.{}, &.{}));
-    try std.testing.expectEqual(@as(usize, 2), prompt.calls);
 }
 
 test "fx ask terminal permission prompt propagates prompt hook errors" {
@@ -10520,7 +10107,7 @@ test "fx ask preserves CLI headless blocker diagnostics" {
     const expected_configured_stderr = try arena.print(
         "fx ask: a permission rule asks before this action, and fx ask can't ask you\n" ++
             "fx ask: blocked action: {s}\n" ++
-            "fx ask: to allow it, approve it in an interactive fx session, or add a narrow permission rule that allows it\n",
+            "fx ask: approve this action in an interactive fx session\n",
         .{configured_label},
     );
     try std.testing.expectEqualStrings("", stdout_capture.bytes.items);
@@ -10548,7 +10135,7 @@ test "fx ask preserves CLI headless blocker diagnostics" {
     const expected_approval_stderr = try arena.print(
         "fx ask: this action needs your approval, and fx ask can't ask you\n" ++
             "fx ask: blocked action: {s}\n" ++
-            "fx ask: rerun with --auto to let the safety review check this exact action, or approve it in an interactive fx session\n",
+            "fx ask: approve this action in an interactive fx session\n",
         .{approval_label},
     );
     try std.testing.expectEqualStrings("", stdout_capture.bytes.items);
@@ -12521,7 +12108,24 @@ test "fx ask forwards its catalog and deduplicates repeated discovery warnings" 
     );
 }
 
-test "fx ask carries resolved auto mode and initial registry context into the queued prompt" {
+test "fx ask uses the runtime mode for child authority even if another mode is the registry default" {
+    const alloc = std.testing.allocator;
+    var cfg = testConfig();
+    cfg.mode_registry = .{ .default_mode_id = "inspect", .modes = &.{
+        test_modes[0],
+        .{ .id = "apply", .name = "Apply", .permission_mode = PermissionMode.runtime },
+    } };
+    var stdout_capture: TestCapture = .{};
+    defer stdout_capture.deinit(alloc);
+    var stderr_capture: TestCapture = .{};
+    defer stderr_capture.deinit(alloc);
+    var ctx = AskContext.init(alloc, cfg, testPromptRunDeps(&stdout_capture, &stderr_capture, testPresentKeyStartup), "/tmp/fx");
+    defer ctx.deinit();
+    try std.testing.expectEqual(PermissionMode.runtime, ctx.permission_mode);
+    try std.testing.expectEqualStrings("apply", ctx.mode_id);
+}
+
+test "fx ask carries the runtime permission mode and initial registry context into the queued prompt" {
     const alloc = std.testing.allocator;
     var stdout_capture: TestCapture = .{};
     defer stdout_capture.deinit(alloc);
@@ -12533,12 +12137,12 @@ test "fx ask carries resolved auto mode and initial registry context into the qu
     deps.context_registry = test_cli_context_registry;
     deps.process_queued_prompt = TestContextRegistryFixture.process;
 
-    const exit_code = try runWithDeps(alloc, &.{ "--auto", "hello" }, testConfig(), deps);
+    const exit_code = try runWithDeps(alloc, &.{"hello"}, testConfig(), deps);
 
     try std.testing.expectEqual(@as(u8, 0), exit_code);
     try std.testing.expectEqual(@as(usize, 1), TestContextRegistryFixture.gather_calls);
     try std.testing.expectEqual(
-        PermissionMode.auto,
+        PermissionMode.runtime,
         TestContextRegistryFixture.transient_permission_mode orelse return error.TestExpectedEqual,
     );
 }

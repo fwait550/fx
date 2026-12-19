@@ -95,13 +95,13 @@ describe("fx theme show", () => {
     expect(text.stdout).toBe("theme     pair-dark, from settings.json\nshows     pair-dark, ~/.fx/themes/pair-light.json\nmode      light\nterminal  light, from COLORFGBG\n");
   });
 
-  test("names a workspace's own theme setting as fx config get does", () => {
+  test("ignores a legacy workspace theme in both theme show and config get", () => {
     const r = makeRoot();
     writeFileSync(join(r.home, ".fx", "settings.json"), JSON.stringify({ theme: "beige", workspaces: { [r.workspace]: { theme: "geist" } } }));
     const shown = JSON.parse(fx(r, ["theme", "show", "--json"]).stdout);
-    expect(shown).toMatchObject({ value: "geist", origin: "workspace", shown: "geist", source: "shipped" });
+    expect(shown).toMatchObject({ value: "beige", origin: "global", shown: "beige", source: "shipped" });
     const config = JSON.parse(fx(r, ["config", "get", "theme", "--json"]).stdout);
-    expect(config.entries[0]).toMatchObject({ value: "geist", origin: "workspace" });
+    expect(config.entries[0]).toMatchObject({ value: "beige", origin: "global" });
   });
 
   test("says when the value shows fx's own colors, and why", () => {
@@ -490,7 +490,7 @@ describe("fx theme list and show agree", () => {
     const settings = join(r.home, ".fx", "settings.json");
     writeFileSync(settings, JSON.stringify({ theme: "beige", workspaces: { [r.workspace]: { theme: "geist" } } }));
     writeFileSync(join(r.workspace, ".fx.json"), "{ invalid json");
-    expect(JSON.parse(fx(r, ["theme", "show", "--json"]).stdout)).toMatchObject({ value: "geist", origin: "workspace" });
+    expect(JSON.parse(fx(r, ["theme", "show", "--json"]).stdout)).toMatchObject({ value: "beige", origin: "global" });
 
     writeFileSync(settings, JSON.stringify({ theme: "beige", workspaces: { [r.workspace]: { theme: "" } } }));
     expect(JSON.parse(fx(r, ["theme", "show", "--json"]).stdout)).toMatchObject({ value: "beige", origin: "global" });
@@ -692,7 +692,7 @@ function twoRoots(settings: (workspace: string) => Record<string, unknown>, them
 describe("fx theme set", () => {
   test("saves a theme as fx config set theme does, in the same bytes, and prints one line", () => {
     for (const json of [[], ["--json"]]) {
-      // A workspace's own theme is legacy, so the save removes it.
+      // A save preserves unused data under the retired key.
       const [themeRoot, configRoot] = twoRoots((workspace) => ({ fast_mode: true, workspaces: { [workspace]: { theme: "dark" } } }));
       const viaTheme = fx(themeRoot, ["theme", "set", "geist", ...json]);
       const viaConfig = fx(configRoot, ["config", "set", "theme", "geist", ...json]);
@@ -706,7 +706,7 @@ describe("fx theme set", () => {
         expect(JSON.parse(viaTheme.stdout)).toMatchObject({ action: "set", key: "theme", value: "geist", changed: true, file: "~/.fx/settings.json" });
       }
       expect(savedFiles(themeRoot)).toEqual(savedFiles(configRoot));
-      expect(JSON.parse(savedFiles(themeRoot)["settings.json"])).toEqual({ fast_mode: true, theme: "geist", workspaces: {} });
+      expect(JSON.parse(savedFiles(themeRoot)["settings.json"])).toEqual({ fast_mode: true, theme: "geist", workspaces: { [themeRoot.workspace]: { theme: "dark" } } });
       expect(Object.keys(savedFiles(themeRoot)).some((name) => name.startsWith("backups/settings.json.backup."))).toBe(true);
     }
   });

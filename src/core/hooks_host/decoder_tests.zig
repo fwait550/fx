@@ -36,7 +36,7 @@ fn fuzzParseHookFile(_: void, smith: *testing.Smith) !void {
     const alloc = testing.allocator;
     var buffer: [hook_file_parse_buffer_bytes]u8 = undefined;
     const bytes = buffer[0..@intCast(smith.slice(&buffer))];
-    var file = try config.parse(alloc, bytes, .{ .layer = .profile, .workspace_root = "/Users/example/workspace" });
+    var file = try config.parse(alloc, bytes, .{ .layer = .profile });
     defer file.deinit(alloc);
 
     // Whatever the bytes, each hook keeps the bounds its limits set: a timeout from 1 ms up to the longest one a
@@ -190,6 +190,7 @@ test "a trust file loads into folders, approvals, and disabled hooks, or is refu
             "{\"version\":1}",
             "{\"version\":1,\"trusted\":[],\"folders\":[\"/work/app\"],\"approved\":[{\"path\":\"/work/app/.fx/hooks.json\",\"hooks_sha256\":\"abababababababababababababababababababababababababababababababab\"}],\"disabled\":[]}",
             "{\"version\":1,\"approved\":[{\"path\":\"/p/hooks.json\",\"workspace\":\"/w\",\"hooks_sha256\":\"ABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABAB\"}]}",
+            "{\"version\":1,\"approved\":[{\"path\":\"/p/hooks.json\",\"id\":\"check\",\"hooks_sha256\":\"abababababababababababababababababababababababababababababababab\"}]}",
             "{\"version\":1,\"folders\":[\"/a\",\"/a\"],\"approved\":[{\"path\":\"/a\",\"hooks_sha256\":\"abababababababababababababababababababababababababababababababab\"},{\"path\":\"/a\",\"hooks_sha256\":\"cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd\"}]}",
             "{\"version\":1,\"trusted\":[{\"digest\":\"abababababababababababababababababababababababababababababababab\",\"label\":\"x\",\"by\":\"agent\"}],\"folders\":[\"\"]}",
         }) ++ @import("fuzz_corpus").hook_trust_load.*),
@@ -230,16 +231,17 @@ fn fuzzTrustLoad(_: void, smith: *testing.Smith) !void {
 /// A parsed store holds at most the entries the parser allows, no two equal folders or approvals, and no text longer
 /// than the bytes it came from.
 fn expectWithinTrustInput(store: *const trust.Store, input_len: usize) !void {
-    try testing.expect(store.folders.items.len <= trust.max_entries);
+    try testing.expect(store.legacy_folders.items.len <= trust.max_entries);
     try testing.expect(store.approved.items.len <= trust.max_entries);
     try testing.expect(store.disabled.items.len <= trust.max_entries);
     try testing.expect(store.legacy.items.len <= trust.max_entries);
-    for (store.folders.items, 0..) |folder, index| {
+    for (store.legacy_folders.items, 0..) |folder, index| {
         try testing.expect(folder.len > 0 and folder.len <= input_len);
-        for (store.folders.items[index + 1 ..]) |other| try testing.expect(!std.mem.eql(u8, folder, other));
+        for (store.legacy_folders.items[index + 1 ..]) |other| try testing.expect(!std.mem.eql(u8, folder, other));
     }
     for (store.approved.items) |approval| {
         try testing.expect(approval.path.len > 0 and approval.path.len <= input_len);
+        if (approval.id) |id| try testing.expect(id.len <= input_len);
         for (approval.hooks_sha256) |c| try testing.expect((c >= '0' and c <= '9') or (c >= 'a' and c <= 'f'));
     }
     for (store.disabled.items) |item| {

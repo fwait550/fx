@@ -877,8 +877,8 @@ const countLines = (path: string) => (existsSync(path) ? readFileSync(path, "utf
 
 async function reloadShell(session: TmuxSession) {
   await session.waitForComposer(15_000);
-  await session.sendText("/shell reload");
-  await waitShows(session, "the reload notice", (pane) => pane.includes("Remembered command approvals were reset"), 15_000);
+  await session.sendText("/reload shell");
+  await waitShows(session, "the reload notice", (pane) => pane.includes("The next command reloads your shell startup files"), 15_000);
 }
 
 describe.skipIf(!tmuxAvailable())("shell approval grants across instances", () => {

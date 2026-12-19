@@ -143,13 +143,10 @@ const CollectOptions = struct {
     summarize_hooks: HookSummaryFn = hook_verbs.loadSummary,
     /// The areas whose checks run. The header's fields load either way.
     areas: Selection = .full,
-    /// fx's tools, so a rule or a profile that names none of them gets a
+    /// fx's tools, so a profile that names none of them gets a
     /// warning; null leaves out only the warnings that need that list: a name
     /// that is none of fx's tools.
     tools: ?tool_dispatch.Registry = null,
-    /// The configured MCP servers' names, for the advice of a rule warning
-    /// (`control_names.Known`).
-    mcp_servers: []const []const u8 = &.{},
 };
 
 /// The checks of `options.areas` that read only this machine, except the
@@ -188,7 +185,7 @@ pub fn collect(
 
     const areas = options.areas;
     if (areas.contains(.install)) {
-        const workspace_detail = try fmt_rt.allocPrint(alloc, "using workspace {s}", .{snapshot.workspace_root});
+        const workspace_detail = try fmt_rt.allocPrint(alloc, "using folder {s}", .{snapshot.workspace_root});
         try appendCheckOwned(&checks, alloc, .workspace, .ok, workspace_detail);
         try appendInstallCheck(&checks, alloc, options.version, options.channel);
     }
@@ -240,7 +237,6 @@ pub fn collect(
         try appendConfigCheck(&checks, alloc, paths, detailed.diagnostics);
         try appendConfigDiagnosticChecks(&checks, alloc, detailed.diagnostics);
         try appendUnknownSettingChecks(&checks, alloc, paths);
-        try appendPermissionRuleChecks(&checks, alloc, detailed.settings.permission_rules, .{ .tools = options.tools, .mcp_servers = options.mcp_servers });
         try appendProfileToolChecks(&checks, alloc, snapshot.workspace_root, options.tools);
     }
     if (areas.contains(.mcp)) {
@@ -264,7 +260,6 @@ pub fn collect(
         try appendCheckOwned(&checks, alloc, .startup, .fail, detail);
     }
     try appendResolvedStartupCheck(&snapshot, if (areas.contains(.config) and !blocked) &checks else null, alloc, selection, .{
-        .permission_mode = detailed.settings.permission_mode,
         .max_agent_steps = detailed.settings.max_agent_steps,
     }, default_agent_step_limit);
     if (experiment_build.included and areas.contains(.config) and experiments.on(.live_steering) and snapshot.model.len > 0) {
@@ -283,21 +278,6 @@ fn appendWorkspaceChecks(snapshot: *Snapshot, checks: *std.ArrayList(Check), all
     if (areas.contains(.git)) snapshot.in_git_repository = try appendGitCheck(checks, alloc, snapshot.workspace_root);
     if (areas.contains(.skills)) try appendSkillChecks(checks, alloc, snapshot.workspace_root, options.skill_root_policy);
     try appendModAssetChecks(checks, alloc, home_fx_dir, areas);
-}
-
-/// One warning for each configured permission rule written with a name fx
-/// no longer uses, or naming no tool of fx (`control_names.writeRuleWarning`).
-fn appendPermissionRuleChecks(checks: *std.ArrayList(Check), alloc: Allocator, rules: types.PermissionRuleSet, known: control_names.Known) !void {
-    for (rules.rules, 0..) |rule, index| {
-        var text: std.Io.Writer.Allocating = .init(alloc);
-        errdefer text.deinit();
-        const warned = control_names.writeRuleWarning(&text.writer, "The", rule, rules.rules[0..index], known) catch return error.OutOfMemory;
-        if (!warned) {
-            text.deinit();
-            continue;
-        }
-        try appendCheckOwnedStaticFix(checks, alloc, .config, .warn, try text.toOwnedSlice(), profile_paths.displayText("change the rule under \"permission\" in ~/.fx/settings.json"));
-    }
 }
 
 /// One warning for each entry of a profile's `tools` that names a tool fx no
@@ -375,9 +355,7 @@ fn appendConfigDiagnosticChecks(
 /// What to change for a diagnostic that leaves its settings file in use.
 fn configWarningFix(alloc: Allocator, diagnostic: config_runtime.ConfigDiagnostic, file: []const u8) ![]u8 {
     return switch (diagnostic.cause) {
-        .invalid_additional_directories => fmt_rt.allocPrint(alloc, "fix additional_directories in {s}", .{file}),
         .ignored_project_user_only_setting => fmt_rt.allocPrint(alloc, "move {s} from .fx.json to {s}", .{ diagnostic.setting_key orelse "that setting", profile_paths.displayText("~/.fx/settings.json") }),
-        .legacy_workspace_preferences => fmt_rt.allocPrint(alloc, "move these preferences out of workspaces in {s}", .{file}),
         .manual_backup_available => if (diagnostic.recovery_path) |path| blk: {
             const quoted = try command_lex.quoteWord(alloc, path);
             defer alloc.free(quoted);
@@ -427,15 +405,6 @@ fn appendUnknownSettingChecksFor(
         try appendCheckOwned(checks, alloc, .config, .ok, try settings_messages.formatOlderName(alloc, entry, display_path));
         try appendBadOlderSwitches(checks, alloc, entry, display_path);
     }
-    if (parsed.value != .object) return;
-    try appendOldYolo(checks, alloc, parsed.value.object, null, display_path);
-    if (file != .profile) return;
-    const workspaces = parsed.value.object.get("workspaces") orelse return;
-    if (workspaces != .object) return;
-    var iterator = workspaces.object.iterator();
-    while (iterator.next()) |entry| {
-        if (entry.value_ptr.* == .object) try appendOldYolo(checks, alloc, entry.value_ptr.object, entry.key_ptr.*, display_path);
-    }
 }
 
 /// Warns about each switch of a group saved under its older name that fx
@@ -447,21 +416,11 @@ fn appendBadOlderSwitches(checks: *std.ArrayList(Check), alloc: Allocator, entry
     var children = entry.value.object.iterator();
     while (children.next()) |child| {
         const name = child.key_ptr.*;
-        if (entry.shadow) |shadow| {
-            if (shadow.contains(name)) continue;
-        }
-        if (!settings_keys.badOlderSwitch(key, name, child.value_ptr.*)) continue;
+        const current = key.visibleChild(entry.value.object, name, entry.shadow) orelse continue;
+        if (!settings_keys.badOlderSwitch(key, current, child.value_ptr.*)) continue;
         // The name is one of the key's listed children, so it is safe to print.
-        try appendCheckPrintedFix(checks, alloc, .config, .warn, try settings_messages.formatBadOlderSwitch(alloc, entry, name, child.value_ptr.*, display_path), "set {s}.{s} to true or false in {s}", .{ entry.current, name, display_path });
+        try appendCheckPrintedFix(checks, alloc, .config, .warn, try settings_messages.formatBadOlderSwitch(alloc, entry, name, child.value_ptr.*, display_path), "set {s}.{s} to true or false in {s}", .{ entry.current, current, display_path });
     }
-}
-
-/// Warns about a saved `permission_mode: "yolo"`, the older name for
-/// `full-access`.
-fn appendOldYolo(checks: *std.ArrayList(Check), alloc: Allocator, object: std.json.ObjectMap, workspace: ?[]const u8, display_path: []const u8) !void {
-    const mode = object.get("permission_mode") orelse return;
-    if (mode != .string or !std.mem.eql(u8, mode.string, "yolo")) return;
-    try appendCheckPrintedFix(checks, alloc, .config, .warn, try settings_messages.formatOldYolo(alloc, workspace, display_path), "set permission_mode to full-access in {s}", .{display_path});
 }
 
 fn appendConfigCheck(
@@ -633,8 +592,7 @@ fn executableFile(path: []const u8) bool {
     return true;
 }
 
-/// Fills the header's model, permission mode, and step limit, which every
-/// report shows, and adds the startup line to `checks` when it is given.
+/// Fills the header's model and step limit and adds the startup line to `checks` when given.
 fn appendResolvedStartupCheck(
     snapshot: *Snapshot,
     checks_or_null: ?*std.ArrayList(Check),
@@ -643,7 +601,6 @@ fn appendResolvedStartupCheck(
     settings: config_runtime.StartupStatusSettings,
     default_agent_step_limit: usize,
 ) !void {
-    snapshot.permission_mode = config_runtime.resolvePermissionMode(settings.permission_mode);
     snapshot.agent_step_limit = try resolveAgentStepLimit(default_agent_step_limit, settings.max_agent_steps);
     if (snapshot.owned_model) |model| alloc.free(model);
     snapshot.owned_model = null;
@@ -665,11 +622,10 @@ fn appendResolvedStartupCheck(
     const checks = checks_or_null orelse return;
 
     const detail = if (snapshot.agent_step_limit == 0)
-        try fmt_rt.allocPrint(alloc, "fx starts with model {s}, permission mode {s}, and no step limit", .{ snapshot.model, permissionModeLabel(snapshot.permission_mode) })
+        try fmt_rt.allocPrint(alloc, "fx starts with model {s} and no step limit", .{snapshot.model})
     else
-        try fmt_rt.allocPrint(alloc, "fx starts with model {s}, permission mode {s}, and a limit of {d} step{s}", .{
+        try fmt_rt.allocPrint(alloc, "fx starts with model {s} and a limit of {d} step{s}", .{
             snapshot.model,
-            permissionModeLabel(snapshot.permission_mode),
             snapshot.agent_step_limit,
             if (snapshot.agent_step_limit == 1) "" else "s",
         });
@@ -1290,7 +1246,7 @@ fn appendHooksCheck(
     };
     if (!summary.trust_refused and summary.problems.len == 0) {
         const detail = if (summary.count == 0)
-            try alloc.dupe(u8, "no hooks for this workspace")
+            try alloc.dupe(u8, "no hooks for this folder")
         else if (summary.changed == 0)
             try fmt_rt.allocPrint(alloc, "{d} hook{s}: {d} trusted, {d} waiting for trust", .{
                 summary.count,
@@ -1437,14 +1393,6 @@ fn accessPath(path: []const u8) !bool {
         .NOENT, .NOTDIR => false,
         .ACCES => false,
         else => |err| std.posix.unexpectedErrno(err),
-    };
-}
-
-fn permissionModeLabel(mode: types.PermissionMode) []const u8 {
-    return switch (mode) {
-        .ask => "ask",
-        .auto => "auto",
-        .yolo => "full access",
     };
 }
 
@@ -1897,7 +1845,6 @@ test "a refused FX_ value fails doctor's env check and names the variable, not a
     for ([_]struct { cause: @FieldType(config_runtime.ConfigDiagnostic, "cause"), fix: []const u8 }{
         .{ .cause = .invalid_provider_order_override, .fix = "fix or unset FX_PROVIDER_ORDER, then run fx doctor config again" },
         .{ .cause = .invalid_ultrafast_mode_override, .fix = "fix or unset FX_ULTRAFAST, then run fx doctor config again" },
-        .{ .cause = .invalid_permission_mode_override, .fix = "fix or unset FX_PERMISSION_MODE, then run fx doctor config again" },
         .{ .cause = .invalid_max_agent_steps_override, .fix = "fix or unset FX_MAX_AGENT_STEPS, then run fx doctor config again" },
         .{ .cause = .invalid_auto_compact_percent_override, .fix = "fix or unset FX_AUTO_COMPACT_PERCENT, then run fx doctor config again" },
     }) |case| {
@@ -1911,16 +1858,15 @@ test "a refused FX_ value fails doctor's env check and names the variable, not a
         // The settings file still applies.
         try std.testing.expect(!configLayerRejected(&.{diagnostic}, .user));
     }
-    try std.testing.expectEqual(@as(usize, 5), checks.items.len);
+    try std.testing.expectEqual(@as(usize, 4), checks.items.len);
 }
 
 fn checkUnknownSettings(alloc: Allocator, path: []const u8) !void {
     var checks: std.ArrayList(Check) = .empty;
     defer releaseChecks(alloc, &checks);
     appendUnknownSettingChecksFor(&checks, alloc, path, "~/.fx/settings.json", .profile) catch |err| return outOfMemory(err);
-    try std.testing.expectEqual(@as(usize, 3), checks.items.len);
+    try std.testing.expectEqual(@as(usize, 1), checks.items.len);
     try std.testing.expectEqualStrings("rename or remove that key in ~/.fx/settings.json", checks.items[0].fix.?);
-    try std.testing.expectEqualStrings("set permission_mode to full-access in ~/.fx/settings.json", checks.items[1].fix.?);
 }
 
 test "unknown and old settings checks that run out of memory at any allocation leak nothing" {
@@ -1933,20 +1879,6 @@ test "unknown and old settings checks that run out of memory at any allocation l
     const path = try io_mod.dirRealpathAlloc(std.testing.allocator, tmp.dir, "settings.json");
     defer std.testing.allocator.free(path);
     try std.testing.checkAllAllocationFailures(checks_oom_allocator, checkUnknownSettings, .{path});
-}
-
-fn checkOldYolo(alloc: Allocator, object: std.json.ObjectMap) !void {
-    var checks: std.ArrayList(Check) = .empty;
-    defer releaseChecks(alloc, &checks);
-    appendOldYolo(&checks, alloc, object, null, "~/.fx/settings.json") catch |err| return outOfMemory(err);
-    appendOldYolo(&checks, alloc, object, "/work", "~/.fx/settings.json") catch |err| return outOfMemory(err);
-    try std.testing.expectEqual(@as(usize, 2), checks.items.len);
-}
-
-test "an old yolo check that runs out of memory at any allocation leaks nothing" {
-    var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, "{\"permission_mode\":\"yolo\"}", .{});
-    defer parsed.deinit();
-    try std.testing.checkAllAllocationFailures(checks_oom_allocator, checkOldYolo, .{parsed.value.object});
 }
 
 fn checkMissingAuthCommand(alloc: Allocator, registry: *const configured_provider.Registry) !void {

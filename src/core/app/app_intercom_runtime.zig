@@ -166,7 +166,7 @@ pub fn Runtime(comptime App: type) type {
             if (count.* == buf.len) return;
             const id = SessionRuntime.activeSessionId(agent) orelse return;
             if (!intercom.validId(id)) return;
-            const mode: types.PermissionMode = agent.permission_mode orelse .ask;
+            const mode = types.PermissionMode.runtime;
             buf[count.*] = .{
                 .id = id,
                 .title = SessionRuntime.cachedSessionTitle(agent) orelse "",

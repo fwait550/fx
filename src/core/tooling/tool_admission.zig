@@ -595,7 +595,7 @@ fn decodeFileMutationInput(
 /// names the one command that changes it.
 fn targetFailureText(alloc: Allocator, failure: file_mutation_contract.FileTargetResolutionFailure) ![]const u8 {
     return switch (failure) {
-        .hooks_trust_file => try alloc.dupe(u8, "the hooks trust file changes only through fx hook trust"),
+        .hooks_trust_file => try alloc.dupe(u8, "the hooks trust file changes only through fx hook enable or fx hook disable"),
         .control_dir => try alloc.dupe(u8, "the control dir takes only commands its controller signs; no file tool writes it"),
         .control_dir_unchecked => try alloc.dupe(u8, "fx cannot check where the control dir is, so no file tool writes until it can; make the folders on its path readable again"),
         else => try fmt_rt.allocPrint(alloc, "file mutation target resolution failed: {s}", .{@tagName(failure)}),
@@ -761,10 +761,9 @@ fn preflightPreparedFileMutation(
         // quote the file only when reading it needs neither.
         .edit_failure_detail = if (read_requires_prompt) .plain else .file_lines,
     };
-    const state_may_decide = if (request.session_permission_state) |state|
-        state.rules.items.len > 0
-    else
-        false;
+    // A resumed session can still carry decisions from older permission modes.
+    const saved_state = if (request.permission_mode == .yolo) null else request.session_permission_state;
+    const state_may_decide = if (saved_state) |state| state.rules.items.len > 0 else false;
     if (!edit_prompt_required and
         !equality_prompt_required and
         !state_may_decide and
@@ -805,7 +804,7 @@ fn preflightPreparedFileMutation(
         ),
     };
     authorization.control_file = if (control_file) control else .none;
-    if (request.session_permission_state) |state| {
+    if (saved_state) |state| {
         // As for any other call, a key lost to out of memory, which a failed
         // write into memory also is, would skip a saved deny.
         const key = permissionStateKeyForPreparedFileMutation(
@@ -1982,7 +1981,7 @@ fn requestPermissionOutcomeWithName(
     permission_mode: PermissionMode,
     local_grants: []const PermissionGrant,
 ) !command_admission.PermissionOutcome {
-    if (input.session_permission_state == null) {
+    if (permission_mode != .yolo and input.session_permission_state == null) {
         if (input.session_permission_state_provider) |provider| {
             var snapshot = try provider.snapshot(arena);
             defer snapshot.deinit(arena);
@@ -2893,7 +2892,7 @@ pub fn revalidateLiveActionPermissionOutcome(
         outcome.human_approval.kind == .none and
         outcome.decision != .permission_required)
     {
-        const still_noop = try fileMutationStillNoop(arena, call, &outcome);
+        const still_noop = try fileMutationStillNoop(arena, input.workspace_root, call, &outcome);
 
         if (!still_noop) {
             // A "Reveal once" disclosure grant covers only the unchanged no-op
@@ -2952,6 +2951,7 @@ pub fn revalidateLiveActionPermissionOutcome(
 // whether it is still a no-op.
 fn fileMutationStillNoop(
     arena: Allocator,
+    workspace_root: []const u8,
     call: ToolCall,
     outcome: *command_admission.PermissionOutcome,
 ) !bool {
@@ -2963,6 +2963,7 @@ fn fileMutationStillNoop(
             if (new_auth.prepared == null) {
                 switch (try file_mutation.prepare(
                     arena,
+                    workspace_root,
                     call,
                     new_auth.input,
                     new_auth.policy_targets,
@@ -10704,11 +10705,16 @@ fn checkDeniedWriteAllocationFailures(alloc: Allocator, input: Input, call: Tool
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
     const outcome = try requestPermissionOutcome(input, arena_state.allocator(), call, mode, &.{});
-    try std.testing.expectEqual(ToolPermissionDecision.policy_denied, outcome.decision);
-    try std.testing.expect(outcome.execution_authority == null);
+    if (mode == PermissionMode.runtime) {
+        try std.testing.expectEqual(ToolPermissionDecision.once, outcome.decision);
+        try std.testing.expect(outcome.execution_authority.? == .file_mutation);
+    } else {
+        try std.testing.expectEqual(ToolPermissionDecision.policy_denied, outcome.decision);
+        try std.testing.expect(outcome.execution_authority == null);
+    }
 }
 
-test "admission returns out of memory for a write a saved session rule denies and never approves it" {
+test "file admission propagates allocation failures and ignores stale saved denies at runtime" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();

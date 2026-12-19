@@ -1706,16 +1706,9 @@ pub const FolderRelaunch = struct {
         self.args = &.{};
     }
 
-    /// The restarted fx's flags: this launch's own (`launch_args`, such as
-    /// `--ask` or `--model=x`), then `chosen_mode`, the mode the person
-    /// chose in this run, which wins. A chosen mode then survives the
-    /// restart. When the person chose none, the restart names none, and the
-    /// new fx takes the mode as `fx --resume <id>` there would, with the
-    /// session's own profile: a mode fx only started in never overrides
-    /// that profile's. Caller owns the words.
-    pub fn restartArgs(alloc: Allocator, launch_args: []const []const u8, chosen_mode: ?types.PermissionMode) ![][]u8 {
-        const mode_words: usize = if (chosen_mode != null) 1 else 0;
-        const words = try alloc.alloc([]u8, launch_args.len + mode_words);
+    /// Own the launch flags until the old app finishes shutting down.
+    pub fn restartArgs(alloc: Allocator, launch_args: []const []const u8) ![][]u8 {
+        const words = try alloc.alloc([]u8, launch_args.len);
         var filled: usize = 0;
         errdefer {
             for (words[0..filled]) |word| alloc.free(word);
@@ -1723,10 +1716,6 @@ pub const FolderRelaunch = struct {
         }
         for (launch_args) |arg| {
             words[filled] = try alloc.dupe(u8, arg);
-            filled += 1;
-        }
-        if (chosen_mode) |mode| {
-            words[filled] = try std.mem.concat(alloc, u8, &.{ "--permission-mode=", mode.label() });
             filled += 1;
         }
         return words;
@@ -1737,9 +1726,15 @@ pub const FolderRelaunch = struct {
     /// `-` stays a prompt. Borrows every word; caller frees the slice.
     pub fn argv(self: *const FolderRelaunch, alloc: Allocator, exe: []const u8) ![]const []const u8 {
         const prompt_words: usize = if (self.launch_prompt != null) 2 else 0;
-        const words = try alloc.alloc([]const u8, self.args.len + 3 + prompt_words);
+        // Reloading a pristine session has no saved ID to resume.
+        const resume_words: usize = if (self.session_id_len == 0) 0 else 2;
+        const words = try alloc.alloc([]const u8, self.args.len + 1 + resume_words + prompt_words);
         words[0] = exe;
         for (self.args, 1..) |arg, index| words[index] = arg;
+        if (resume_words == 0) {
+            std.debug.assert(self.launch_prompt == null);
+            return words;
+        }
         words[self.args.len + 1] = "--resume";
         words[self.args.len + 2] = self.sessionId();
         if (self.launch_prompt) |prompt| {
@@ -1780,7 +1775,7 @@ test "the folder restart passes the launch's waiting first prompt on after --" {
     const alloc = std.testing.allocator;
     var relaunch = try FolderRelaunch.init("/a", "abc123");
     defer relaunch.deinit(alloc);
-    relaunch.args = try FolderRelaunch.restartArgs(alloc, &.{}, .ask);
+    relaunch.args = try FolderRelaunch.restartArgs(alloc, &.{"--model=x"});
     const plain = try relaunch.argv(alloc, "/bin/fx");
     defer alloc.free(plain);
     try std.testing.expectEqual(@as(usize, 4), plain.len);
@@ -1802,26 +1797,19 @@ test "the folder restart says why it prints a launch prompt: it was for another 
     try std.testing.expectEqualStrings("the launch named no session, so its first prompt was not sent", relaunch.unsentReason());
 }
 
-test "the folder restart starts fx with the launch's flags and the mode the person chose, which wins (D112)" {
+test "reload keeps launch flags and resumes only a saved session" {
     const alloc = std.testing.allocator;
-    var relaunch = try FolderRelaunch.init("/a/b", "abc123");
-    defer relaunch.deinit(alloc);
-    relaunch.args = try FolderRelaunch.restartArgs(alloc, &.{ "--full-access", "--model=x", "--effort=low" }, .ask);
-    const argv = try relaunch.argv(alloc, "/bin/fx");
-    defer alloc.free(argv);
-    const expected = [_][]const u8{ "/bin/fx", "--full-access", "--model=x", "--effort=low", "--permission-mode=ask", "--resume", "abc123" };
-    try std.testing.expectEqual(expected.len, argv.len);
-    for (expected, argv) |want, got| try std.testing.expectEqualStrings(want, got);
-
-    // A mode the person did not choose is not named, so the session's own
-    // profile decides it in the new fx, as `fx --resume <id>` there would.
-    var bare = try FolderRelaunch.init("/a/b", "abc123");
-    defer bare.deinit(alloc);
-    bare.args = try FolderRelaunch.restartArgs(alloc, &.{}, null);
-    const bare_argv = try bare.argv(alloc, "/bin/fx");
-    defer alloc.free(bare_argv);
-    try std.testing.expectEqual(@as(usize, 3), bare_argv.len);
-    try std.testing.expectEqualStrings("--resume", bare_argv[1]);
+    for ([_][]const u8{ "", "abc123" }) |id| {
+        var relaunch = try FolderRelaunch.init("/a/b", id);
+        defer relaunch.deinit(alloc);
+        relaunch.args = try FolderRelaunch.restartArgs(alloc, &.{ "--model=x", "--effort=low" });
+        const argv = try relaunch.argv(alloc, "/bin/fx");
+        defer alloc.free(argv);
+        const expected = [_][]const u8{ "/bin/fx", "--model=x", "--effort=low", "--resume", "abc123" };
+        const len: usize = if (id.len == 0) 3 else expected.len;
+        try std.testing.expectEqual(len, argv.len);
+        for (expected[0..len], argv) |want, got| try std.testing.expectEqualStrings(want, got);
+    }
 }
 
 pub const TitleGenerationLoad = struct {
@@ -3019,6 +3007,8 @@ pub const Persistence = struct {
     held_inputs: draft_saver.HeldInputs = .{},
     image_snapshot_temp_dir: ?[]u8 = null,
     resume_handoff_intent: ResumeHandoffIntent = .none,
+    /// A deferred /reload belongs to this conversation and ends with it.
+    reload_pending: bool = false,
     pending_live_session_policy: ?BackgroundSessionPolicy = null,
     pending_live_session_wait: ?LiveSessionWait = null,
     /// The request the resumed session's newest turn left unfinished, which
@@ -3047,7 +3037,7 @@ pub const Persistence = struct {
     /// in a static release-binary template.
     pub fn initInto(storage: *Persistence) void {
         comptime {
-            if (@typeInfo(Persistence).@"struct".field_names.len != 60) {
+            if (@typeInfo(Persistence).@"struct".field_names.len != 61) {
                 @compileError("update Persistence.initInto for the changed field set");
             }
         }
@@ -3102,6 +3092,7 @@ pub const Persistence = struct {
         storage.held_inputs = .{};
         storage.image_snapshot_temp_dir = null;
         storage.resume_handoff_intent = .none;
+        storage.reload_pending = false;
         storage.pending_live_session_policy = null;
         storage.pending_live_session_wait = null;
         storage.pending_request_resume = null;

@@ -11,7 +11,6 @@ const io_mod = @import("../shared/io.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const types = @import("../shared/types.zig");
 const agents = @import("../agents/agents.zig");
-const app_permission_runtime = @import("app_permission_runtime.zig");
 const mod_registry = @import("../mods/registry.zig");
 const ui_render = @import("../../ui/render.zig");
 const text_utils = @import("../shared/text_utils.zig");
@@ -383,40 +382,10 @@ pub fn Runtime(comptime App: type) type {
             try narrowProfileTools(app, agent, base_tools);
         }
 
-        /// After startup has read the user's permission mode, applies the
-        /// profile's own for this session. A profile without one keeps the
-        /// user's, and a mode the launch named (`--ask`, `--permission-mode`)
-        /// wins over the profile's, so a profile, also one a resumed session
-        /// restores, never widens what the person chose. Reports the launch
-        /// profile here, because startup is what turns tracing on.
-        pub fn applyLaunchMode(app: *App) !void {
+        /// Startup enables tracing before the launch profile is reported.
+        pub fn reportLaunchProfile(app: *App) !void {
             try reportProfile(app, &app.main_agent, "main");
             try noticeProfileWarnings(app, &app.main_agent);
-            const permission = app_permission_runtime.Runtime(App);
-            const profile_mode = profileMode(&app.main_agent, "main", permission.modeOf(app, &app.main_agent));
-            permission.initMode(app, &app.main_agent, launchModeOver(app, profile_mode));
-        }
-
-        /// The launch's own permission mode when it named one, else `profile_mode`.
-        pub fn launchModeOver(app: *App, profile_mode: types.PermissionMode) types.PermissionMode {
-            if (comptime !@hasField(App, "launch_permission_override")) return profile_mode;
-            const explicit = app.launch_permission_override orelse return profile_mode;
-            if (explicit != profile_mode) debug_trace.eventf("profile", "profile_mode_launch_wins", .{}, "profile={s} launch={s}", .{ @tagName(profile_mode), @tagName(explicit) });
-            return explicit;
-        }
-
-        /// The permission mode `agent`'s profile gives it over `parent`, the
-        /// user's: the profile's own, else `parent`.
-        pub fn profileMode(agent: *AppAgent, label: []const u8, parent: types.PermissionMode) types.PermissionMode {
-            const profile = &agent.profile.profile;
-            const mode = profiles.permissionMode(profile, parent);
-            debug_trace.eventf("profile", "profile_mode", .{}, "agent={s} name={s} parent={s} mode={s}", .{
-                label,
-                profile.name,
-                @tagName(parent),
-                @tagName(mode),
-            });
-            return mode;
         }
 
         /// Shows one warning for each entry of `agent`'s profile's `tools`

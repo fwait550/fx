@@ -633,17 +633,16 @@ describe("configured providers", () => {
     } finally { f.close(); }
   });
 
-  test("CLI selection creates an owned model key from workspace-only preferences", async () => {
+  test("CLI selection keeps the profile model and leaves legacy workspace preferences unchanged", async () => {
     const f = fixture();
     try {
-      delete (f.settings.models as any).remote;
       (f.settings as any).workspaces = { [f.workspace]: { models: { remote: "workspace-model" } } };
       f.save();
       const selection = await runFx(["provider", "remote"], { cwd: f.workspace, env: f.env });
       if (selection.code !== 0) throw new Error(selection.stdout + selection.stderr);
       const saved = JSON.parse(readFileSync(f.settingsPath, "utf8"));
       expect(saved.provider).toBe("remote");
-      expect(saved.models).toEqual({ local: "local-model", remote: "workspace-model" });
+      expect(saved.models).toEqual({ local: "local-model", remote: "remote-model" });
       expect(saved.workspaces[f.workspace].models.remote).toBe("workspace-model");
       expect(saved.providers).toEqual(f.settings.providers);
     } finally { f.close(); }
@@ -1002,15 +1001,16 @@ describe("configured providers", () => {
     } finally { f.close(); }
   }, 45000);
 
-  test("malformed workspace provider overrides fail before any network request", async () => {
+  test("malformed legacy workspace provider overrides cannot change the active connection", async () => {
     const f = fixture();
     try {
-      f.settings.provider = "gateway";
+      f.settings.provider = "remote";
       (f.settings as any).workspaces = { [f.workspace]: { provider: "local", permission_mode: "invalid" } };
       f.save();
-      const result = await runFx(["ask", "--json", "--no-save", "local-only prompt"], { cwd: f.workspace, env: f.env, timeoutMs: 10000 });
-      expect(result.code).not.toBe(0);
-      expect(f.requests).toHaveLength(0);
+      const result = await runFx(["ask", "--json", "--no-save", "profile model prompt"], { cwd: f.workspace, env: f.env, timeoutMs: 10000 });
+      expect(result.code).toBe(0);
+      expect(f.requests).toHaveLength(1);
+      expect(f.requests[0].body.model).toBe("remote-model");
     } finally { f.close(); }
   }, 15000);
 
@@ -1198,7 +1198,7 @@ describe("configured providers", () => {
       expect(status.provider_endpoint).toBe(f.settings.providers.local.base_url);
       expect(status.connected_providers).toContain("local");
       expect(status.connected_providers).not.toContain("shadow");
-      expect(result.stderr).toContain("~/.fx/settings.json is ignored: fx can't read it as settings");
+      expect(result.stderr).toBe("");
     } finally { f.close(); }
   });
 
@@ -1216,7 +1216,7 @@ describe("configured providers", () => {
       expect(result.code).toBe(0);
       const status = JSON.parse(result.stdout);
       expect(status.provider_endpoint).toBe(f.settings.providers.local.base_url);
-      expect(result.stderr).toContain("~/.fx/settings.json is ignored: fx can't read it as settings");
+      expect(result.stderr).toBe("");
     } finally { f.close(); }
   });
 

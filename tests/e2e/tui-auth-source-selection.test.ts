@@ -4447,7 +4447,7 @@ tmuxTest(
     const tokenPolls = () => oauth!.requests.filter((request) => request.grantType === "urn:ietf:params:oauth:grant-type:device_code").length;
     const pollsBefore = tokenPolls();
     await session.sendText("/resume");
-    await session.waitForPane((pane) => pane.includes("Sessions 2") && pane.includes("[Current workspace]") && pane.includes("[current]"), TIMEOUT);
+    await session.waitForPane((pane) => pane.includes("Sessions 2") && pane.includes("[Current folder]") && pane.includes("[current]"), TIMEOUT);
     await session.sendKeys("Down");
     await session.sendKeys("Enter");
     await session.waitForPane((pane) => pane.includes("Sign-in expired · waiting") && pane.includes("TEST-CODE"), TIMEOUT);

@@ -13,15 +13,13 @@ pub const Origin = enum {
     project,
     /// The top level of the profile `settings.json`.
     global,
-    /// This workspace's override inside the profile `settings.json`.
-    workspace,
     /// An `FX_*` variable set for this process.
     env,
     /// Nothing sets it, so fx uses its built-in value.
     default,
 };
 
-pub const Scope = enum { all, global, workspace };
+pub const Scope = enum { all, global };
 
 pub const Entry = struct {
     /// Dotted key under its current name, such as `status_line.context`.
@@ -38,8 +36,6 @@ pub const Files = struct {
     profile: ?std.json.Value = null,
     /// The parsed project `.fx.json`, or null when it is absent.
     project: ?std.json.Value = null,
-    /// The workspace whose override applies, as `workspaces` stores it.
-    workspace_root: []const u8,
 };
 
 pub const Entries = struct {
@@ -52,10 +48,8 @@ pub const Entries = struct {
     }
 };
 
-/// Every value set in `files` for `scope`, lowest precedence first: the
-/// project-safe keys of `.fx.json`, the profile's own settings, then this
-/// workspace's override. A key that repeats takes its last entry. Unknown and
-/// retired keys are left out; `settings_keys.findUnknown` reports them.
+/// Collects project-safe values from `.fx.json` for `.all`, followed by
+/// profile settings. The last entry wins. Unknown and retired keys are omitted.
 /// Caller deinits the result, whose values borrow from `files`.
 pub fn collect(alloc: Allocator, files: Files, scope: Scope) !Entries {
     return collectFor(alloc, files, scope, experiment_build.included);
@@ -74,14 +68,7 @@ fn collectFor(alloc: Allocator, files: Files, scope: Scope, comptime include_exp
         }
     }
     if (files.profile) |profile| {
-        if (profile == .object) {
-            if (scope != .workspace) try appendSettings(alloc, &list, profile.object, .global, include_experiments);
-            if (scope != .global) {
-                if (workspaceOverride(profile.object, files.workspace_root)) |override| {
-                    try appendSettings(alloc, &list, override, .workspace, include_experiments);
-                }
-            }
-        }
+        if (profile == .object) try appendSettings(alloc, &list, profile.object, .global, include_experiments);
     }
     return .{ .items = try list.toOwnedSlice(alloc) };
 }
@@ -130,14 +117,6 @@ fn overriddenLater(rest: []const Entry, key: []const u8) bool {
     return false;
 }
 
-fn workspaceOverride(profile: std.json.ObjectMap, workspace_root: []const u8) ?std.json.ObjectMap {
-    const workspaces = profile.get("workspaces") orelse return null;
-    if (workspaces != .object) return null;
-    const override = workspaces.object.get(workspace_root) orelse return null;
-    if (override != .object) return null;
-    return override.object;
-}
-
 fn appendSettings(alloc: Allocator, list: *std.ArrayList(Entry), object: std.json.ObjectMap, origin: Origin, comptime include_experiments: bool) !void {
     const key_list = comptime settings_keys.keysFor(include_experiments);
     var iterator = object.iterator();
@@ -149,10 +128,6 @@ fn appendSettings(alloc: Allocator, list: *std.ArrayList(Entry), object: std.jso
             .profile => if (origin == .project) continue,
             .project_safe => {},
         }
-        // fx reads such a key only from the profile's top level.
-        if (origin == .workspace and key.top_level_only) continue;
-        // Workspace overrides are shown as their own origin.
-        if (std.mem.eql(u8, name, "workspaces")) continue;
         if (key.renamedTo()) |current| {
             try appendRenamed(alloc, list, entry.value_ptr.*, object.get(current), settings_keys.findIn(&key_list, current).?, origin);
             continue;
@@ -179,10 +154,10 @@ fn appendRenamed(
     const shadow: ?std.json.ObjectMap = if (current) |value| (if (value == .object) value.object else null) else null;
     var iterator = older.object.iterator();
     while (iterator.next()) |child| {
-        if (!key.hasChild(child.key_ptr.*)) continue;
-        if (shadow) |object| if (object.contains(child.key_ptr.*)) continue;
-        if (settings_keys.badOlderSwitch(key, child.key_ptr.*, child.value_ptr.*)) continue;
-        const child_key = try std.mem.concat(alloc, u8, &.{ key.name, ".", child.key_ptr.* });
+        const name = key.visibleChild(older.object, child.key_ptr.*, shadow) orelse continue;
+        if (!key.hasChild(name)) continue;
+        if (settings_keys.badOlderSwitch(key, name, child.value_ptr.*)) continue;
+        const child_key = try std.mem.concat(alloc, u8, &.{ key.name, ".", name });
         defer alloc.free(child_key);
         try appendValue(alloc, list, child_key, child.value_ptr.*, origin, null);
     }
@@ -200,10 +175,12 @@ fn appendValue(
         var iterator = value.object.iterator();
         while (iterator.next()) |child| {
             if (std.mem.eql(u8, key, "tool_placement") and @import("tool_placement.zig").disabled(child.key_ptr.*)) continue;
+            var name = child.key_ptr.*;
             if (setting) |known| {
-                if (known.children().len > 0 and !known.hasChild(child.key_ptr.*)) continue;
+                if (known.children().len > 0 and !known.hasChild(name)) continue;
+                name = known.visibleChild(value.object, name, null) orelse continue;
             }
-            const child_key = try std.mem.concat(alloc, u8, &.{ key, ".", child.key_ptr.* });
+            const child_key = try std.mem.concat(alloc, u8, &.{ key, ".", name });
             defer alloc.free(child_key);
             try appendValue(alloc, list, child_key, child.value_ptr.*, origin, null);
         }
@@ -231,7 +208,7 @@ test "entries follow precedence and flatten nested values" {
     );
     defer project.deinit();
 
-    var entries = try collect(alloc, .{ .profile = profile.value, .project = project.value, .workspace_root = "/w" }, .all);
+    var entries = try collect(alloc, .{ .profile = profile.value, .project = project.value }, .all);
     defer entries.deinit(alloc);
 
     const expected = [_]struct { key: []const u8, origin: Origin }{
@@ -241,8 +218,6 @@ test "entries follow precedence and flatten nested values" {
         .{ .key = "status_line.context", .origin = .global },
         .{ .key = "models.codex", .origin = .global },
         .{ .key = "provider_order", .origin = .global },
-        .{ .key = "fast_mode", .origin = .workspace },
-        .{ .key = "effort", .origin = .workspace },
     };
     try std.testing.expectEqual(expected.len, entries.items.len);
     for (expected, entries.items) |want, got| {
@@ -260,14 +235,13 @@ test "an older name shows under the current one, which wins any value both set" 
         \\ "workspaces":{"/w":{"notifications":{"turn_end":true}}}}
     );
     defer profile.deinit();
-    var entries = try collect(alloc, .{ .profile = profile.value, .workspace_root = "/w" }, .all);
+    var entries = try collect(alloc, .{ .profile = profile.value }, .all);
     defer entries.deinit(alloc);
 
     const expected = [_]struct { key: []const u8, value: bool, origin: Origin }{
         .{ .key = "status_line.context", .value = true, .origin = .global },
         .{ .key = "status_line.session", .value = true, .origin = .global },
         .{ .key = "sound.max", .value = true, .origin = .global },
-        .{ .key = "sound.turn_end", .value = true, .origin = .workspace },
     };
     try std.testing.expectEqual(expected.len, entries.items.len);
     for (expected, entries.items) |want, got| {
@@ -277,7 +251,25 @@ test "an older name shows under the current one, which wins any value both set" 
     }
 }
 
-test "scopes pick the profile's own settings or this workspace's override" {
+test "statusline folder is listed once under the current name" {
+    const alloc = std.testing.allocator;
+    for ([_][]const u8{
+        "{\"status_line\":{\"workspace\":false}}",
+        "{\"statusLine\":{\"workspace\":false}}",
+        "{\"statusLine\":{\"workspace\":true},\"status_line\":{\"workspace\":false}}",
+        "{\"status_line\":{\"workspace\":true,\"folder\":false},\"statusLine\":{\"workspace\":true}}",
+    }) |text| {
+        var profile = try parseForTest(text);
+        defer profile.deinit();
+        var entries = try collect(alloc, .{ .profile = profile.value }, .all);
+        defer entries.deinit(alloc);
+        try std.testing.expectEqual(1, entries.items.len);
+        try std.testing.expectEqualStrings("status_line.folder", entries.items[0].key);
+        try std.testing.expect(!entries.items[0].value.bool);
+    }
+}
+
+test "global scope includes only profile settings" {
     const alloc = std.testing.allocator;
     var profile = try parseForTest(
         \\{"fast_mode":true,"workspaces":{"/w":{"effort":"high"}}}
@@ -287,42 +279,31 @@ test "scopes pick the profile's own settings or this workspace's override" {
         \\{"max_agent_steps":5}
     );
     defer project.deinit();
-    const files: Files = .{ .profile = profile.value, .project = project.value, .workspace_root = "/w" };
+    const files: Files = .{ .profile = profile.value, .project = project.value };
 
     var global = try collect(alloc, files, .global);
     defer global.deinit(alloc);
     try std.testing.expectEqual(@as(usize, 1), global.items.len);
     try std.testing.expectEqualStrings("fast_mode", global.items[0].key);
 
-    var workspace = try collect(alloc, files, .workspace);
-    defer workspace.deinit(alloc);
-    try std.testing.expectEqual(@as(usize, 1), workspace.items.len);
-    try std.testing.expectEqualStrings("effort", workspace.items[0].key);
-
-    var none = try collect(alloc, .{ .workspace_root = "/w" }, .all);
+    var none = try collect(alloc, .{}, .all);
     defer none.deinit(alloc);
     try std.testing.expectEqual(@as(usize, 0), none.items.len);
 }
 
-test "a workspace override never shows a key that only the top level sets" {
+test "retired settings never appear in collected entries" {
     const alloc = std.testing.allocator;
     var profile = try parseForTest(
-        \\{"fast_talker":{"codex":{"model":"top/model"}},
+        \\{"fast_talker":{"codex":{"model":"top/model"}},"additional_directories":["/other"],
+        \\ "permission":{"allow":["Read"]},"permission_mode":"yolo","review_model":"ignored/model","yolo_acknowledged":true,
         \\ "workspaces":{"/w":{"fast_talker":{"codex":{"model":"ignored/model"}},
         \\ "gateway_endpoint":{"base_url":"http://127.0.0.1:1"},"providers":{"local":{}},
         \\ "shortcuts":{"alt+m":"/fast"},"effort":"high"}}}
     );
     defer profile.deinit();
-    const files: Files = .{ .profile = profile.value, .workspace_root = "/w" };
-
-    var workspace = try collect(alloc, files, .workspace);
-    defer workspace.deinit(alloc);
-    try std.testing.expectEqual(@as(usize, 1), workspace.items.len);
-    try std.testing.expectEqualStrings("effort", workspace.items[0].key);
-
-    var all = try collect(alloc, files, .all);
+    var all = try collect(alloc, .{ .profile = profile.value }, .all);
     defer all.deinit(alloc);
-    try std.testing.expectEqual(@as(usize, 2), all.items.len);
+    try std.testing.expectEqual(@as(usize, 1), all.items.len);
     try std.testing.expectEqualStrings("fast_talker.codex.model", all.items[0].key);
     try std.testing.expectEqualStrings("top/model", all.items[0].value.string);
     try std.testing.expectEqual(Origin.global, all.items[0].origin);
@@ -336,22 +317,33 @@ test "lookup keeps the entry fx uses for each key under the name" {
         \\ "workspaces":{"/w":{"fast_mode":false,"status_line":{"context":false}}}}
     );
     defer profile.deinit();
-    var entries = try collect(alloc, .{ .profile = profile.value, .workspace_root = "/w" }, .all);
+    var project = try parseForTest(
+        \\{"provider_order":["y"]}
+    );
+    defer project.deinit();
+    var entries = try collect(alloc, .{ .profile = profile.value, .project = project.value }, .all);
     defer entries.deinit(alloc);
+
+    const order = try lookup(alloc, entries.items, "provider_order");
+    defer alloc.free(order);
+    try std.testing.expectEqual(@as(usize, 1), order.len);
+    try std.testing.expectEqual(Origin.global, order[0].origin);
+    try std.testing.expectEqualStrings("x", order[0].value.array.items[0].string);
 
     const fast = try lookup(alloc, entries.items, "fast_mode");
     defer alloc.free(fast);
     try std.testing.expectEqual(@as(usize, 1), fast.len);
-    try std.testing.expectEqual(Origin.workspace, fast[0].origin);
-    try std.testing.expect(!fast[0].value.bool);
+    try std.testing.expectEqual(Origin.global, fast[0].origin);
+    try std.testing.expect(fast[0].value.bool);
 
     const status = try lookup(alloc, entries.items, "status_line");
     defer alloc.free(status);
     try std.testing.expectEqual(@as(usize, 2), status.len);
-    try std.testing.expectEqualStrings("status_line.session", status[0].key);
+    try std.testing.expectEqualStrings("status_line.context", status[0].key);
     try std.testing.expectEqual(Origin.global, status[0].origin);
-    try std.testing.expectEqualStrings("status_line.context", status[1].key);
-    try std.testing.expectEqual(Origin.workspace, status[1].origin);
+    try std.testing.expect(status[0].value.bool);
+    try std.testing.expectEqualStrings("status_line.session", status[1].key);
+    try std.testing.expectEqual(Origin.global, status[1].origin);
 
     const provider = try lookup(alloc, entries.items, "provider");
     defer alloc.free(provider);
@@ -373,7 +365,7 @@ test "collect frees its keys when it runs out of memory" {
         @import("../shared/testing_allocator.zig").no_resize,
         struct {
             fn run(alloc: Allocator, value: std.json.Value) !void {
-                var entries = try collect(alloc, .{ .profile = value, .workspace_root = "/w" }, .all);
+                var entries = try collect(alloc, .{ .profile = value }, .all);
                 entries.deinit(alloc);
             }
         }.run,
@@ -388,7 +380,7 @@ test "stable collect omits experimental and experimental-only secondary settings
         \\ "experimental":{"hooks":true,"mods":true,"sandbox_execution":true}}
     );
     defer profile.deinit();
-    var entries = try collectFor(alloc, .{ .profile = profile.value, .workspace_root = "/w" }, .all, false);
+    var entries = try collectFor(alloc, .{ .profile = profile.value }, .all, false);
     defer entries.deinit(alloc);
     try std.testing.expectEqual(@as(usize, 1), entries.items.len);
     try std.testing.expectEqualStrings("fast_mode", entries.items[0].key);

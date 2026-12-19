@@ -91,7 +91,6 @@ const VisualEpochResetTrigger = enum {
 const FrameAttemptResult = struct {
     shadow_state: render_engine.terminal_diff.ShadowCommitState,
     animation_visible: bool,
-    yolo_warning_visible: bool = false,
     pending_prompt_presented: bool = false,
     file_picker_receipt: ?input_completion_runtime.FilePickerReceipt = null,
     /// What this frame showed of an approval, inline or on its own screen,
@@ -335,7 +334,6 @@ fn buildPendingCardProjection(
     };
 }
 
-/// The footer's hook working line: a running `/hook` command, or else a running `/trust` step.
 /// The status note to show, unless a newer MCP message took its place in the status line, so the newest message
 /// shows there whichever kind it is.
 fn statusNoteText(app: anytype) []const u8 {
@@ -347,11 +345,7 @@ fn statusNoteText(app: anytype) []const u8 {
 
 fn hookStatusText(app: anytype) []const u8 {
     const App = @TypeOf(app.*);
-    if (comptime @hasField(App, "hook_job")) {
-        const text = app.hook_job.statusText();
-        if (text.len > 0) return text;
-    }
-    if (comptime @hasField(App, "folder_trust")) return app.folder_trust.statusText();
+    if (comptime @hasField(App, "hook_job")) return app.hook_job.statusText();
     return "";
 }
 
@@ -923,7 +917,6 @@ pub fn Runtime(comptime App: type) type {
             shimmer_pos: i16,
             steering: *const SteeringProjection,
         ) render_input.RenderContext {
-            const copy_query = app.input_runtime.picker.activeCopyPickerQuery(&app.input_runtime.edit_state);
             const model_query = input_completion_runtime.CompletionRuntime(App).modelPickerQuery(app);
             // A switch ends a wait for the person's answer, so its pickers show during the turn.
             const provider_picker_during_turn = app_auth_runtime.Runtime(App).requestWaitsForAnswer(app, agent);
@@ -989,19 +982,7 @@ pub fn Runtime(comptime App: type) type {
                 }
             }
 
-            var copy_picker_failed = false;
-            if (copy_query) |query| {
-                picker_items = input_completion_runtime.CompletionRuntime(App).copyPickerCompletions(app, agent) catch |err| blk: {
-                    debug_trace.logf("input", "copy picker failed err={s}", .{@errorName(err)});
-                    copy_picker_failed = true;
-                    break :blk &.{};
-                };
-                picker_index = input_completion_runtime.CompletionRuntime(App).copyPickerIndex(app, picker_items);
-                picker_window_start = input_completion_runtime.CompletionRuntime(App).copyPickerWindowStart(app, picker_items.len, picker_index);
-                picker_anchor = query.token_start;
-            }
-
-            const provider_query = if (model_query == null and copy_query == null)
+            const provider_query = if (model_query == null)
                 provider_picker_runtime.Runtime(App).columnQuery(app)
             else
                 null;
@@ -1046,7 +1027,7 @@ pub fn Runtime(comptime App: type) type {
             }
 
             const completion_rt = input_completion_runtime.CompletionRuntime(App);
-            const file_query = if (copy_query == null and model_query == null and provider_query == null and completion_rt.hasFileQuery(app))
+            const file_query = if (model_query == null and provider_query == null and completion_rt.hasFileQuery(app))
                 app.input_runtime.picker.activeFilePickerQuery(&app.input_runtime.edit_state)
             else
                 null;
@@ -1089,12 +1070,6 @@ pub fn Runtime(comptime App: type) type {
                 );
 
             const upgrade_label = app.upgrader.statusLabel(upgrade_status_buf);
-            const yolo_warning_active =
-                if (comptime @hasField(App, "permission_state") and
-                @hasField(App, "permission_engine"))
-                    app_permission_runtime.Runtime(App).yoloWarningActive(app)
-                else
-                    false;
             // The settings menu reads the screen model's capabilities, which are the visible ones unless a picker shows another model.
             const settings_capabilities = if (std.mem.eql(u8, visible_model, provider_runtime.model(app))) visible_capabilities else null;
             const settings_snapshot = app_commands.settingsCatalogSnapshotFrom(app, settings_capabilities);
@@ -1174,7 +1149,6 @@ pub fn Runtime(comptime App: type) type {
                 .model = visible_model,
                 .pending_images = agent.pending_images.items,
                 // The agent on screen's own mode.
-                .permission_mode = app_permission_runtime.Runtime(App).currentMode(app),
                 .steering_messages = steering.messages,
                 .steering_waits_for_boundary = steering.waits_for_boundary,
                 .fast_indicator_active = fast_indicator_active,
@@ -1183,11 +1157,10 @@ pub fn Runtime(comptime App: type) type {
                 .ctrl_c_pending = app.input_runtime.gestures.ctrlCExitArmed(),
                 .shimmer_pos = shimmer_pos,
                 .now_ms = now_ms,
-                .model_query_active = copy_query != null or (model_query != null and !effort_command_without_levels),
-                .copy_query_active = copy_query != null,
+                .model_query_active = model_query != null and !effort_command_without_levels,
                 .model_picker_stage = model_picker_stage,
                 .model_completions_loading = if (model_query != null and model_picker_stage == .model) app.isModelCacheLoading() else false,
-                .model_completions_failed = copy_picker_failed or (copy_query != null and app.input_runtime.picker.draft.copy_snapshot_stale) or (if (model_query != null and model_picker_stage == .model) app.isModelCacheFailed() else false),
+                .model_completions_failed = model_query != null and model_picker_stage == .model and app.isModelCacheFailed(),
                 .model_completions = picker_items,
                 .model_completion_index = picker_index,
                 .model_completion_window_start = picker_window_start,
@@ -1319,14 +1292,6 @@ pub fn Runtime(comptime App: type) type {
                 .status_note = statusNoteText(app),
                 .status_note_warns = if (comptime @hasField(App, "status_note")) app.status_note.warns() else false,
                 .gate_status = if (comptime @hasField(App, "hook_gate")) app.hook_gate.statusText() else "",
-                .danger_status = if (yolo_warning_active)
-                    app_permission_runtime.yolo_warning_text
-                else
-                    "",
-                .danger_status_compact = if (yolo_warning_active)
-                    app_permission_runtime.yolo_warning_compact_text
-                else
-                    "",
                 .esc_clear_armed = app.input_runtime.gestures.escapeClearArmed(),
                 .esc_interrupt_armed = app.input_runtime.gestures.escapeInterruptArmed(),
                 .question = shownQuestion(app, agent),
@@ -1539,15 +1504,6 @@ pub fn Runtime(comptime App: type) type {
                 if (result.pending_prompt_presented) {
                     App.notePendingFrameCommitted(app, agent);
                 }
-            }
-            if (comptime @hasField(App, "permission_state") and
-                @hasField(App, "permission_engine"))
-            {
-                app_permission_runtime.Runtime(App).noteFrameCommitted(
-                    app,
-                    app_permission_runtime.monotonicMillis(),
-                    result.yolo_warning_visible,
-                );
             }
             if (comptime has_resize_lifecycle) {
                 shell_runtime.acknowledgeResizeFrameCommit(&app.shell, resize_commit);
@@ -2432,8 +2388,6 @@ pub fn Runtime(comptime App: type) type {
                 // A waiting row changes only on its beat, which the event loop wakes for (`requestWaitRowDue`).
                 .animation_visible = (frame_ctx.activity_result.painted and !render_input.waitHoldsRow(footer_ctx)) or
                     footer_frame.composed.loading_marker_visible,
-                .yolo_warning_visible = !render_reconciliation.alternate_screen_owns_rendering and
-                    footer_frame.composed.danger_status_visible,
                 // The committed pending UI permits adoption even when its preview
                 // would overwrite the flow endpoint. Adoption writes the real card.
                 .pending_prompt_presented = pending_submission_card and (pending_paint_ctx != null or pending_preview_deferred),
@@ -4732,7 +4686,7 @@ test "a pending card keeps the blank row above the thinking row" {
     const summary = "  6m 25s (↑14 ↓30k)\n";
     const card = "┃ it's really nice now . were u able to animate favicon?\n";
     inline for (.{ PendingCardKind.submitted_prompt, PendingCardKind.steering }) |kind| {
-        const activity_and_footer = pendingCardActivityRow(kind) ++ "\n\n┃\n\nrun /login · ask · test-model\n";
+        const activity_and_footer = pendingCardActivityRow(kind) ++ "\n\n┃\n\nrun /login · test-model\n";
         // Eight rows leave the card no row between the summary's separator and
         // the gap, so the card waits for the transcript instead of touching
         // the thinking row.
@@ -4764,7 +4718,7 @@ test "a pending card on an empty transcript keeps the blank row above the thinki
             "\n" ++
             "┃\n" ++
             "\n" ++
-            "run /login · ask · test-model\n" ++
+            "run /login · test-model\n" ++
             text_utils.repeat("\n", 17);
         try expectPendingCardFramesAfter(.empty, kind, 24, message, frame, frame);
     }
@@ -4783,7 +4737,7 @@ test "a wrapped pending card keeps its rows when the transcript writes it" {
             "\n" ++
             "┃\n" ++
             "\n" ++
-            "run /login · ask · test-model\n";
+            "run /login · test-model\n";
         // A full pane: the frame scrolls the transcript up to fit both card rows.
         const full = "previous answer\n" ++ "\n" ++ card_to_footer;
         // A pane with room below the summary: nothing scrolls.
@@ -4807,7 +4761,7 @@ test "a wrapped pending card keeps its rows when the transcript writes it" {
             "\n" ++
             "┃\n" ++
             "\n" ++
-            "run /login · ask · test-model\n";
+            "run /login · test-model\n";
         try expectPendingCardFrames(kind, 12, wide, wide_frame, wide_frame);
     }
 }
@@ -5100,7 +5054,7 @@ test "turning the message background on repaints the sent messages on screen at 
 
 test "pending steering keeps every row above the thinking row after a terminal reset" {
     const alloc = std.testing.allocator;
-    const activity_and_footer = "\n• Working\n\n┃\n\nrun /login · ask · test-model\n";
+    const activity_and_footer = "\n• Working\n\n┃\n\nrun /login · test-model\n";
     // Two queued messages, stacked.
     const stacked = try pendingSteeringRowsAfterReset(alloc, 12, .turn_summary, &.{ "SKILL_3_OLDER", "SKILL_4_NEWER" });
     defer alloc.free(stacked);
@@ -5133,7 +5087,7 @@ test "pending steering after a reset keeps every row when the turn's prompt ends
     const alloc = std.testing.allocator;
     const wrapped_message = "let's take it further though, and have astra implement it. have it be super careful, with lots of tests";
     const prompt_to_footer = "\n┃ run the tests\n\n";
-    const activity_and_footer = "\n• Working\n\n┃\n\nrun /login · ask · test-model\n";
+    const activity_and_footer = "\n• Working\n\n┃\n\nrun /login · test-model\n";
     const stacked_cards = "┃ SKILL_3_OLDER\n\n┃ SKILL_4_NEWER\n";
     const wrapped_card =
         "┃ let's take it further though, and have astra implement it. have it be super\n" ++
@@ -7027,7 +6981,6 @@ test "core.app_render_runtime keeps configured controls visible while model capa
         false,
         ctx.has_api_key,
         ctx.model,
-        ctx.permission_mode,
         ctx.fast_indicator_active,
         ctx.effort,
         ctx.model_supports_effort,
@@ -7036,7 +6989,7 @@ test "core.app_render_runtime keeps configured controls visible while model capa
         &hint_buf,
     );
     try std.testing.expectEqualStrings(
-        "run /login · ask · opus 4.8 · xhigh · ⚡︎",
+        "run /login · opus 4.8 · xhigh · ⚡︎",
         line,
     );
 }
@@ -7399,7 +7352,6 @@ test "core.app_render_runtime projects Opus 4.8 one million token context to foo
         false,
         true,
         "anthropic/claude-opus-4.8",
-        .ask,
         false,
         .auto,
         true,
@@ -7407,7 +7359,7 @@ test "core.app_render_runtime projects Opus 4.8 one million token context to foo
         100,
         &buf,
     );
-    try std.testing.expectEqualStrings("ask · opus 4.8 · 43k/1000k 4%", line);
+    try std.testing.expectEqualStrings("opus 4.8 · 43k/1000k 4%", line);
 }
 
 test "core.app_render_runtime uses Gateway context window from resolved capabilities" {

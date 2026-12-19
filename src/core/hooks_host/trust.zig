@@ -1,7 +1,5 @@
-//! The trust file, `~/.fx/hooks-trust.json`: the folders the person trusted, the hook files they approved with a
-//! hash of each file's hooks, and the hooks they disabled for a workspace. `decide` is the one rule that says whether
-//! the hooks of one hook file run (`tests/tla/hooks/FolderTrust.tla` NoRepoHookInUntrustedFolder and
-//! NoHookFromChangedFile).
+//! Hook approvals and per-workspace switches in `~/.fx/hooks-trust.json`.
+//! Old folder entries round-trip for older clients and grant no authority.
 
 const std = @import("std");
 const fmt_rt = @import("../shared/fmt_rt.zig");
@@ -41,27 +39,14 @@ pub fn path(alloc: std.mem.Allocator, home: []const u8) ![]u8 {
     return profile_paths.rootPath(alloc, home, &.{trust_file_name});
 }
 
-/// Who owns a hook file, which decides whether its hooks also need the folder's trust. A file in the workspace is
-/// repo content: anyone who can commit to the repo writes it. The person's own files live in their profile and home.
-pub const Owner = enum { person, repo };
-
-pub fn ownerOf(layer: hooks.config.Layer) Owner {
-    return switch (layer) {
-        .project => .repo,
-        .profile, .workspace => .person,
-    };
-}
-
-/// Whether the hooks of one hook file run now: approved and unchanged, never approved (or in a folder the person did
-/// not trust), or changed since the person approved them.
+/// Whether a hook is approved and unchanged, waiting for approval, or changed.
 pub const FileState = enum { runs, waits_for_trust, changed };
 
-/// What one approval is for: a hook file, and, for the hooks that the profile file keeps for one workspace, that
-/// workspace. Both strings are borrowed.
-pub const Source = struct { path: []const u8, workspace: ?[]const u8 = null };
+/// A missing id identifies a legacy approval of a whole source. Strings are borrowed.
+pub const Source = struct { path: []const u8, workspace: ?[]const u8 = null, id: ?[]const u8 = null };
 
-/// One approved hook source and the hash of its hooks when the person approved it. Owns its strings.
-pub const Approval = struct { path: []u8, workspace: ?[]u8, hooks_sha256: HashHex };
+/// Owns its strings.
+pub const Approval = struct { path: []u8, workspace: ?[]u8, id: ?[]u8, hooks_sha256: HashHex };
 
 /// One hook the person disabled for one workspace. Both strings are owned.
 pub const Disabled = struct { workspace: []u8, id: []u8 };
@@ -72,16 +57,16 @@ const LegacyEntry = struct { digest: HashHex, label: []u8, identity: ?[]u8, by_a
 
 /// Everything the trust file holds. Owns its memory; free it with deinit.
 pub const Store = struct {
-    /// Real paths of the folders the person trusted.
-    folders: collections.List([]u8) = .empty,
+    /// Preserved for older versions only.
+    legacy_folders: collections.List([]u8) = .empty,
     approved: collections.List(Approval) = .empty,
     /// One entry per workspace and hook id.
     disabled: collections.List(Disabled) = .empty,
     legacy: collections.List(LegacyEntry) = .empty,
 
     pub fn deinit(self: *Store, alloc: std.mem.Allocator) void {
-        for (self.folders.items) |folder| alloc.free(folder);
-        self.folders.deinit(alloc);
+        for (self.legacy_folders.items) |folder| alloc.free(folder);
+        self.legacy_folders.deinit(alloc);
         for (self.approved.items) |approval| freeApproval(alloc, approval);
         self.approved.deinit(alloc);
         for (self.disabled.items) |item| {
@@ -95,41 +80,6 @@ pub const Store = struct {
         }
         self.legacy.deinit(alloc);
         self.* = undefined;
-    }
-
-    pub fn isFolderTrusted(self: *const Store, folder: []const u8) bool {
-        for (self.folders.items) |item| {
-            if (std.mem.eql(u8, item, folder)) return true;
-        }
-        return false;
-    }
-
-    /// Records that the person trusted `folder`. Returns whether the store changed.
-    pub fn trustFolder(self: *Store, alloc: std.mem.Allocator, folder: []const u8) std.mem.Allocator.Error!bool {
-        if (self.isFolderTrusted(folder)) return false;
-        const copy = try alloc.dupe(u8, folder);
-        errdefer alloc.free(copy);
-        try self.folders.append(alloc, copy);
-        return true;
-    }
-
-    /// Forgets `folder` and the approvals of `repo_files`, the folder's own hook files. Returns whether the store changed.
-    pub fn untrustFolder(self: *Store, alloc: std.mem.Allocator, folder: []const u8, repo_files: []const []const u8) bool {
-        var changed = false;
-        var index: usize = 0;
-        while (index < self.folders.items.len) {
-            if (std.mem.eql(u8, self.folders.items[index], folder)) {
-                alloc.free(self.folders.orderedRemove(index));
-                changed = true;
-            } else index += 1;
-        }
-        for (repo_files) |file_path| {
-            if (self.approvalIndex(.{ .path = file_path })) |found| {
-                freeApproval(alloc, self.approved.orderedRemove(found));
-                changed = true;
-            }
-        }
-        return changed;
     }
 
     /// The hash the person approved for `source`, or null when they never approved it.
@@ -152,14 +102,16 @@ pub const Store = struct {
         errdefer alloc.free(path_copy);
         const workspace_copy = if (source.workspace) |workspace| try alloc.dupe(u8, workspace) else null;
         errdefer if (workspace_copy) |copy| alloc.free(copy);
-        try self.approved.append(alloc, .{ .path = path_copy, .workspace = workspace_copy, .hooks_sha256 = text });
+        const id_copy = if (source.id) |id| try alloc.dupe(u8, id) else null;
+        errdefer if (id_copy) |copy| alloc.free(copy);
+        try self.approved.append(alloc, .{ .path = path_copy, .workspace = workspace_copy, .id = id_copy, .hooks_sha256 = text });
         return true;
     }
 
     fn approvalIndex(self: *const Store, source: Source) ?usize {
         for (self.approved.items, 0..) |entry, index| {
             if (!std.mem.eql(u8, entry.path, source.path)) continue;
-            if (!optionalEql(entry.workspace, source.workspace)) continue;
+            if (!optionalEql(entry.workspace, source.workspace) or !optionalEql(entry.id, source.id)) continue;
             return index;
         }
         return null;
@@ -199,6 +151,7 @@ pub const Store = struct {
 fn freeApproval(alloc: std.mem.Allocator, approval: Approval) void {
     alloc.free(approval.path);
     if (approval.workspace) |workspace| alloc.free(workspace);
+    if (approval.id) |id| alloc.free(id);
 }
 
 fn optionalEql(a: ?[]const u8, b: ?[]const u8) bool {
@@ -207,14 +160,16 @@ fn optionalEql(a: ?[]const u8, b: ?[]const u8) bool {
     return std.mem.eql(u8, left, right);
 }
 
-/// Whether the hooks of one hook source run. A repo file's hooks need the folder's trust, and every file's hooks run
-/// only while the hash the person approved is the hash of its hooks now. It reads nothing but its arguments, so every
-/// check (at load, at each turn's refresh, and right before each hook starts) gives the same answer for the same facts.
-pub fn decide(store: *const Store, owner: Owner, folder_trusted: bool, source: Source, hooks_sha256: Hash) FileState {
-    if (owner == .repo and !folder_trusted) return .waits_for_trust;
-    const approved = store.approvalOf(source) orelse return .waits_for_trust;
-    const now = hex(hooks_sha256);
-    return if (std.mem.eql(u8, &approved, &now)) .runs else .changed;
+/// A named approval supersedes an older file approval for that hook only. The caller
+/// checks the same rule at load time and again immediately before launch.
+pub fn decide(store: *const Store, source: Source, hook_hash: Hash, file_hash: Hash) FileState {
+    if (store.approvalOf(source)) |approved| {
+        return if (std.mem.eql(u8, &approved, &hex(hook_hash))) .runs else .changed;
+    }
+    // Old workspace entries covered a removed section of the profile. Only a
+    // whole-file approval for this exact path covers the remaining layers.
+    const legacy = store.approvalOf(.{ .path = source.path }) orelse return .waits_for_trust;
+    return if (std.mem.eql(u8, &legacy, &hex(file_hash))) .runs else .changed;
 }
 
 /// The hash of a hook file's hooks of `layer`: the id and the `hook.hash` of each, in file order. `hook.hash` leaves
@@ -234,67 +189,6 @@ pub fn hooksSha256(file_hooks: []const hooks.config.Hook, layer: hooks.config.La
     var out: Hash = undefined;
     hasher.final(&out);
     return out;
-}
-
-/// Why fx does not trust a folder as a whole: trusting the filesystem root, a parent of the home folder, or a folder
-/// inside the profile would trust far more than one project.
-pub const FolderRefusal = enum { filesystem_root, parent_of_home, inside_profile };
-
-/// The refusal for `folder`, or null when the person may trust it. Every path is a real path; a trailing `/` is ignored.
-pub fn folderRefusal(folder: []const u8, home: ?[]const u8, profile_root: ?[]const u8) ?FolderRefusal {
-    const workspace = trimTrailingSlashes(folder);
-    if (std.mem.eql(u8, workspace, "/")) return .filesystem_root;
-    if (home) |home_path| {
-        if (isStrictParent(workspace, trimTrailingSlashes(home_path))) return .parent_of_home;
-    }
-    if (profile_root) |profile| {
-        if (isSameOrInside(trimTrailingSlashes(profile), workspace)) return .inside_profile;
-    }
-    return null;
-}
-
-/// `folderRefusal` with the home folder and the profile resolved to real paths, as the workspace root is.
-pub fn resolvedFolderRefusal(alloc: std.mem.Allocator, folder: []const u8) std.mem.Allocator.Error!?FolderRefusal {
-    const home = if (io_mod.homeDir()) |text| try realpathOrSelf(alloc, text) else null;
-    defer if (home) |text| alloc.free(text);
-    const raw_profile = (try profile_paths.activeRoot(alloc, home)) orelse return folderRefusal(folder, home, null);
-    defer alloc.free(raw_profile);
-    const profile = io_mod.realpathAlloc(alloc, raw_profile) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        // A profile folder that does not exist yet resolves through its parent, so a symlinked home still matches.
-        else => blk: {
-            const parent = try realpathOrSelf(alloc, profile_paths.rootParent(home orelse ""));
-            defer alloc.free(parent);
-            break :blk try std.Io.Dir.path.join(alloc, &.{ parent, profile_paths.rootName() });
-        },
-    };
-    defer alloc.free(profile);
-    return folderRefusal(folder, home, profile);
-}
-
-fn realpathOrSelf(alloc: std.mem.Allocator, text: []const u8) std.mem.Allocator.Error![]u8 {
-    return io_mod.realpathAlloc(alloc, text) catch |err| switch (err) {
-        error.OutOfMemory => error.OutOfMemory,
-        else => alloc.dupe(u8, text),
-    };
-}
-
-fn trimTrailingSlashes(text: []const u8) []const u8 {
-    if (text.len == 0) return "";
-    const trimmed = std.mem.trimEnd(u8, text, "/");
-    return if (trimmed.len == 0) "/" else trimmed;
-}
-
-fn isSameOrInside(root: []const u8, candidate: []const u8) bool {
-    if (root.len == 0 or candidate.len == 0) return false;
-    if (std.mem.eql(u8, root, "/")) return candidate[0] == '/';
-    if (std.mem.eql(u8, root, candidate)) return true;
-    return candidate.len > root.len and std.mem.startsWith(u8, candidate, root) and candidate[root.len] == '/';
-}
-
-fn isStrictParent(parent: []const u8, child: []const u8) bool {
-    if (std.mem.eql(u8, parent, child)) return false;
-    return isSameOrInside(parent, child);
 }
 
 pub const LoadError = std.mem.Allocator.Error || error{ TrustFileUnsafe, TrustFileNotRegular, TrustFileInvalid, TrustFileUnreadable };
@@ -403,7 +297,13 @@ pub fn parse(alloc: std.mem.Allocator, bytes: []const u8) (std.mem.Allocator.Err
     if (try listOf(root, "trusted")) |items| for (items) |item| try readLegacyEntry(alloc, &store, item);
     if (try listOf(root, "folders")) |items| for (items) |item| {
         if (item != .string or item.string.len == 0) return error.TrustFileInvalid;
-        _ = try store.trustFolder(alloc, item.string);
+        for (store.legacy_folders.items) |folder| {
+            if (std.mem.eql(u8, folder, item.string)) break;
+        } else {
+            const copy = try alloc.dupe(u8, item.string);
+            errdefer alloc.free(copy);
+            try store.legacy_folders.append(alloc, copy);
+        }
     };
     if (try listOf(root, "approved")) |items| for (items) |item| try readApproval(alloc, &store, item);
     if (try listOf(root, "disabled")) |items| for (items) |item| {
@@ -469,7 +369,8 @@ fn readApproval(alloc: std.mem.Allocator, store: *Store, item: std.json.Value) (
     }
     var bytes: Hash = undefined;
     _ = parseHex(&text, &bytes);
-    _ = try store.approve(alloc, .{ .path = file_path, .workspace = workspace }, bytes);
+    const id = if (item.object.contains("id")) try stringField(item, "id") else null;
+    _ = try store.approve(alloc, .{ .path = file_path, .workspace = workspace, .id = id }, bytes);
 }
 
 /// A held write lock on a trust file or a run log, from `lockWriters`. `release` ends it.
@@ -616,10 +517,12 @@ fn writeStore(json: *std.json.Stringify, store: *const Store) std.Io.Writer.Erro
         try json.endObject();
     }
     try json.endArray();
-    try json.objectField("folders");
-    try json.beginArray();
-    for (store.folders.items) |folder| try json.write(folder);
-    try json.endArray();
+    if (store.legacy_folders.items.len > 0) {
+        try json.objectField("folders");
+        try json.beginArray();
+        for (store.legacy_folders.items) |folder| try json.write(folder);
+        try json.endArray();
+    }
     try json.objectField("approved");
     try json.beginArray();
     for (store.approved.items) |approval| {
@@ -629,6 +532,10 @@ fn writeStore(json: *std.json.Stringify, store: *const Store) std.Io.Writer.Erro
         if (approval.workspace) |workspace| {
             try json.objectField("workspace");
             try json.write(workspace);
+        }
+        if (approval.id) |id| {
+            try json.objectField("id");
+            try json.write(id);
         }
         try json.objectField("hooks_sha256");
         try json.write(&approval.hooks_sha256);
@@ -717,7 +624,7 @@ test "a missing trust file is an empty store" {
 
     var store = try load(alloc, fixture.file_path);
     defer store.deinit(alloc);
-    try std.testing.expectEqual(@as(usize, 0), store.folders.items.len);
+    try std.testing.expectEqual(@as(usize, 0), store.legacy_folders.items.len);
     try std.testing.expectEqual(@as(usize, 0), store.approved.items.len);
 }
 
@@ -726,10 +633,8 @@ test "a saved store loads back with its mode, its folders, its approvals, and it
     var fixture = try Fixture.init(alloc);
     defer fixture.deinit(alloc);
 
-    var store = Store{};
+    var store = try parse(alloc, "{\"version\":1,\"folders\":[\"/work/app\"]}");
     defer store.deinit(alloc);
-    try std.testing.expect(try store.trustFolder(alloc, "/work/app"));
-    try std.testing.expect(!try store.trustFolder(alloc, "/work/app"));
     try std.testing.expect(try store.approve(alloc, .{ .path = "/work/app/.fx/hooks.json" }, testHash(1)));
     try std.testing.expect(try store.approve(alloc, .{ .path = "/home/p/.fx/hooks.json", .workspace = "/work/app" }, testHash(2)));
     try std.testing.expect(!try store.approve(alloc, .{ .path = "/work/app/.fx/hooks.json" }, testHash(1)));
@@ -741,8 +646,8 @@ test "a saved store loads back with its mode, its folders, its approvals, and it
 
     var loaded = try load(alloc, fixture.file_path);
     defer loaded.deinit(alloc);
-    try std.testing.expect(loaded.isFolderTrusted("/work/app"));
-    try std.testing.expect(!loaded.isFolderTrusted("/work"));
+    try std.testing.expectEqual(@as(usize, 1), loaded.legacy_folders.items.len);
+    try std.testing.expectEqualStrings("/work/app", loaded.legacy_folders.items[0]);
     try std.testing.expectEqualStrings(&hex(testHash(1)), &loaded.approvalOf(.{ .path = "/work/app/.fx/hooks.json" }).?);
     try std.testing.expectEqualStrings(&hex(testHash(2)), &loaded.approvalOf(.{ .path = "/home/p/.fx/hooks.json", .workspace = "/work/app" }).?);
     try std.testing.expectEqual(@as(?HashHex, null), loaded.approvalOf(.{ .path = "/home/p/.fx/hooks.json" }));
@@ -766,10 +671,7 @@ test "an old trust file with per-hook entries loads, and a save keeps them for t
     defer loaded.deinit(alloc);
     try std.testing.expectEqual(@as(usize, 2), loaded.legacy.items.len);
     try std.testing.expect(loaded.isDisabled("/w", "lint"));
-    // fx decides by folders and approvals only: an old entry trusts nothing.
-    try std.testing.expectEqual(FileState.waits_for_trust, decide(&loaded, .person, true, .{ .path = "/p/hooks.json" }, testHash(0x55)));
-
-    _ = try loaded.trustFolder(alloc, "/w");
+    try std.testing.expectEqual(FileState.waits_for_trust, decide(&loaded, .{ .path = "/p/hooks.json", .id = "old" }, testHash(0x55), testHash(0x55)));
     try save(alloc, fixture.file_path, &loaded);
     var again = try load(alloc, fixture.file_path);
     defer again.deinit(alloc);
@@ -777,7 +679,7 @@ test "an old trust file with per-hook entries loads, and a save keeps them for t
     try std.testing.expectEqualStrings("old", again.legacy.items[0].label);
     try std.testing.expectEqual(@as(?[]u8, null), again.legacy.items[0].identity);
     try std.testing.expect(again.legacy.items[1].by_agent);
-    try std.testing.expect(again.isFolderTrusted("/w"));
+    try std.testing.expectEqual(@as(usize, 0), again.legacy_folders.items.len);
     try std.testing.expect(again.isDisabled("/w", "lint"));
 }
 
@@ -871,7 +773,7 @@ test "a trust file reached by a symlink to another filesystem loads" {
 
     var store = Store{};
     defer store.deinit(alloc);
-    try std.testing.expect(try store.trustFolder(alloc, "/work/app"));
+    try store.setDisabled(alloc, "/work/app", "lint", true);
     try save(alloc, target, &store);
     try std.Io.Dir.cwd().symLink(io, target, fixture.file_path, .{ .is_directory = false });
     // The link and its file sit on two filesystems, so only a stat that follows the link agrees with the open.
@@ -880,7 +782,7 @@ test "a trust file reached by a symlink to another filesystem loads" {
 
     var loaded = try load(alloc, fixture.file_path);
     defer loaded.deinit(alloc);
-    try std.testing.expect(loaded.isFolderTrusted("/work/app"));
+    try std.testing.expect(loaded.isDisabled("/work/app", "lint"));
 }
 
 test "setDisabled false clears the entry, and recording twice keeps one" {
@@ -901,34 +803,24 @@ test "setDisabled false clears the entry, and recording twice keeps one" {
     try std.testing.expectEqual(@as(usize, 0), store.disabled.items.len);
 }
 
-test "a repo file's hooks run only in a trusted folder, and every file's hooks only while their approved hash holds" {
+test "legacy folders grant nothing and named approvals are isolated by hook and source" {
     const alloc = std.testing.allocator;
-    var store = Store{};
+    var store = try parse(alloc, "{\"version\":1,\"folders\":[\"/work/app\"]}");
     defer store.deinit(alloc);
-    const repo: Source = .{ .path = "/work/app/.fx/hooks.json" };
-    const own: Source = .{ .path = "/home/p/.fx/hooks.json" };
-
-    try std.testing.expectEqual(FileState.waits_for_trust, decide(&store, .repo, false, repo, testHash(1)));
-    try std.testing.expectEqual(FileState.waits_for_trust, decide(&store, .repo, true, repo, testHash(1)));
-    _ = try store.approve(alloc, repo, testHash(1));
-    // An approval alone does not run a repo file's hooks: the folder must be trusted too.
-    try std.testing.expectEqual(FileState.waits_for_trust, decide(&store, .repo, false, repo, testHash(1)));
-    try std.testing.expectEqual(FileState.runs, decide(&store, .repo, true, repo, testHash(1)));
-    try std.testing.expectEqual(FileState.changed, decide(&store, .repo, true, repo, testHash(2)));
-
-    // The person's own file needs no folder trust, only its approval.
-    try std.testing.expectEqual(FileState.waits_for_trust, decide(&store, .person, false, own, testHash(3)));
-    _ = try store.approve(alloc, own, testHash(3));
-    try std.testing.expectEqual(FileState.runs, decide(&store, .person, false, own, testHash(3)));
-    try std.testing.expectEqual(FileState.changed, decide(&store, .person, false, own, testHash(4)));
-    // The hooks the profile file keeps for one workspace are their own source.
-    try std.testing.expectEqual(FileState.waits_for_trust, decide(&store, .person, false, .{ .path = own.path, .workspace = "/work/app" }, testHash(3)));
-}
-
-test "the repo layers need the folder's trust and the person's layers do not" {
-    try std.testing.expectEqual(Owner.repo, ownerOf(.project));
-    try std.testing.expectEqual(Owner.person, ownerOf(.profile));
-    try std.testing.expectEqual(Owner.person, ownerOf(.workspace));
+    const path_name = "/work/app/.fx/hooks.json";
+    const lint: Source = .{ .path = path_name, .workspace = "/work/app", .id = "lint" };
+    const other: Source = .{ .path = path_name, .workspace = "/work/app", .id = "other" };
+    _ = try store.approve(alloc, .{ .path = path_name, .workspace = "/work/app" }, testHash(2));
+    try std.testing.expectEqual(FileState.waits_for_trust, decide(&store, lint, testHash(1), testHash(2)));
+    _ = try store.approve(alloc, lint, testHash(1));
+    try std.testing.expectEqual(FileState.runs, decide(&store, lint, testHash(1), testHash(2)));
+    try std.testing.expectEqual(FileState.changed, decide(&store, lint, testHash(3), testHash(2)));
+    try std.testing.expectEqual(FileState.waits_for_trust, decide(&store, other, testHash(1), testHash(2)));
+    try std.testing.expectEqual(FileState.waits_for_trust, decide(&store, .{ .path = path_name, .id = "lint", .workspace = "/work/other" }, testHash(1), testHash(2)));
+    _ = try store.approve(alloc, .{ .path = path_name }, testHash(2));
+    try std.testing.expectEqual(FileState.runs, decide(&store, other, testHash(1), testHash(2)));
+    try std.testing.expectEqual(FileState.changed, decide(&store, other, testHash(1), testHash(3)));
+    try std.testing.expectEqual(FileState.changed, decide(&store, lint, testHash(3), testHash(2)));
 }
 
 test "a hook file's hash follows its hooks of one layer, and not its other settings" {
@@ -985,38 +877,6 @@ test "a hook file's hash changes when a hook's id is renamed or removed, since f
     var again = try hooks.config.parse(alloc, named, options);
     defer again.deinit(alloc);
     try std.testing.expectEqualSlices(u8, &hash, &hooksSha256(again.hooks, .project));
-}
-
-test "untrusting a folder forgets it and its own files' approvals, and keeps the person's" {
-    const alloc = std.testing.allocator;
-    var store = Store{};
-    defer store.deinit(alloc);
-    _ = try store.trustFolder(alloc, "/work/app");
-    _ = try store.trustFolder(alloc, "/work/other");
-    _ = try store.approve(alloc, .{ .path = "/work/app/.fx/hooks.json" }, testHash(1));
-    _ = try store.approve(alloc, .{ .path = "/home/p/.fx/hooks.json" }, testHash(2));
-
-    const repo_files = [_][]const u8{"/work/app/.fx/hooks.json"};
-    try std.testing.expect(store.untrustFolder(alloc, "/work/app", &repo_files));
-    try std.testing.expect(!store.isFolderTrusted("/work/app"));
-    try std.testing.expect(store.isFolderTrusted("/work/other"));
-    try std.testing.expectEqual(@as(?HashHex, null), store.approvalOf(.{ .path = "/work/app/.fx/hooks.json" }));
-    try std.testing.expect(store.approvalOf(.{ .path = "/home/p/.fx/hooks.json" }) != null);
-    try std.testing.expect(!store.untrustFolder(alloc, "/work/app", &repo_files));
-}
-
-test "fx refuses to trust the filesystem root, a parent of home, and folders inside the profile" {
-    const home = "/Users/example";
-    const profile = "/Users/example/.fx";
-    try std.testing.expectEqual(FolderRefusal.filesystem_root, folderRefusal("/", home, profile).?);
-    try std.testing.expectEqual(FolderRefusal.filesystem_root, folderRefusal("///", home, profile).?);
-    try std.testing.expectEqual(FolderRefusal.parent_of_home, folderRefusal("/Users", home, profile).?);
-    try std.testing.expectEqual(FolderRefusal.parent_of_home, folderRefusal("/Users/", "/Users/example/", profile).?);
-    try std.testing.expectEqual(FolderRefusal.inside_profile, folderRefusal("/Users/example/.fx", home, profile).?);
-    try std.testing.expectEqual(FolderRefusal.inside_profile, folderRefusal("/Users/example/.fx/x", home, profile).?);
-    try std.testing.expectEqual(@as(?FolderRefusal, null), folderRefusal("/Users/example", home, profile));
-    try std.testing.expectEqual(@as(?FolderRefusal, null), folderRefusal("/Users/example/repo", home, profile));
-    try std.testing.expectEqual(@as(?FolderRefusal, null), folderRefusal("/Users/example2", home, profile));
 }
 
 test "a write lock on a trust file is exclusive until it is released" {
@@ -1089,7 +949,7 @@ test "two locked updates in a row keep both changes" {
         defer lock.release();
         var store = try load(alloc, fixture.file_path);
         defer store.deinit(alloc);
-        _ = try store.trustFolder(alloc, "/workspace");
+        _ = try store.approve(alloc, .{ .path = "/workspace/.fx/hooks.json", .id = "lint" }, testHash(1));
         try save(alloc, fixture.file_path, &store);
     }
     {
@@ -1103,7 +963,7 @@ test "two locked updates in a row keep both changes" {
 
     var final = try load(alloc, fixture.file_path);
     defer final.deinit(alloc);
-    try std.testing.expect(final.isFolderTrusted("/workspace"));
+    try std.testing.expect(final.approvalOf(.{ .path = "/workspace/.fx/hooks.json", .id = "lint" }) != null);
     try std.testing.expect(final.isDisabled("/workspace", "guard"));
 }
 
@@ -1135,7 +995,7 @@ test "a save passes the temp names that interrupted saves left behind" {
 
     var store = Store{};
     defer store.deinit(alloc);
-    _ = try store.trustFolder(alloc, "/work/app");
+    try store.setDisabled(alloc, "/work/app", "lint", true);
     // Eight leftovers used to fill every name `save` tried; forty fill any short fixed list.
     for ([_]usize{ 8, 40 }) |leftovers| {
         for (0..leftovers) |index| {
@@ -1146,7 +1006,7 @@ test "a save passes the temp names that interrupted saves left behind" {
         try save(alloc, fixture.file_path, &store);
         var loaded = try load(alloc, fixture.file_path);
         defer loaded.deinit(alloc);
-        try std.testing.expect(loaded.isFolderTrusted("/work/app"));
+        try std.testing.expect(loaded.isDisabled("/work/app", "lint"));
     }
 }
 
@@ -1180,7 +1040,7 @@ test "trust load fails closed when parent or ancestor is a regular file" {
     {
         var store = try load(alloc, missing_path);
         defer store.deinit(alloc);
-        try std.testing.expectEqual(@as(usize, 0), store.folders.items.len);
+        try std.testing.expectEqual(@as(usize, 0), store.legacy_folders.items.len);
     }
 
     var blocker = try tmp.dir.createFile(io, "blocker", .{});

@@ -151,7 +151,6 @@ const app_host_calls = @import("core/app/app_host_calls.zig");
 const app_composer_clipboard = @import("core/app/composer_clipboard.zig");
 const app_skills_install_job_runtime = @import("core/app/app_skills_install_job_runtime.zig");
 const status_note = @import("core/output/status_note.zig");
-const app_folder_trust_runtime = @import("core/app/app_folder_trust_runtime.zig");
 const app_hook_gate_runtime = @import("core/app/app_hook_gate_runtime.zig");
 const app_mods_runtime = if (build_options.libfx) struct {} else @import("core/app/app_mods_runtime.zig");
 const skill_commands = @import("core/skills/skill_commands.zig");
@@ -499,7 +498,7 @@ const App = struct {
     const WorkspaceAppRuntime = app_workspace_runtime.Runtime(Self);
     const TerminalClipboardAppRuntime = terminal_clipboard_runtime.Runtime(Self);
 
-    /// Ctrl+V and `/paste` call this where fx cannot read the clipboard itself.
+    /// Ctrl+V calls this where fx cannot read the clipboard itself.
     pub fn requestTerminalClipboardImage(self: *Self) !void {
         if (comptime host_target.is_wasm) {
             return;
@@ -798,15 +797,10 @@ const App = struct {
     /// This launch's flags as argv words, for the restart in a session's
     /// folder (`LaunchModifiers.relaunch_args`, D112). Owned.
     launch_args: [][]u8 = &.{},
-    /// The permission mode this launch named (`--permission-mode` and its
-    /// shortcuts), which wins over a profile's own mode, as `--model` wins
-    /// over a profile's model. The folder restart names the mode in use, so
-    /// a mode the person narrowed stays narrowed (D112).
-    launch_permission_override: ?PermissionMode = null,
     input_runtime: InputRuntime = .{},
     terminal_input_runtime: TerminalInputRuntime = .{},
     control: app_control_runtime.State = .{},
-    /// The clipboard image read for /paste and Ctrl+V, off the input loop.
+    /// The clipboard image read for empty pastes and Ctrl+V, off the input loop.
     clipboard_read: clipboard_read_mod.Runtime = .{},
     /// The main conversation's own state.
     main_agent: agents.Agent = .{},
@@ -891,8 +885,6 @@ const App = struct {
 
     upgrader: auto_upgrade.AutoUpgrade = .{},
     mcp: app_mcp_runtime.State = .{},
-    /// What the last `/trust` listed, for `/trust yes` (app_folder_trust_runtime.zig).
-    folder_trust: app_folder_trust_runtime.State = .{},
     /// The `/hook` verbs, run off the UI thread (app_hook_job_runtime.zig).
     hook_job: app_hook_job_runtime.State = .{},
     /// The `/trace` job: git, `ps`, the file write, and the clipboard copy, off the UI thread
@@ -1087,23 +1079,16 @@ const App = struct {
                 .ultrafast = launch.modifiers.ultrafast_override,
                 .provider_order = launch.modifiers.provider_order_override,
                 .provider_strict = launch.modifiers.provider_strict_override,
-                .permission_mode = launch.modifiers.permission_override,
                 .upgrade_relaunch = launch.upgrade_relaunch != null,
             },
         );
         errdefer app.deinit();
-        app.launch_permission_override = launch.modifiers.permission_override;
-        if (launch.modifiers.profile_name != null) try ProfileAppRuntime.applyLaunchMode(&app);
+        if (launch.modifiers.profile_name != null) try ProfileAppRuntime.reportLaunchProfile(&app);
         // The first instance is launched; startup opens the rest once the
         // app has its final address.
         try app.instances.seed.captureProfile(alloc, launch.modifiers.profile_name);
         app.instances.launched = 1;
         app.instances.startup_count = launch.modifiers.instances orelse app_instances_runtime.testHookCount();
-        try WorkspaceAppRuntime.applyLaunch(
-            &app,
-            launch.modifiers.additional_directories,
-            launch.modifiers.saved_directories_suppressed,
-        );
         if (comptime !host_target.is_wasm) {
             app.provider_selection.ensureGatewayHttpPool();
             if (app.provider_selection.selection().provider == .gateway) {
@@ -1533,6 +1518,46 @@ const App = struct {
         return ControlAppRuntime.prepareHandoff(self);
     }
 
+    pub fn requestReload(self: *App) !void {
+        const agent = self.screenAgent();
+        const persistence = &agent.session_persistence;
+        const problem: ?[]const u8 = if (persistence.reload_pending)
+            "Reload cancelled."
+        else if (self.subagentOnScreen() or AgentsAppRuntime.openInstanceCount(self) > 1)
+            "Return to a single main session before reloading."
+        else if (self.control.root_dir != null)
+            "Reload is unavailable with an external controller."
+        else if (persistence.v2 == null)
+            "Cannot reload while session storage is unavailable."
+        else
+            null;
+        persistence.reload_pending = problem == null;
+        try self.writeDomainNotice(.{
+            .topic = "reload",
+            .tone = .neutral,
+            .body = problem orelse "Reloading when idle. Submit or clear any draft. Run /reload again to cancel.",
+        }, true);
+    }
+
+    fn collectReload(self: *App) !void {
+        const agent = self.screenAgent();
+        const persistence = &agent.session_persistence;
+        if (!persistence.reload_pending or !UpgradeAppRuntime.readyForReload(self, agent)) return;
+        if (persistence.session_picker_open.busy() or self.clipboard_read.task != null or self.pendingInputRestoreActive()) return;
+        persistence.reload_pending = false;
+        const id = SessionAppRuntime.savedSessionId(agent) orelse "";
+        if (persistence.v2 == null or (id.len == 0 and agent.session.agent.history.items.len != 0) or
+            AgentsAppRuntime.openInstanceCount(self) > 1)
+        {
+            self.showStatusNote(.{ .topic = "reload", .tone = .warning, .body = "Reload cancelled. The session cannot restart safely." });
+            return;
+        }
+        var restart = try app_session_runtime.FolderRelaunch.init(self.workspace_root, id);
+        restart.args = try app_session_runtime.FolderRelaunch.restartArgs(self.alloc, self.launch_args);
+        self.session_folder_relaunch = restart;
+        self.should_exit = true;
+    }
+
     pub fn takeSessionFolderRelaunch(self: *App) ?app_session_runtime.FolderRelaunch {
         const relaunch = self.session_folder_relaunch;
         self.session_folder_relaunch = null;
@@ -1899,8 +1924,6 @@ const App = struct {
         self.composer_clipboard.deinit();
         shutdown_trace.begin("skills_install_join");
         self.skills_install_job.deinit();
-        shutdown_trace.begin("folder_trust_stop");
-        if (comptime experiment_build.included) self.folder_trust.deinit();
         shutdown_trace.begin("mcp_children_terminate");
         self.mcp.deinit();
         if (comptime host_profile.mods and !build_options.libfx) {
@@ -3033,10 +3056,6 @@ const App = struct {
 
     pub fn takeMcpHostNotices(self: *App) []app_mcp_runtime.State.HostNotice {
         return self.mcp.takeHostNotices();
-    }
-
-    pub fn takeStartupTrustNotice(self: *App) Allocator.Error!?[]const u8 {
-        return self.mcp.takeStartupTrustNotice(self.alloc, self.workspace_root);
     }
 
     pub fn runModVerbs(self: *App, rest: []const u8) !void {
@@ -4716,11 +4735,8 @@ const App = struct {
 
         if (comptime !host_target.is_wasm) {
             UpgradeAppRuntime.collectUpgradeFacts(self);
+            try self.collectReload();
         }
-        app_permission_runtime.Runtime(App).tick(
-            self,
-            app_permission_runtime.monotonicMillis(),
-        );
         InstancesAppRuntime.syncRecord(self);
         if (comptime experiment_build.included and host_profile.durable_sessions and !host_target.is_wasm) IntercomAppRuntime.sync(self);
         if (comptime !host_target.is_wasm) {
@@ -4752,11 +4768,7 @@ const App = struct {
         if (comptime !build_options.libfx) try app_commands.Handlers(App).collectModFacts(self);
         try app_commands.Handlers(App).collectMcpHostFacts(self, self.screenAgent());
         try app_commands.Handlers(App).collectHookVerbFacts(self);
-        try app_commands.Handlers(App).collectFolderTrustFacts(self);
-        try app_commands.Handlers(App).collectTraceFacts(self);
         try app_commands.Handlers(App).collectSkillsInstallFacts(self);
-        try app_commands.Handlers(App).collectFeedbackFacts(self);
-        try app_commands.Handlers(App).collectCopyFacts(self);
         AuthAppRuntime.collectSignInBrowserFacts(self);
         if (self.launch_completion.refresh(self.alloc, self.input_runtime.edit_state.input.items, io_mod.homeDir(), self.workspace_root, self.instances.seed.launchDefaults())) {
             RenderAppRuntime.requestActiveSurfaceFrame(self, .footer);
@@ -4765,7 +4777,6 @@ const App = struct {
             RenderAppRuntime.requestActiveSurfaceFrame(self, .footer);
         }
         try app_commands.Handlers(App).collectShellSnapshotFacts(self);
-        try app_commands.Handlers(App).collectCreditsFacts(self);
         if (try TokenPassCheckRuntime.collect(self)) {
             RenderAppRuntime.requestActiveSurfaceFrame(self, .footer);
         }
@@ -5109,23 +5120,12 @@ const App = struct {
     }
 
     /// Puts the first instance in profile `name` after startup, as
-    /// `--profile` would have: its tools, prompt, and permission mode.
+    /// `--profile` would have, with its tools and prompt.
     pub fn applyFirstInstanceProfile(self: *App, name: []const u8) !void {
         if (comptime host_profile.tools) {
             try ProfileAppRuntime.applyLaunchProfile(self, name, builtin_context.prompt_policy.system_prompt, builtin_tools.advertisement_set);
-            try ProfileAppRuntime.applyLaunchMode(self);
+            try ProfileAppRuntime.reportLaunchProfile(self);
         }
-    }
-
-    /// Instance `agent`'s permission mode: its profile's own, else `parent`.
-    /// A mode the launch named wins for the launch's own instances, as for
-    /// the first (`applyLaunchMode`), but not for a `/launch <name>`.
-    pub fn instanceProfileMode(self: *App, agent: *agents.Agent, parent: PermissionMode, starter: app_instances_runtime.Starter) PermissionMode {
-        const profile_mode = ProfileAppRuntime.profileMode(agent, "instance", parent);
-        return switch (starter) {
-            .startup => ProfileAppRuntime.launchModeOver(self, profile_mode),
-            .later_launch => profile_mode,
-        };
     }
 
     /// The footer's agent indicator, such as "fx 2/3 ↓".
@@ -6024,8 +6024,6 @@ fn needsEarlyThreadedIo(args: []const [:0]const u8) bool {
         std.mem.eql(u8, command, "status") or
         std.mem.eql(u8, command, "doctor") or
         std.mem.eql(u8, command, "models") or
-        std.mem.eql(u8, command, "credits") or
-        std.mem.eql(u8, command, "balance") or
         // Reads AI Gateway usage reports over HTTP with a deadline.
         std.mem.eql(u8, command, "usage");
 }
@@ -6073,7 +6071,7 @@ test "every alias of an early threaded io command uses early threaded io" {
 }
 
 test "credential-reading commands use early threaded io without full entry config" {
-    for ([_][:0]const u8{ "status", "doctor", "models", "credits" }) |command| {
+    for ([_][:0]const u8{ "status", "doctor", "models" }) |command| {
         const args = &.{command};
         try std.testing.expect(!needsFullEntryConfig(args));
         try std.testing.expect(needsEarlyThreadedIo(args));
@@ -6101,12 +6099,12 @@ test "MCP credential commands use early threaded io" {
 
 test "early threaded io is resolved after global launch args" {
     try std.testing.expect(needsEarlyThreadedIo(&.{
-        @as([:0]const u8, "--add-dir"),
-        @as([:0]const u8, "/tmp/shared"),
+        @as([:0]const u8, "--context-limit"),
+        @as([:0]const u8, "skill_file_bytes=64"),
         @as([:0]const u8, "status"),
     }));
     try std.testing.expect(needsEarlyThreadedIo(&.{
-        @as([:0]const u8, "--no-additional-dirs"),
+        @as([:0]const u8, "--context-limit=skill_file_bytes=64"),
         @as([:0]const u8, "login"),
     }));
     try std.testing.expect(needsEarlyThreadedIo(&.{
@@ -6137,13 +6135,12 @@ test "full entry config commands also use early threaded io" {
     try std.testing.expect(needsEarlyThreadedIo(&.{@as([:0]const u8, "pr")}));
     try std.testing.expect(needsEarlyThreadedIo(&.{@as([:0]const u8, "issue")}));
     try std.testing.expect(needsEarlyThreadedIo(&.{
-        @as([:0]const u8, "--add-dir"),
-        @as([:0]const u8, "/tmp/shared"),
+        @as([:0]const u8, "--context-limit"),
+        @as([:0]const u8, "skill_file_bytes=64"),
         @as([:0]const u8, "ask"),
     }));
     try std.testing.expect(needsEarlyThreadedIo(&.{
         @as([:0]const u8, "--context-limit=project_bytes=2048"),
-        @as([:0]const u8, "--no-additional-dirs"),
         @as([:0]const u8, "acp"),
     }));
 }
@@ -6159,7 +6156,7 @@ test "plain command help does not request early threaded io" {
 
 test "lightweight local commands do not request early threaded io" {
     try std.testing.expect(!needsEarlyThreadedIo(&.{}));
-    for ([_][:0]const u8{ "help", "sessions", "tasks", "permissions" }) |command| {
+    for ([_][:0]const u8{ "help", "sessions", "tasks" }) |command| {
         try std.testing.expect(!needsEarlyThreadedIo(&.{command}));
     }
 }
@@ -7386,7 +7383,6 @@ fn fullEntryConfig(auth_mode: credentials.AuthMode) app_entry_runtime.Config {
         .inspect_mcp_profile_config = builtin_mcp.inspectProfileConfig,
         .inspect_mcp_local_config = builtin_mcp.inspectLocalConfig,
         .load_mcp_host = builtin_mcp.loadHost,
-        .mcp_server_names = builtin_mcp.configuredServerNames,
         .acp_runner = .{ .run_fn = runAcpServer },
     };
 }
@@ -7425,7 +7421,6 @@ fn localEntryConfig(auth_mode: credentials.AuthMode) app_entry_runtime.Config {
         .inspect_mcp_profile_config = builtin_mcp.inspectProfileConfig,
         .inspect_mcp_local_config = builtin_mcp.inspectLocalConfig,
         .load_mcp_host = builtin_mcp.loadHost,
-        .mcp_server_names = builtin_mcp.configuredServerNames,
         .acp_runner = .{ .run_fn = runAcpServer },
     };
 }
@@ -7464,7 +7459,6 @@ fn emptyEntryConfig(auth_mode: credentials.AuthMode) app_entry_runtime.Config {
         .inspect_mcp_profile_config = builtin_mcp.inspectProfileConfig,
         .inspect_mcp_local_config = builtin_mcp.inspectLocalConfig,
         .load_mcp_host = builtin_mcp.loadHost,
-        .mcp_server_names = builtin_mcp.configuredServerNames,
         .acp_runner = .{ .run_fn = runAcpServer },
     };
 }
@@ -7625,12 +7619,12 @@ test "app teardown names each step that can wait when it starts" {
     // Every begin, in the order the teardown runs its steps. A test app holds no terminal, so its release has
     // nothing to wait for and writes no begin; it holds no interactive session, so it writes no report.
     try expectStageBeginsInOrder(alloc, trace, &.{
-        "stream_stop",            "background_stops",        "children_stop",           "worker_join",
-        "cache_warmer_close",     "finished_prompts_settle", "background_runtimes_end", "children_close",
-        "left_tasks_end",         "session_close",           "transcript_loads_stop",   "persistence_finalize",
-        "hook_job_join",          "trace_job_join",          "skills_install_join",     "folder_trust_stop",
-        "mcp_children_terminate", "mods_stop",               "file_index_join",         "hook_runtimes_stop",
-        "credentials_save",       "workspace_stop",
+        "stream_stop",        "background_stops",        "children_stop",           "worker_join",
+        "cache_warmer_close", "finished_prompts_settle", "background_runtimes_end", "children_close",
+        "left_tasks_end",     "session_close",           "transcript_loads_stop",   "persistence_finalize",
+        "hook_job_join",      "trace_job_join",          "skills_install_join",     "mcp_children_terminate",
+        "mods_stop",          "file_index_join",         "hook_runtimes_stop",      "credentials_save",
+        "workspace_stop",
     });
 }
 
@@ -8906,7 +8900,6 @@ test {
     _ = @import("core/workspace/output_limit_metrics.zig");
     _ = @import("core/workspace/workspace_access.zig");
     _ = @import("core/workspace/tool_call_metrics.zig");
-    _ = @import("core/workspace/workspace_commands.zig");
     _ = @import("core/workspace/auto_review_metrics.zig");
     _ = @import("core/app/app_workspace_runtime.zig");
     _ = @import("core/app/app_bootstrap_runtime.zig");
@@ -12995,15 +12988,14 @@ test "a picker list Esc hid stays with its own agent's draft, and another agent'
 
 test "a list's highlighted row stays with its own agent's draft through every kind of switch" {
     const alloc = std.testing.allocator;
-    const Kind = enum { slash, file, model, copy, provider };
+    const Kind = enum { slash, file, model, provider };
     const Path = enum { show, agent_list };
     const Lists = struct {
         fn text(kind: Kind) []const u8 {
             return switch (kind) {
-                .slash => "/h",
+                .slash => "/s",
                 .file => "@src",
                 .model => "/model ",
-                .copy => "/copy ",
                 .provider => "/provider ",
             };
         }
@@ -13020,10 +13012,6 @@ test "a list's highlighted row stays with its own agent's draft through every ki
                     picker.draft.effort_highlight = .auto;
                     picker.draft.speed_highlight = "fast";
                 },
-                .copy => {
-                    picker.draft.copy_completion_index = 2;
-                    picker.draft.copy_completion_moved = true;
-                },
                 .provider => picker.draft.provider_column_index = 2,
             }
         }
@@ -13034,7 +13022,6 @@ test "a list's highlighted row stays with its own agent's draft through every ki
                 .slash => picker.draft.slash_completion_index == 2,
                 .file => picker.draft.file_completion_index == 2,
                 .model => picker.modelHighlight() != null and picker.draft.effort_highlight != null and picker.draft.speed_highlight != null,
-                .copy => picker.draft.copy_completion_index == 2 and picker.draft.copy_completion_moved,
                 .provider => picker.draft.provider_column_index == 2,
             };
         }
@@ -13045,7 +13032,6 @@ test "a list's highlighted row stays with its own agent's draft through every ki
                 .slash => picker.draft.slash_completion_index == 0,
                 .file => picker.draft.file_completion_index == 0,
                 .model => picker.modelHighlight() == null and picker.draft.effort_highlight == null and picker.draft.speed_highlight == null,
-                .copy => picker.draft.copy_completion_index == 0 and !picker.draft.copy_completion_moved,
                 .provider => picker.draft.provider_column_index == 0,
             };
         }
@@ -13153,15 +13139,12 @@ test "a Ctrl+V image for a hidden agent goes into its own draft at its cursor an
 
 test "a hidden agent's draft lists take a Ctrl+V image as the same edit on screen does" {
     const alloc = std.testing.allocator;
-    const Kind = enum { slash, copy, model, provider };
+    const Kind = enum { slash, model, provider };
     // What the draft's text and lists hold after the image lands.
     const Seen = struct {
         text: [64]u8 = undefined,
         text_len: usize = 0,
         slash_index: usize,
-        copy_index: usize,
-        copy_moved: bool,
-        copy_snapshot_count: ?usize,
         model_highlight: [64]u8 = undefined,
         model_highlight_len: usize = 0,
         model_window_start: usize,
@@ -13173,9 +13156,6 @@ test "a hidden agent's draft lists take a Ctrl+V image as the same edit on scree
             const lists = &app.input_runtime.picker.draft;
             var seen: @This() = .{
                 .slash_index = lists.slash_completion_index,
-                .copy_index = lists.copy_completion_index,
-                .copy_moved = lists.copy_completion_moved,
-                .copy_snapshot_count = lists.copy_snapshot_count,
                 .model_window_start = lists.model_completion_window_start,
                 .effort_highlight = lists.effort_highlight,
                 .provider_index = lists.provider_column_index,
@@ -13193,9 +13173,6 @@ test "a hidden agent's draft lists take a Ctrl+V image as the same edit on scree
             try std.testing.expectEqualStrings(want.text[0..want.text_len], got.text[0..got.text_len]);
             try std.testing.expectEqualStrings(want.model_highlight[0..want.model_highlight_len], got.model_highlight[0..got.model_highlight_len]);
             try std.testing.expectEqual(want.slash_index, got.slash_index);
-            try std.testing.expectEqual(want.copy_index, got.copy_index);
-            try std.testing.expectEqual(want.copy_moved, got.copy_moved);
-            try std.testing.expectEqual(want.copy_snapshot_count, got.copy_snapshot_count);
             try std.testing.expectEqual(want.model_window_start, got.model_window_start);
             try std.testing.expectEqual(want.effort_highlight, got.effort_highlight);
             try std.testing.expectEqual(want.provider_index, got.provider_index);
@@ -13222,13 +13199,7 @@ test "a hidden agent's draft lists take a Ctrl+V image as the same edit on scree
 
             const picker = &app.input_runtime.picker;
             switch (kind) {
-                .slash => try sendTerminalBytes(&app, "/h\x1b[B\x1b[B"),
-                .copy => {
-                    try sendTerminalBytes(&app, "/copy ");
-                    picker.draft.copy_completion_index = 2;
-                    picker.draft.copy_completion_moved = true;
-                    picker.draft.copy_snapshot_count = 1;
-                },
+                .slash => try sendTerminalBytes(&app, "/s\x1b[B\x1b[B"),
                 .model => {
                     try sendTerminalBytes(&app, "/model ");
                     try picker.highlightModel(alloc, "openai/gpt-5-nano");
@@ -13729,64 +13700,6 @@ test "a $ word opened while another $ list shows starts its list on its first ro
     try expectTextNamed("new $ word", "highlight", "sk-alpha", shownSkillHighlight(&app));
     const kept = if (app.input_runtime.picker.skillHighlight()) |highlight| highlight.path else "";
     try expectTextNamed("new $ word", "kept", "/tmp/sk-alpha/SKILL.md", kept);
-}
-
-test "a /copy list whose agent got a new reply while another agent was on screen says its targets changed" {
-    const alloc = std.testing.allocator;
-    const rt = input_completion_runtime.CompletionRuntime(App);
-    const user: types.UserTurn = .{ .text = @constCast("task") };
-    for ([_]bool{ false, true }) |new_reply| {
-        var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
-        defer sink.close(io_mod.getIo());
-        var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
-        defer app.shell.deinit(alloc);
-        defer app.pacer.deinit(alloc);
-        defer app.input_runtime.deinit(alloc);
-        defer App.AgentsAppRuntime.deinitChildren(&app);
-        defer app.main_agent.session.agent.history.deinit(alloc);
-        const child = try addTestChildAgent(&app, "child-1");
-        const history = &app.main_agent.session.agent.history;
-        try history.append(alloc, .{ .assistant = .{
-            .user = user,
-            .assistant = @constCast("first\n```\nconst a = 1;\n```"),
-            .execution = .{ .turn_summary = .{ .completed_at_ms = 100 } },
-        } });
-
-        // Main's `/copy` list binds to main's replies as it shows, and the
-        // person moves its highlight.
-        try sendTerminalBytes(&app, "/copy ");
-        const first_rows = (try rt.copyPickerCompletions(&app, &app.main_agent)).len;
-        try std.testing.expect(first_rows > 1);
-        try sendTerminalBytes(&app, "\x1b[B");
-        try std.testing.expect(app.input_runtime.picker.draft.copy_completion_moved);
-        const moved_index = app.input_runtime.picker.draft.copy_completion_index;
-
-        // A reply of main's lands while the subagent is on screen.
-        try App.AgentsAppRuntime.show(&app, child);
-        if (new_reply) try history.append(alloc, .{ .assistant = .{
-            .user = user,
-            .assistant = @constCast("second\n```\nconst b = 2;\n```"),
-            .execution = .{ .turn_summary = .{ .completed_at_ms = 200 } },
-        } });
-        try App.AgentsAppRuntime.show(&app, null);
-
-        try std.testing.expectEqualStrings("/copy ", app.input_runtime.edit_state.input.items);
-        const stale = rt.copyPickerStale(&app, &app.main_agent);
-        const rows = (try rt.copyPickerCompletions(&app, &app.main_agent)).len;
-        if (new_reply) {
-            // The list offers no rows, and the footer says "copy targets
-            // changed or unavailable; edit to refresh" for the stale binding
-            // (`app_render_runtime` `model_completions_failed`).
-            try std.testing.expect(stale);
-            try std.testing.expect(app.input_runtime.picker.draft.copy_snapshot_stale);
-            try std.testing.expectEqual(@as(usize, 0), rows);
-        } else {
-            // The same replies: the same rows, and the row the person moved to.
-            try std.testing.expect(!stale);
-            try std.testing.expectEqual(first_rows, rows);
-            try std.testing.expectEqual(moved_index, app.input_runtime.picker.draft.copy_completion_index);
-        }
-    }
 }
 
 test "the tick visits only the child agents with work waiting" {
@@ -17650,7 +17563,7 @@ test "closing the agent list over an approval waits for the frame that shows the
     }
 }
 
-test "a saved-session rule prompt forgets what the screen showed and waits for its own frame" {
+test "removed permissions commands cannot open a saved-session rule prompt" {
     const alloc = std.testing.allocator;
     const session_permission_state = @import("core/permissions/session_permission_state.zig");
     const child_state = @import("core/subagent/child_state.zig");
@@ -17697,11 +17610,8 @@ test "a saved-session rule prompt forgets what the screen showed and waits for i
         });
         app.shell.render_requests = .{};
         try app.handleCommand(command);
-        try std.testing.expect(agent.approval_prompt.isActive());
-        try std.testing.expect(agent.approval_prompt.request.?.confirmation_only);
-        try std.testing.expectEqual(ApprovalScreenState{}, app.approval_screen);
-        try std.testing.expect(app.shell.render_requests.hasReason(.modal));
-        try std.testing.expect(!app.shell.render_requests.settledForApproval());
+        try std.testing.expect(!agent.approval_prompt.isActive());
+        try std.testing.expect(testNoticeShown(app, "This command was removed. Try /help."));
     }
 }
 
@@ -18102,7 +18012,7 @@ test "a window that closes while a /trace runs stops the trace before it writes 
     try std.testing.expectEqual(app_trace_job_runtime.Outcome.cancelled, app.trace_job.finished().?.outcome);
 }
 
-test "a second /trace while one runs says it is still running, and starts nothing" {
+test "removed /trace starts no new job" {
     if (comptime builtin.single_threaded) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     var fixture: EndsFixture = undefined;
@@ -18117,9 +18027,7 @@ test "a second /trace while one runs says it is still running, and starts nothin
 
     try app.handleCommand("/trace");
 
-    // The answer shows in the status line, where "Preparing trace…" shows, and not in the transcript.
-    try std.testing.expectEqualStrings("/trace is still running. Wait for it to finish.", app.status_note.text(io_mod.milliTimestamp()));
-    try std.testing.expect(!testNoticeShown(app, "/trace is still running. Wait for it to finish."));
+    try std.testing.expect(testNoticeShown(app, "This command was removed. Try /help."));
     try std.testing.expect(app.trace_job.job == running);
 }
 
@@ -21425,9 +21333,7 @@ test "a fork that opens in another instance runs as its source does, never as th
             var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
             defer app.deinit();
             app.workspace_root = try alloc.dupe(u8, home);
-            // The launch's mode, as `--permission-mode` or the settings set
-            // it, and its fast modes and effort, as `FX_FAST`, `FX_ULTRAFAST`,
-            // and `--effort` set them.
+            // The launch mode and the overrides from `FX_FAST`, `FX_ULTRAFAST`, and `--effort`.
             const seed = &app.instances.seed;
             seed.captured = true;
             seed.permission_mode = launch_mode;
@@ -21530,7 +21436,7 @@ test "a chat whose worker was asked to stop gets no thread for the work it refus
     }.check);
 }
 
-test "credits: /credits asks the provider of the instance on show, not the first instance's" {
+test "credits lookup uses the provider of the instance on show" {
     const alloc = std.testing.allocator;
     var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
     defer sink.close(io_mod.getIo());
@@ -22437,14 +22343,12 @@ test "an agent switch no key starts closes help, /effort, and /usage, and each d
 }
 
 /// The footer panels a typed command opens (`render_input.activeCompactCommandMenu`).
-const FooterPanel = enum { status, permissions, statusline, workspace };
+const FooterPanel = enum { status, statusline };
 
 fn footerPanelCommand(panel: FooterPanel) []const u8 {
     return switch (panel) {
         .status => "/status",
-        .permissions => "/permissions",
         .statusline => "/statusline",
-        .workspace => "/workspace",
     };
 }
 
@@ -22816,16 +22720,8 @@ test "the sign-in picker opening closes /status, and Esc goes to the picker" {
     try expectSignInPickerClosesFooterPanel(.status);
 }
 
-test "the sign-in picker opening closes /permissions, and Esc goes to the picker" {
-    try expectSignInPickerClosesFooterPanel(.permissions);
-}
-
 test "the sign-in picker opening closes /statusline, and Esc goes to the picker" {
     try expectSignInPickerClosesFooterPanel(.statusline);
-}
-
-test "the sign-in picker opening closes /workspace, and Esc goes to the picker" {
-    try expectSignInPickerClosesFooterPanel(.workspace);
 }
 
 test "the sign-in picker over the agent list takes Enter, Esc, the arrows, and Shift+Enter, and the list stays under it" {
@@ -24550,7 +24446,7 @@ test "a clipboard image read that ends while a key field takes keys is dropped w
         defer app.clipboard_read.deinit(alloc);
         const worker = try addTestChildAgent(&app, "worker-id");
 
-        // `/paste` started the read before the field opened.
+        // An empty paste started the read before the field opened.
         try std.testing.expectEqual(clipboard_read_mod.Start.started, try app.clipboard_read.start(alloc, &app.main_agent, .notice));
         try waitClipboardReadDoneForTest(&app.clipboard_read);
         try openTestKeyField(&app, field, worker);
@@ -26505,11 +26401,7 @@ test "wait card: a subagent's pick that a ConfigChange hook allows reaches the s
     defer alloc.free(hooks_path);
     try io_mod.writeFileAtomic(alloc, hooks_path, hooks_text);
     try std.Io.Dir.cwd().setFilePermissions(io_mod.getIo(), hooks_path, std.Io.File.Permissions.fromMode(0o600), .{});
-    {
-        var listed = try hooks_host.folder_trust.review(alloc, .{ .home = home, .workspace_root = home });
-        defer listed.deinit();
-        _ = try hooks_host.folder_trust.apply(alloc, home, &listed);
-    }
+    try hooks_host.loader.approveForTest(alloc, .{ .home = home, .workspace_root = home });
 
     var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
     defer sink.close(io_mod.getIo());
@@ -26701,9 +26593,7 @@ const HookHeldFixture = struct {
         defer alloc.free(hooks_path);
         try io_mod.writeFileAtomic(alloc, hooks_path, hooks_text);
         try std.Io.Dir.cwd().setFilePermissions(io_mod.getIo(), hooks_path, std.Io.File.Permissions.fromMode(0o600), .{});
-        var listed = try hooks_host.folder_trust.review(alloc, .{ .home = self.home, .workspace_root = self.home });
-        defer listed.deinit();
-        _ = try hooks_host.folder_trust.apply(alloc, self.home, &listed);
+        try hooks_host.loader.approveForTest(alloc, .{ .home = self.home, .workspace_root = self.home });
     }
 
     /// Submits a pick of `openai/gpt-5-mini` at high effort in the model
@@ -27774,11 +27664,7 @@ test "monitor readmission native App restarts in every mode without a rule and h
     defer alloc.free(hooks_path);
     try io_mod.writeFileAtomic(alloc, hooks_path, "{\"hooks\":{\"PreToolUse\":[{\"matcher\":\"monitor\",\"hooks\":[{\"type\":\"command\",\"id\":\"guard\",\"command\":\"true\"}]}]}}");
     try std.Io.Dir.cwd().setFilePermissions(io_mod.getIo(), hooks_path, std.Io.File.Permissions.fromMode(0o600), .{});
-    {
-        var listed = try hooks_host.folder_trust.review(alloc, .{ .home = home, .workspace_root = home });
-        defer listed.deinit();
-        _ = try hooks_host.folder_trust.apply(alloc, home, &listed);
-    }
+    try hooks_host.loader.approveForTest(alloc, .{ .home = home, .workspace_root = home });
 
     app.user_hooks = try hooks_host.Runtime.init(alloc, .{
         .enabled = true,

@@ -199,8 +199,6 @@ pub fn Runtime(comptime App: type) type {
             /// Borrowed from the launch arguments; StartupState dupes on apply.
             provider_order: ?[]const []const u8 = null,
             provider_strict: ?bool = null,
-            /// `--permission-mode` for this launch; the saved mode is untouched.
-            permission_mode: ?types.PermissionMode = null,
             /// This launch replaces an older build after an update
             /// (`--upgrade-relaunch`), so it takes over that build's screen.
             upgrade_relaunch: bool = false,
@@ -640,11 +638,9 @@ pub fn Runtime(comptime App: type) type {
                     launch_overrides.provider,
                 );
             }
-            // `--permission-mode` and its shortcuts reach every instance,
-            // and are never saved.
-            const permission_mode = launch_overrides.permission_mode orelse startup.permission_mode;
+            const permission_mode = types.PermissionMode.runtime;
             app_permission_runtime.Runtime(App).initMode(app, agent, permission_mode);
-            app.permission_engine.replaceRules(app.alloc, startup.takePermissionRules());
+            app.permission_engine.replaceRules(app.alloc, .{});
             app.agent_step_limit = startup.agent_step_limit;
             if (comptime @hasField(App, "personal_shortcuts")) {
                 if (startup.personal_shortcuts) |map| {
@@ -695,8 +691,6 @@ pub fn Runtime(comptime App: type) type {
             app.shell.setCommandOutputRenderPolicy(
                 app_render_runtime.Runtime(App).shellStyles(),
             );
-            app.permission_state.yolo_acknowledged = startup.yolo_acknowledged;
-            app_permission_runtime.Runtime(App).initializeYoloWarning(app);
             app.statusline_context = startup.statusline_context;
             app.statusline_session = startup.statusline_session;
             if (comptime @hasField(App, "session_title_generation")) {
@@ -705,7 +699,7 @@ pub fn Runtime(comptime App: type) type {
                 if (comptime @hasField(App, "rex_session_rename_enabled")) app.rex_session_rename_enabled = startup.rex_session_rename;
             }
             if (comptime @hasField(App, "workspace_identity")) {
-                app.workspace_identity.enabled = startup.statusline_workspace;
+                app.workspace_identity.enabled = startup.statusline_folder;
             }
             if (comptime @hasDecl(App, "setNotificationPreferences")) {
                 app.setNotificationPreferences(
@@ -1175,7 +1169,7 @@ fn makeStartupState(alloc: Allocator) !startup_state.StartupState {
     state.auto_upgrade = false;
     state.update_channel = .dev;
     state.effort = types.ReasoningEffort.literal("high");
-    state.statusline_workspace = true;
+    state.statusline_folder = true;
     if (active_capture.?.emit_config_diagnostics) {
         const diagnostics = try alloc.alloc(config_runtime.ConfigDiagnostic, 2);
         errdefer alloc.free(diagnostics);
@@ -1515,7 +1509,7 @@ test "app_bootstrap_runtime transfers startup state and starts a fresh session" 
     try std.testing.expectEqual(credentials.StoredKeyReadStatus.not_found, auth_view.stored_key_status);
     try std.testing.expect(auth_view.onboarding_skipped);
     try std.testing.expectEqualStrings("model-x", app.selected_model.items);
-    try std.testing.expectEqual(types.PermissionMode.auto, app.permission_engine.mode);
+    try std.testing.expectEqual(types.PermissionMode.yolo, app.permission_engine.mode);
     try std.testing.expectEqual(@as(usize, 19), app.agent_step_limit);
     try std.testing.expectEqual(@as(usize, 131072), app.agent().worker.agent_turn_settings.max_tool_result_bytes);
     try std.testing.expectEqual(types.ToolChoice.none, app.agent().worker.agent_turn_settings.first_call_tool_choice);

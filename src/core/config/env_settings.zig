@@ -94,10 +94,6 @@ pub fn collect(arena: Allocator, provider: model_provider.ProviderId) ![]Overrid
         .value => |enabled| try list.append(arena, .{ .variable = "FX_ULTRAFAST", .key = "ultrafast_mode", .value = .{ .bool = enabled } }),
         .unset, .invalid => {},
     }
-    switch (config_runtime.reviewModelEnvOverride()) {
-        .model => |model| try list.append(arena, .{ .variable = "FX_REVIEW_MODEL", .key = "review_model", .value = .{ .string = model } }),
-        .unset, .invalid => {},
-    }
     if (config_runtime.providerOrderEnvOverride()) |raw| {
         switch (try provider_order.parse(arena, raw)) {
             .list => |order| {
@@ -110,10 +106,6 @@ pub fn collect(arena: Allocator, provider: model_provider.ProviderId) ![]Overrid
     }
     switch (config_runtime.providerStrictEnvOverride()) {
         .value => |strict| try list.append(arena, .{ .variable = "FX_PROVIDER_STRICT", .key = "provider_strict", .value = .{ .bool = strict } }),
-        .unset, .invalid => {},
-    }
-    switch (config_runtime.permissionModeEnvOverride()) {
-        .mode => |mode| try list.append(arena, .{ .variable = "FX_PERMISSION_MODE", .key = "permission_mode", .value = .{ .string = mode.label() } }),
         .unset, .invalid => {},
     }
     switch (config_runtime.maxAgentStepsEnvOverride()) {
@@ -210,7 +202,9 @@ test "collect shows each set override as the setting fx uses, and skips ignored 
         .{ "FX_MAX_AGENT_STEPS", "12" },
         // Out of range: startup refuses it, and the list leaves it out.
         .{ "FX_AUTO_COMPACT_PERCENT", "5" },
+        // Retired approval settings never appear as process overrides.
         .{ "FX_PERMISSION_MODE", "yolo" },
+        .{ "FX_REVIEW_MODEL", "process/review" },
         // Trimmed, as the screen reads it.
         .{ "FX_THEME", " dark " },
         .{ "FX_SOUND", "max" },
@@ -224,7 +218,6 @@ test "collect shows each set override as the setting fx uses, and skips ignored 
     const expected = [_]struct { variable: []const u8, key: []const u8 }{
         .{ .variable = "FX_PROVIDER", .key = "provider" },
         .{ .variable = "FX_MODEL", .key = "models.codex" },
-        .{ .variable = "FX_PERMISSION_MODE", .key = "permission_mode" },
         .{ .variable = "FX_MAX_AGENT_STEPS", .key = "max_agent_steps" },
         .{ .variable = "FX_THEME", .key = "theme" },
         .{ .variable = "FX_SOUND", .key = "sound.turn_end" },
@@ -237,8 +230,7 @@ test "collect shows each set override as the setting fx uses, and skips ignored 
         try std.testing.expectEqualStrings(want.key, got.key);
     }
     try std.testing.expectEqualStrings("gpt-test", found[1].value.string);
-    try std.testing.expectEqualStrings("full-access", found[2].value.string);
-    try std.testing.expectEqual(@as(i64, 12), found[3].value.integer);
-    try std.testing.expectEqualStrings("dark", found[4].value.string);
-    try std.testing.expect(found[7].value.bool);
+    try std.testing.expectEqual(@as(i64, 12), found[2].value.integer);
+    try std.testing.expectEqualStrings("dark", found[3].value.string);
+    try std.testing.expect(found[6].value.bool);
 }

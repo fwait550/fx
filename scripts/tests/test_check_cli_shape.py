@@ -621,6 +621,17 @@ class CheckCliShapeTests(unittest.TestCase):
         self.edit(check_cli_shape.LIBFX_TYPES, "  id: string;\n", "  id: string;\n  fast?: boolean;\n")
         self.assertOnly(self.run_check(), "names", 'libfx model option "fast" needs a run_options row')
 
+    def test_protocol_only_acp_option_must_be_offered_and_accepted(self) -> None:
+        self.registry["acp_protocol_options"] = {"mode": "Session mode for older clients"}
+        self.edit(check_cli_shape.ACP_SERVER, '"model")) {}\n', '"model")) {}\n    if (std.mem.eql(u8, config_id, "mode")) {}\n')
+        self.assertOnly(self.run_check(), "names", 'ACP config option "mode", which')
+        self.edit(
+            check_cli_shape.ACP_SESSIONS,
+            '}\n',
+            '}\n\nfn writeModeOption(w: *std.Io.Writer) !void {\n    try w.writeAll("{\\"id\\":\\"mode\\",\\"name\\":\\"Mode\\"}");\n}\n',
+        )
+        self.assertEqual([], self.run_check())
+
     def test_run_options_row_must_name_a_listed_flag(self) -> None:
         self.registry["run_options"]["model"]["flag"] = "--modle"
         self.assertOnly(self.run_check(), "names", "names flag --modle")

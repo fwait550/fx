@@ -16,67 +16,18 @@ const status_note = @import("../output/status_note.zig");
 
 pub const State = struct {
     authority_mutex: std.Io.Mutex = .init,
-    yolo_acknowledged: bool = false,
-    yolo_acknowledgment_attempted: bool = false,
-    yolo_warning: YoloWarning = .{},
 };
 
-pub const yolo_warning_text = permissions.yolo_warning_text;
-pub const yolo_warning_compact_text = "Full access";
 /// What a permission-mode change did. `pending`: a hook check runs, and the change applies when its answer comes (R2.1).
 pub const ModeChange = enum { applied, refused, pending };
 
 /// A typed `/permissions` prints a notice when the change applies.
 const ChangeOrigin = enum { typed, silent };
 
-const yolo_warning_visible_ms: i64 = 4000;
-
 pub fn monotonicMillis() i64 {
     const timestamp = std.Io.Clock.awake.now(io_mod.getIo());
     return @intCast(@divFloor(timestamp.nanoseconds, 1_000_000));
 }
-
-const YoloWarning = struct {
-    active: bool = false,
-    remaining_visible_ms: i64 = yolo_warning_visible_ms,
-    visible_since_ms: ?i64 = null,
-
-    pub fn arm(self: *YoloWarning) void {
-        self.* = .{ .active = true };
-    }
-
-    pub fn clear(self: *YoloWarning) void {
-        self.* = .{};
-    }
-
-    pub fn frameCommitted(self: *YoloWarning, now_ms: i64, included: bool) void {
-        if (!self.active) return;
-        if (included) {
-            if (self.visible_since_ms == null) self.visible_since_ms = now_ms;
-            return;
-        }
-        self.pause(now_ms);
-    }
-
-    pub fn tick(self: *YoloWarning, now_ms: i64) bool {
-        if (!self.active) return false;
-        const started = self.visible_since_ms orelse return false;
-        const elapsed = @max(@as(i64, 0), now_ms - started);
-        if (elapsed < self.remaining_visible_ms) return false;
-        self.active = false;
-        self.remaining_visible_ms = 0;
-        self.visible_since_ms = null;
-        return true;
-    }
-
-    fn pause(self: *YoloWarning, now_ms: i64) void {
-        const started = self.visible_since_ms orelse return;
-        const elapsed = @max(@as(i64, 0), now_ms - started);
-        self.remaining_visible_ms = @max(@as(i64, 0), self.remaining_visible_ms - elapsed);
-        self.visible_since_ms = null;
-        if (self.remaining_visible_ms == 0) self.active = false;
-    }
-};
 
 pub fn Runtime(comptime App: type) type {
     return struct {
@@ -118,7 +69,7 @@ pub fn Runtime(comptime App: type) type {
         /// Instance `owner`'s own mode, or the engine's in an app
         /// without instances.
         fn instanceMode(app: anytype, owner: anytype) types.PermissionMode {
-            if (comptime per_instance) return owner.permission_mode orelse .ask;
+            if (comptime per_instance) return owner.permission_mode orelse types.PermissionMode.runtime;
             return app.permission_engine.mode;
         }
 
@@ -321,7 +272,6 @@ pub fn Runtime(comptime App: type) type {
             }
             if (comptime agents.hasAgentField(App, "permission_mode_chosen")) agent.permission_mode_chosen = true;
             unlockAuthority(app);
-            updateYoloWarningForMode(app);
             syncQueuedPermissionSnapshot(app, agent);
         }
 
@@ -345,34 +295,6 @@ pub fn Runtime(comptime App: type) type {
             lockAuthority(app);
             defer unlockAuthority(app);
             return permissionOwner(app, agent).permission_mode_chosen;
-        }
-
-        pub fn initializeYoloWarning(app: *App) void {
-            updateYoloWarningForMode(app);
-        }
-
-        pub fn yoloWarningActive(app: *const App) bool {
-            return app.permission_state.yolo_warning.active;
-        }
-
-        pub fn tick(app: *App, now_ms: i64) void {
-            if (app.permission_state.yolo_warning.tick(now_ms)) {
-                app.shell.render_requests.request(.footer);
-            }
-        }
-
-        pub fn noteFrameCommitted(app: *App, now_ms: i64, warning_included: bool) void {
-            if (comptime !@hasField(App, "permission_state")) return;
-            const was_active = app.permission_state.yolo_warning.active;
-            app.permission_state.yolo_warning.frameCommitted(now_ms, warning_included);
-            if (!was_active or !warning_included) return;
-            if (app.permission_state.yolo_acknowledged or
-                app.permission_state.yolo_acknowledgment_attempted)
-            {
-                return;
-            }
-            app.permission_state.yolo_acknowledgment_attempted = true;
-            persistYoloAcknowledgment(app);
         }
 
         /// Snapshots `agent`'s live permission state: its permission owner's
@@ -558,7 +480,6 @@ pub fn Runtime(comptime App: type) type {
                 app.permission_engine.mode = .ask;
                 app.permission_engine.clear(app.alloc);
             }
-            updateYoloWarningForMode(app);
             unlockAuthority(app);
             try app_worker_runtime.Runtime(App).syncQueuedPromptPermissionState(
                 app,
@@ -573,67 +494,6 @@ pub fn Runtime(comptime App: type) type {
                 agent,
                 livePermissionSnapshot(app, agent),
             );
-        }
-
-        /// Arms the full-access warning when the instance on screen is in
-        /// full access.
-        fn updateYoloWarningForMode(app: *App) void {
-            const mode = if (comptime per_instance)
-                instanceMode(app, permissionOwner(app, agents.screenAgentOf(app)))
-            else
-                app.permission_engine.mode;
-            if (mode == .yolo and
-                !app.permission_state.yolo_acknowledged)
-            {
-                app.permission_state.yolo_warning.arm();
-            } else {
-                app.permission_state.yolo_warning.clear();
-            }
-        }
-
-        fn persistYoloAcknowledgment(app: *App) void {
-            if (comptime @hasDecl(App, "persistYoloAcknowledgment")) {
-                if (app.persistYoloAcknowledgment()) {
-                    app.permission_state.yolo_acknowledged = true;
-                }
-                return;
-            }
-
-            var attempt = config_runtime.attemptUserPreferences(
-                app.alloc,
-                .{ .yolo_acknowledged = true },
-            );
-            defer attempt.deinit(app.alloc);
-            switch (attempt) {
-                .outcome => |outcome| {
-                    app.permission_state.yolo_acknowledged = true;
-                    debug_trace.logf(
-                        "permission",
-                        "interactive_yolo_acknowledgment_persisted outcome={s}",
-                        .{@tagName(outcome)},
-                    );
-                },
-                .failure => |failure| {
-                    debug_trace.logf(
-                        "permission",
-                        "interactive_yolo_acknowledgment_persist_failed err={s}",
-                        .{@errorName(failure.err)},
-                    );
-                    session_commands.reportUserSettingsFailure(
-                        app,
-                        "full-access-acknowledgment",
-                        failure.err,
-                        failure.cleanup,
-                        true,
-                    ) catch |err| {
-                        debug_trace.logf(
-                            "permission",
-                            "interactive_yolo_acknowledgment_failure_notice_failed err={s}",
-                            .{@errorName(err)},
-                        );
-                    };
-                },
-            }
         }
 
         fn finalizeModePreference(app: *App) !void {
@@ -732,8 +592,6 @@ const TestApp = struct {
     permission_mode_preference_commit_count: usize = 0,
     last_preference_permission_mode: ?types.PermissionMode = null,
     permission_commit_snapshot: ?PermissionCommitSnapshot = null,
-    yolo_acknowledgment_commit_count: usize = 0,
-    yolo_acknowledgment_commit_succeeds: bool = true,
 
     fn deinit(self: *TestApp) void {
         self.permission_engine.deinit(self.alloc);
@@ -751,11 +609,6 @@ const TestApp = struct {
             .synced_state_grant_count = self.agent().worker.synced_state_grant_count,
             .state_sync_count = self.agent().worker.state_sync_count,
         };
-    }
-
-    pub fn persistYoloAcknowledgment(self: *TestApp) bool {
-        self.yolo_acknowledgment_commit_count += 1;
-        return self.yolo_acknowledgment_commit_succeeds;
     }
 
     pub fn agent(self: anytype) @TypeOf(&self.main_agent) {
@@ -797,61 +650,13 @@ test "app_permission_runtime selectMode persists yolo after syncing queued promp
     try expectPersistentModeSelection(.yolo);
 }
 
-test "yolo acknowledgment follows the first committed warning frame" {
+test "app_permission_runtime starts without storing a preference or requesting a warning frame" {
     var app = TestApp{ .alloc = std.testing.allocator };
     defer app.deinit();
-
-    try Runtime(TestApp).selectMode(&app, (&app).agent(), .yolo);
-    try std.testing.expect(app.permission_state.yolo_warning.active);
-    try std.testing.expect(!app.permission_state.yolo_acknowledged);
-
-    Runtime(TestApp).noteFrameCommitted(&app, 100, false);
-    try std.testing.expectEqual(@as(usize, 0), app.yolo_acknowledgment_commit_count);
-    try std.testing.expect(!app.permission_state.yolo_acknowledgment_attempted);
-
-    Runtime(TestApp).noteFrameCommitted(&app, 200, true);
-    try std.testing.expectEqual(@as(usize, 1), app.yolo_acknowledgment_commit_count);
-    try std.testing.expect(app.permission_state.yolo_acknowledgment_attempted);
-    try std.testing.expect(app.permission_state.yolo_acknowledged);
-    try std.testing.expectEqual(@as(?i64, 200), app.permission_state.yolo_warning.visible_since_ms);
-
-    Runtime(TestApp).noteFrameCommitted(&app, 300, true);
-    try std.testing.expectEqual(@as(usize, 1), app.yolo_acknowledgment_commit_count);
-    Runtime(TestApp).tick(&app, 4199);
-    try std.testing.expect(app.permission_state.yolo_warning.active);
-    Runtime(TestApp).tick(&app, 4200);
-    try std.testing.expect(!app.permission_state.yolo_warning.active);
-    try std.testing.expect(app.shell.render_requests.hasReason(.footer));
-}
-
-test "yolo warning counts only committed visible intervals" {
-    var warning = YoloWarning{};
-    warning.arm();
-
-    warning.frameCommitted(100, true);
-    warning.frameCommitted(1100, false);
-    try std.testing.expectEqual(@as(i64, 3000), warning.remaining_visible_ms);
-    try std.testing.expect(!warning.tick(10_000));
-
-    warning.frameCommitted(12_000, true);
-    try std.testing.expect(!warning.tick(14_999));
-    try std.testing.expect(warning.tick(15_000));
-}
-
-test "failed yolo acknowledgment is attempted at most once per process" {
-    var app = TestApp{
-        .alloc = std.testing.allocator,
-        .yolo_acknowledgment_commit_succeeds = false,
-    };
-    defer app.deinit();
-
-    Runtime(TestApp).setMode(&app, (&app).agent(), .yolo);
-    Runtime(TestApp).noteFrameCommitted(&app, 100, true);
-    Runtime(TestApp).noteFrameCommitted(&app, 200, true);
-
-    try std.testing.expectEqual(@as(usize, 1), app.yolo_acknowledgment_commit_count);
-    try std.testing.expect(!app.permission_state.yolo_acknowledged);
-    try std.testing.expect(app.permission_state.yolo_warning.active);
+    Runtime(TestApp).initMode(&app, app.agent(), types.PermissionMode.runtime);
+    try std.testing.expectEqual(types.PermissionMode.yolo, Runtime(TestApp).currentMode(&app));
+    try std.testing.expectEqual(@as(usize, 0), app.permission_mode_preference_commit_count);
+    try std.testing.expect(!app.shell.render_requests.hasReason(.footer));
 }
 
 test "app_permission_runtime selectMode applies ask auto yolo and persists" {

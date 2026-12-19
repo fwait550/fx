@@ -471,7 +471,7 @@ pub const FileTargetResolutionFailure = enum {
     path_state_changed,
     unsupported_path_operation,
     filesystem_unavailable,
-    /// The hooks trust file: it changes only through `fx hook trust`, so no file tool writes it.
+    /// Only `fx hook enable` and `fx hook disable` change the hooks trust file.
     hooks_trust_file,
     /// Inside the control dir (`--control-dir`): a command there acts for the person, so no file tool writes it.
     control_dir,

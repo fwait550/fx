@@ -459,7 +459,7 @@ test "compact status line menu renders toggled items without choose copy" {
         .snapshot = .{
             .statusline_context = false,
             .statusline_session = true,
-            .statusline_workspace = false,
+            .statusline_folder = false,
         },
     } };
 
@@ -475,10 +475,10 @@ test "compact status line menu renders toggled items without choose copy" {
     try std.testing.expect(std.mem.find(u8, header.items, "Status line") != null);
     try std.testing.expect(std.mem.find(u8, header.items, "Choose") == null);
 
-    var workspace = try composeCompactCommandMenuRow(std.testing.allocator, projection, 4, rows, 80);
-    defer workspace.deinit(std.testing.allocator);
-    try std.testing.expect(std.mem.find(u8, workspace.items, "Workspace") != null);
-    try std.testing.expect(std.mem.find(u8, workspace.items, "off") != null);
+    var folder = try composeCompactCommandMenuRow(std.testing.allocator, projection, 4, rows, 80);
+    defer folder.deinit(std.testing.allocator);
+    try std.testing.expect(std.mem.find(u8, folder.items, "Folder") != null);
+    try std.testing.expect(std.mem.find(u8, folder.items, "off") != null);
 
     var context = try composeCompactCommandMenuRow(std.testing.allocator, projection, 2, rows, 80);
     defer context.deinit(std.testing.allocator);
@@ -498,13 +498,13 @@ test "compact status line menu anchors options and prioritizes the selected tiny
         .snapshot = .{
             .statusline_context = false,
             .statusline_session = true,
-            .statusline_workspace = false,
+            .statusline_folder = false,
         },
     } };
 
     var tiny = try composeCompactCommandMenuRow(std.testing.allocator, projection, 0, 1, 80);
     defer tiny.deinit(std.testing.allocator);
-    try std.testing.expect(std.mem.find(u8, tiny.items, "Workspace") != null);
+    try std.testing.expect(std.mem.find(u8, tiny.items, "Folder") != null);
     try std.testing.expect(std.mem.find(u8, tiny.items, "Status line") == null);
 
     var medium = try composeCompactCommandMenuRow(std.testing.allocator, projection, 2, 5, 80);
@@ -513,7 +513,7 @@ test "compact status line menu anchors options and prioritizes the selected tiny
     defer wide.deinit(std.testing.allocator);
     const medium_option = std.mem.find(u8, medium.items, "off") orelse return error.TestExpectedOption;
     const wide_option = std.mem.find(u8, wide.items, "off") orelse return error.TestExpectedOption;
-    const expected_column = 2 + display_width.visibleWidth("Workspace") + 4;
+    const expected_column = 2 + display_width.visibleWidth("Context") + 4;
     try std.testing.expectEqual(expected_column, display_width.visibleWidthIgnoringAnsi(medium.items[0..medium_option]));
     try std.testing.expectEqual(expected_column, display_width.visibleWidthIgnoringAnsi(wide.items[0..wide_option]));
 }
@@ -642,7 +642,7 @@ test "a compact command menu with no columns needs no rows" {
     const projection: CompactCommandMenuProjection = .{ .statusline = .{
         .active = true,
         .selected_index = 0,
-        .snapshot = .{ .statusline_context = false, .statusline_session = true, .statusline_workspace = false },
+        .snapshot = .{ .statusline_context = false, .statusline_session = true, .statusline_folder = false },
     } };
     try std.testing.expect(desiredRowCount(projection, 40) > 0);
     try std.testing.expectEqual(@as(u16, 0), desiredRowCount(projection, 0));

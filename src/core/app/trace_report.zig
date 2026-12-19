@@ -3557,7 +3557,7 @@ fn writeSettings(r: *Records, home: ?[]const u8, workspace_root: []const u8) !vo
 
 fn writeSettingsFrom(r: *Records, paths: config_runtime.Paths, workspace_root: []const u8) !void {
     var failed_file: ?[]const u8 = null;
-    var loaded = cli_config.load(r.arena, paths, workspace_root, .all, &failed_file) catch |err| {
+    var loaded = cli_config.load(r.arena, paths, .all, &failed_file) catch |err| {
         return r.writeRecord("settings", .{
             .unreadable = failed_file orelse "settings",
             .reason = cli_config.loadFailureReason(err),
@@ -3573,7 +3573,7 @@ fn writeSettingRecords(
     r: *Records,
     entries: []const settings_entries.Entry,
     unknown: []const output_contracts.ConfigUnknownSetting,
-    workspace_root: []const u8,
+    _: []const u8,
 ) !void {
     const shown = entries[0..@min(entries.len, settings_shown_max)];
     try r.writeRecord("settings", .{
@@ -3584,7 +3584,6 @@ fn writeSettingRecords(
     for (shown) |*entry| {
         const value: output_contracts.ConfigSnapshot = .{
             .entries = entry[0..1],
-            .workspace_root = workspace_root,
             .value_only = true,
         };
         try r.writeRecord("setting", .{
@@ -3594,10 +3593,9 @@ fn writeSettingRecords(
             .variable = maybeText(if (entry.origin == .env) entry.variable.? else null),
             .file = maybeText(switch (entry.origin) {
                 .project => ".fx.json",
-                .global, .workspace => profile_paths.displayText("~/.fx/settings.json"),
+                .global => profile_paths.displayText("~/.fx/settings.json"),
                 .env, .default => null,
             }),
-            .workspace = maybeText(if (entry.origin == .workspace) workspace_root else null),
         });
     }
     for (unknown) |entry| {
@@ -9896,9 +9894,9 @@ test "trace settings records keep each origin, mask values, and list unknown key
     const secret = "sk-live-0123456789abcdef0123456789";
     const entries = [_]settings_entries.Entry{
         .{ .key = "collapse_tool_calls", .value = .{ .bool = false }, .origin = .global },
-        .{ .key = "auto_compact_percent", .value = .{ .integer = 50 }, .origin = .workspace },
+        .{ .key = "auto_compact_percent", .value = .{ .integer = 50 }, .origin = .default },
         .{ .key = "max_agent_steps", .value = .{ .integer = 40 }, .origin = .project },
-        .{ .key = "review_model", .value = .{ .string = "token=" ++ secret }, .origin = .env, .variable = "FX_REVIEW_MODEL" },
+        .{ .key = "models.codex", .value = .{ .string = "token=" ++ secret }, .origin = .env, .variable = "FX_MODEL" },
     };
     const unknown = [_]output_contracts.ConfigUnknownSetting{.{ .key = .{ .name = "colour", .parent = "statusLine", .known = &.{} }, .file = "~/.fx/settings.json" }};
     const w = try TestWriter.create();
@@ -9921,16 +9919,17 @@ test "trace settings records keep each origin, mask values, and list unknown key
     try std.testing.expectEqualStrings(profile_paths.displayText("~/.fx/settings.json"), try testString(global, "file"));
     try expectAbsent(global, "variable");
     try expectAbsent(global, "workspace");
-    const override = try trace.nth("setting", 1);
-    try std.testing.expectEqualStrings("50", try testString(override, "value"));
-    try std.testing.expectEqualStrings("workspace", try testString(override, "origin"));
-    try std.testing.expectEqualStrings(workspace, try testString(override, "workspace"));
+    const fallback = try trace.nth("setting", 1);
+    try std.testing.expectEqualStrings("50", try testString(fallback, "value"));
+    try std.testing.expectEqualStrings("default", try testString(fallback, "origin"));
+    try expectAbsent(fallback, "file");
+    try expectAbsent(fallback, "workspace");
     const project = try trace.nth("setting", 2);
     try std.testing.expectEqualStrings("project", try testString(project, "origin"));
     try std.testing.expectEqualStrings(".fx.json", try testString(project, "file"));
     const env = try trace.nth("setting", 3);
     try std.testing.expectEqualStrings("env", try testString(env, "origin"));
-    try std.testing.expectEqualStrings("FX_REVIEW_MODEL", try testString(env, "variable"));
+    try std.testing.expectEqualStrings("FX_MODEL", try testString(env, "variable"));
     try expectAbsent(env, "file");
     try expectStartsWith(try testString(env, "value"), "token=");
 

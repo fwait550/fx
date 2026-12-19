@@ -66,10 +66,6 @@ fn verbFor(word: []const u8) ?Verb {
     return null;
 }
 
-/// Where a `theme` setting in settings.json is: the top level, or this
-/// workspace's override.
-pub const SettingOrigin = enum { global, workspace };
-
 /// Most bytes of a theme value `fx theme show` repeats, after escapes.
 const max_value_bytes = 256;
 
@@ -79,9 +75,9 @@ pub const Output = struct {
 };
 
 /// The output of `options.verb` for a run whose `theme` setting is
-/// `setting`, found at `setting_origin`, in `arena`, and whether the verb
+/// `setting`, allocated in `arena`, and whether the verb
 /// failed.
-pub fn render(arena: Allocator, options: Options, setting: ?[]const u8, setting_origin: SettingOrigin) !Output {
+pub fn render(arena: Allocator, options: Options, setting: ?[]const u8) !Output {
     if (options.verb == .schema) {
         var text: std.Io.Writer.Allocating = .init(arena);
         try themes.writeSchema(&text.writer);
@@ -100,7 +96,7 @@ pub fn render(arena: Allocator, options: Options, setting: ?[]const u8, setting_
     // `set` saves through `fx config set`, which prints its own output.
     return .{ .text = switch (options.verb) {
         .list => try (try listSnapshot(arena, &catalog, try shownName(arena, configured))).render(arena, options.format),
-        .show => try (try showSnapshot(arena, &catalog, configured, setting_origin, themes.terminalModeFromEnv())).render(arena, options.format),
+        .show => try (try showSnapshot(arena, &catalog, configured, themes.terminalModeFromEnv())).render(arena, options.format),
         .check, .set, .schema => unreachable,
     } };
 }
@@ -282,7 +278,6 @@ fn showSnapshot(
     arena: Allocator,
     catalog: *const themes.Catalog,
     configured: themes.Configured,
-    setting_origin: SettingOrigin,
     detected: ?themes.Mode,
 ) !output_contracts.ThemeShowSnapshot {
     const terminal = themes.terminalMode(configured.value, detected);
@@ -291,7 +286,7 @@ fn showSnapshot(
     const value = try safeValue(arena, configured.value.text());
     var snapshot: output_contracts.ThemeShowSnapshot = .{
         .value = value,
-        .origin = originText(configured.origin, setting_origin),
+        .origin = originText(configured.origin),
         .variable = if (configured.origin == .env) "FX_THEME" else null,
         .shown = value,
         .source = "reserved",
@@ -368,10 +363,10 @@ fn reportProblems(arena: Allocator, report: *const themes.Report) ![]const outpu
     return problems;
 }
 
-fn originText(origin: ?themes.Origin, setting_origin: SettingOrigin) []const u8 {
+fn originText(origin: ?themes.Origin) []const u8 {
     return switch (origin orelse return "default") {
         .env => "env",
-        .settings => @tagName(setting_origin),
+        .settings => "global",
     };
 }
 
@@ -479,30 +474,30 @@ test "fx theme show says which mode shows and how fx knows the terminal's" {
     var catalog = try themes.builtinCatalog(std.testing.allocator);
     defer catalog.deinit();
 
-    const pinned = try showSnapshot(arena, &catalog, .{ .value = .light, .origin = .env }, .global, .{ .light = false, .from = .colorfgbg });
+    const pinned = try showSnapshot(arena, &catalog, .{ .value = .light, .origin = .env }, .{ .light = false, .from = .colorfgbg });
     try std.testing.expectEqualStrings("light", pinned.mode);
     try std.testing.expectEqualStrings("light", pinned.terminal_mode.?);
     try std.testing.expectEqualStrings("pin", pinned.terminal_mode_from);
     try std.testing.expectEqualStrings("env", pinned.origin);
     try std.testing.expectEqualStrings("FX_THEME", pinned.variable.?);
 
-    const unknown = try showSnapshot(arena, &catalog, .{ .value = .fx, .origin = null }, .global, null);
+    const unknown = try showSnapshot(arena, &catalog, .{ .value = .fx, .origin = null }, null);
     try std.testing.expectEqualStrings("dark", unknown.mode);
     try std.testing.expect(unknown.terminal_mode == null);
     try std.testing.expectEqualStrings("unknown", unknown.terminal_mode_from);
     try std.testing.expectEqualStrings("default", unknown.origin);
     try std.testing.expect(unknown.variable == null);
 
-    const shipped = try showSnapshot(arena, &catalog, .{ .value = .{ .named = "geist" }, .origin = .settings }, .workspace, .{ .light = true, .from = .colorfgbg });
+    const shipped = try showSnapshot(arena, &catalog, .{ .value = .{ .named = "geist" }, .origin = .settings }, .{ .light = true, .from = .colorfgbg });
     try std.testing.expectEqualStrings("geist", shipped.shown);
     try std.testing.expectEqualStrings("shipped", shipped.source);
-    try std.testing.expectEqualStrings("workspace", shipped.origin);
+    try std.testing.expectEqualStrings("global", shipped.origin);
     try std.testing.expectEqualStrings("light", shipped.mode);
     try std.testing.expectEqualStrings("light", shipped.terminal_mode.?);
     try std.testing.expectEqualStrings("colorfgbg", shipped.terminal_mode_from);
     try std.testing.expectEqual(@as(usize, 0), shipped.problems.len);
 
-    const missing = try showSnapshot(arena, &catalog, .{ .value = .{ .named = "typo" }, .origin = .settings }, .global, null);
+    const missing = try showSnapshot(arena, &catalog, .{ .value = .{ .named = "typo" }, .origin = .settings }, null);
     try std.testing.expectEqualStrings("fx", missing.shown);
     try std.testing.expectEqual(@as(usize, 1), missing.problems.len);
     try std.testing.expectEqualStrings("error", missing.problems[0].level);
@@ -521,7 +516,7 @@ test "fx theme show gives a file /theme cannot pick the reason the list gives" {
     var listed = catalog;
     listed.entries = entries;
 
-    const shown = try showSnapshot(arena, &listed, .{ .value = .{ .named = "my theme" }, .origin = .settings }, .global, null);
+    const shown = try showSnapshot(arena, &listed, .{ .value = .{ .named = "my theme" }, .origin = .settings }, null);
     try std.testing.expectEqual(@as(usize, 1), shown.problems.len);
     try std.testing.expect(std.mem.find(u8, shown.problems[0].why, "has a name /theme can't take") != null);
     try std.testing.expect(std.mem.endsWith(u8, shown.problems[0].file.?, "/themes/my theme.json"));

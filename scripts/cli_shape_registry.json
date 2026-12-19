@@ -100,11 +100,6 @@
       "job": "internal",
       "stability": "internal"
     },
-    "FX_PERMISSION_MODE": {
-      "job": "setting-override",
-      "stability": "stable",
-      "reader": "src/core/config/config_runtime.zig"
-    },
     "FX_PROVIDER": {
       "job": "setting-override",
       "stability": "stable",
@@ -131,11 +126,6 @@
     "FX_RELAUNCH_PROGRAM_STATUS": {
       "job": "internal",
       "stability": "internal"
-    },
-    "FX_REVIEW_MODEL": {
-      "job": "setting-override",
-      "stability": "stable",
-      "reader": "src/core/config/config_runtime.zig"
     },
     "FX_SESSION_ID": {
       "job": "integration",
@@ -713,8 +703,11 @@
     "--print=": "Inline form of --print, matched only to point to fx ask.",
     "--no-": "Pairs each --x with --no-x at compile time to build the launch usage line from launch_options; no argument is read."
   },
+  "acp_protocol_options": {
+    "mode": "ACP clients can still send the session mode for compatibility. It has no CLI flag, saved preference, or environment override."
+  },
   "run_options": {
-    "_about": "One row per option a run can set, named on every surface: the agent-run flag, the setting, its FX_* variable, the ACP config option, and the libfx option. Names may differ by surface, as ACP's mode does, but each one is written here. check_cli_shape fails when ACP offers a config option or libfx's FxModelOptions declares a field that no row names, or when a row names something that doesn't exist.",
+    "_about": "One row per option a run can set, named on every surface: the agent-run flag, the setting, its FX_* variable, the ACP config option, and the libfx option. check_cli_shape fails when ACP offers a config option or libfx's FxModelOptions declares a field that no row names, or when a row names something that doesn't exist.",
     "effort": {
       "flag": "--effort",
       "setting": "effort",
@@ -735,12 +728,6 @@
       "env": "FX_MODEL",
       "acp": "model",
       "libfx": "model.id"
-    },
-    "permission_mode": {
-      "flag": "--permission-mode",
-      "setting": "permission_mode",
-      "env": "FX_PERMISSION_MODE",
-      "acp": "mode"
     },
     "provider": {
       "flag": "--provider",

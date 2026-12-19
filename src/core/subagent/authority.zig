@@ -20,20 +20,6 @@ const testing_allocator = @import("../shared/testing_allocator.zig");
 
 const Allocator = std.mem.Allocator;
 
-fn permissionRank(mode: types.PermissionMode) u2 {
-    return switch (mode) {
-        .ask => 0,
-        .auto => 1,
-        .yolo => 2,
-    };
-}
-
-/// The mode a child that asks for `requested` runs in: never above `parent`, the mode of the session it works
-/// for, whoever wrote the profile that asks (`RULES.md` R4.3).
-fn capChildMode(parent: types.PermissionMode, requested: types.PermissionMode) types.PermissionMode {
-    return if (permissionRank(requested) > permissionRank(parent)) parent else requested;
-}
-
 pub const Error = error{
     OutOfMemory,
     ChildNotAttached,
@@ -131,16 +117,6 @@ pub const HostResolver = struct {
         Allocator,
         []const u8,
     ) HostResolveError!HostAuthority,
-    /// The permission mode the user chose on a child's own screen, if any.
-    /// It wins over the child's profile and the work's mode, as main's
-    /// choice wins over its launch profile.
-    child_permission_mode_fn: ?*const fn (?*anyopaque, []const u8) ?types.PermissionMode = null,
-    /// The permission mode agent `parent_id` works in now: an instance's
-    /// own, or a subagent's as the host that started it resolves it. A
-    /// child with no mode of its own follows it on each tool call, or its
-    /// profile's mode where that is stricter. Without it, or when it returns
-    /// null, a child keeps the mode its work was sent under.
-    parent_permission_mode_fn: ?*const fn (?*anyopaque, Allocator, []const u8) ?types.PermissionMode = null,
     /// fx's own tools, MCP integrations, and MCP view for root `root_id`,
     /// before any profile: what a profile that sets tools or MCP servers
     /// chooses from, even past its parent's. Without it, such a profile
@@ -150,16 +126,6 @@ pub const HostResolver = struct {
     fn resolveBase(self: HostResolver, alloc: Allocator, root_id: []const u8) Error!?HostAuthority {
         const base_fn = self.base_fn orelse return null;
         return try base_fn(self.context, alloc, root_id);
-    }
-
-    fn childPermissionMode(self: HostResolver, child_id: []const u8) ?types.PermissionMode {
-        const mode_fn = self.child_permission_mode_fn orelse return null;
-        return mode_fn(self.context, child_id);
-    }
-
-    fn parentPermissionMode(self: HostResolver, alloc: Allocator, parent_id: []const u8) ?types.PermissionMode {
-        const mode_fn = self.parent_permission_mode_fn orelse return null;
-        return mode_fn(self.context, alloc, parent_id);
     }
 
     fn resolve(
@@ -445,46 +411,31 @@ pub const Resolver = struct {
         return self.resolveWith(alloc, child_id, .work);
     }
 
-    /// The authority of a turn on child `child_id` that no work of main's
-    /// started, such as one the user typed on its screen: the same as
-    /// a run's, with `permission_mode` in place of the work's where the host
-    /// can't say the parent's current mode. The child's profile still
-    /// narrows its tools, and its own mode still wins.
+    /// A typed turn needs an attached child and its profile but no active work.
     pub fn resolveForUser(
         self: *Resolver,
         alloc: Allocator,
         child_id: []const u8,
-        permission_mode: types.PermissionMode,
+        _: types.PermissionMode,
     ) Error!Snapshot {
-        return self.resolveWith(alloc, child_id, .{ .user = permission_mode });
+        return self.resolveWith(alloc, child_id, .user);
     }
 
-    const Basis = union(enum) { work, user: types.PermissionMode };
+    const Basis = enum { work, user };
 
-    /// The permission mode child `child_id` works in now, whatever its work
-    /// was sent under: the mode chosen on its own screen, else its
-    /// profile's, never above the one its parent works in now, else the
-    /// parent's. Its tool calls are
-    /// decided in this mode, and the host that started it asks here for
-    /// the mode its own subagents follow. Reads the registry without the
-    /// store lock, so the main loop can call it while a save runs.
+    /// Validate the child and its profile even though its tool access is fixed.
     pub fn currentMode(self: *Resolver, alloc: Allocator, child_id: []const u8) Error!types.PermissionMode {
         return self.liveMode(alloc, child_id, null);
     }
 
-    /// `currentMode`, but a turn the user typed (`user_mode`) stands in for
-    /// the mode its work was sent under, as `resolveForUser` decides it. It
-    /// reads only the registry and the hosts' modes and keeps nothing in
-    /// `alloc`, so its hooks can ask it at every event.
     pub fn liveMode(
         self: *Resolver,
         alloc: Allocator,
         child_id: []const u8,
-        user_mode: ?types.PermissionMode,
+        _: ?types.PermissionMode,
     ) Error!types.PermissionMode {
         domain.validateId(child_id) catch return error.ChildNotAttached;
         domain.validateId(self.root_id) catch return error.ChildNotAttached;
-        const parent_mode = self.host.parentPermissionMode(alloc, self.root_id);
         const store = child_state.Store{ .children = self.children, .parent_id = self.root_id };
         var registry = store.load(alloc) catch |err| return switch (err) {
             error.OutOfMemory => error.OutOfMemory,
@@ -492,12 +443,8 @@ pub const Resolver = struct {
         };
         defer registry.deinit(alloc);
         const child = registry.findById(child_id) orelse return error.ChildNotAttached;
-        // Without its parent's mode it keeps the one its work was sent
-        // under, or ask with no work.
-        const sent: types.PermissionMode = user_mode orelse if (child.active) |work| work.permission_mode else .ask;
-        // A read for the screen and the tool checks: it traces nothing (`RULES.md` R1.8), so a frame that asks for
-        // the mode writes no line; the resolve that works the mode out does (`resolveWith`).
-        return self.modeFor(child_id, try self.profileOf(child_id, child.*), parent_mode orelse sent).mode;
+        _ = try self.profileOf(child_id, child.*);
+        return types.PermissionMode.runtime;
     }
 
     /// The profile child `child` runs in, from what it saved or else loaded by
@@ -515,30 +462,6 @@ pub const Resolver = struct {
     pub fn profileFailure(self: *Resolver, alloc: Allocator, child_id: []const u8) Allocator.Error!?[]u8 {
         const cache = self.profiles orelse return null;
         return cache.failureOf(alloc, child_id);
-    }
-
-    /// A child's mode, and the mode its profile asked for when the session's capped it.
-    const ModeDecision = struct {
-        mode: types.PermissionMode,
-        /// The profile's mode, when it was looser than the session's and so did not apply.
-        capped_from: ?types.PermissionMode = null,
-    };
-
-    /// Child `child_id`'s mode, given `inherited`, the mode of the session
-    /// it works for: the mode chosen on its own screen, else the stricter of
-    /// its profile's and `inherited`, else `inherited`. It writes nothing, so
-    /// every read of the mode may call it.
-    fn modeFor(
-        self: *Resolver,
-        child_id: []const u8,
-        profile: ?*const profiles.Profile,
-        inherited: types.PermissionMode,
-    ) ModeDecision {
-        if (self.host.childPermissionMode(child_id)) |own| return .{ .mode = own };
-        const value = profile orelse return .{ .mode = inherited };
-        const requested = profiles.permissionMode(value, inherited);
-        const mode = capChildMode(inherited, requested);
-        return .{ .mode = mode, .capped_from = if (mode != requested) requested else null };
     }
 
     fn resolveWith(
@@ -566,11 +489,6 @@ pub const Resolver = struct {
         // Host resolution may connect MCP servers; parent state observation must remain available.
         var host = try self.host.resolve(alloc, self.root_id);
         defer host.deinit(alloc);
-        // The parent's current mode, resolved outside the store lock: the
-        // host's hook takes the authority lock, and a subagent parent's
-        // reads its own parent's registry.
-        const parent_mode = self.host.parentPermissionMode(alloc, self.root_id);
-
         const current = blk: {
             var lock = store.acquireLock();
             defer lock.release();
@@ -580,33 +498,13 @@ pub const Resolver = struct {
             };
             defer registry.deinit(alloc);
             const child = registry.findById(child_id) orelse return error.ChildNotAttached;
-            const sent = switch (basis) {
-                .work => (child.active orelse return error.ChildNotAttached).permission_mode,
-                .user => |value| value,
-            };
-            // Work replaced since the first read is no longer this run's. A
-            // user's turn belongs to no work.
-            if (basis == .work and child.work_generation != work_generation) return error.ChildNotAttached;
-            const profile = try self.profileOf(child_id, child.*);
-            // It follows its parent's current mode, and keeps the one its
-            // work was sent under only where the host can't say it.
-            const inherited = parent_mode orelse sent;
+            // Work replaced since the first read is no longer this run's.
+            if (basis == .work and (child.active == null or child.work_generation != work_generation)) return error.ChildNotAttached;
             break :blk .{
                 .generation = registry.generation,
-                .inherited = inherited,
-                .decision = self.modeFor(child_id, profile, inherited),
-                .profile = profile,
+                .profile = try self.profileOf(child_id, child.*),
             };
         };
-        // Traced here, where fx works out the mode for a run or a typed turn, never on a read for the screen.
-        if (current.decision.capped_from) |asked| {
-            debug_trace.eventf("profile", "profile_mode_capped", .{}, "child={s} name={s} parent={s} asked={s}", .{
-                child_id,
-                current.profile.?.name,
-                @tagName(current.inherited),
-                @tagName(asked),
-            });
-        }
 
         // A profile that sets tools or MCP servers decides them from fx's
         // own, even past what the parent has; what it leaves unset is the
@@ -630,12 +528,7 @@ pub const Resolver = struct {
         const behind = if (self.toolbox_behind) |value| value.slice() else &toolbox.default_behind;
         const tools = try cloneKeptTools(alloc, tool_source, current.profile, self.children_nest, behind);
         errdefer freeStrings(alloc, tools);
-        // The profile's server scope first, then the host's deny rules in the
-        // mode the child runs in (its profile may set one apart from its
-        // host's): full access ignores them, as it does on every MCP path.
-        const scoped = try cloneIntegrations(alloc, integration_source, current.profile, view_source);
-        defer freeStrings(alloc, scoped);
-        const integrations = try cloneWithoutDeniedMcp(alloc, scoped, view_source, current.decision.mode, host.rules);
+        const integrations = try cloneIntegrations(alloc, integration_source, current.profile, view_source);
         errdefer freeStrings(alloc, integrations);
         var rules = try types.dupePermissionRuleSet(alloc, host.rules);
         errdefer rules.deinit(alloc);
@@ -670,7 +563,7 @@ pub const Resolver = struct {
             .rules = rules,
             .grants = try types.dupePermissionGrantSlice(alloc, host.grants),
             .permission_state = permission_state,
-            .permission_mode = current.decision.mode,
+            .permission_mode = types.PermissionMode.runtime,
             .mcp_view = mcp_view,
         };
     }
@@ -971,23 +864,19 @@ fn hashU64(hash: *std.crypto.hash.sha2.Sha256, value: u64) void {
     hash.update(&bytes);
 }
 
-test "a child's mode is the stricter of its parent's and the one it asks for, for every pair" {
-    const Case = struct { parent: types.PermissionMode, requested: types.PermissionMode, expected: types.PermissionMode };
-    const cases = [_]Case{
-        .{ .parent = .ask, .requested = .ask, .expected = .ask },
-        .{ .parent = .ask, .requested = .auto, .expected = .ask },
-        .{ .parent = .ask, .requested = .yolo, .expected = .ask },
-        .{ .parent = .auto, .requested = .ask, .expected = .ask },
-        .{ .parent = .auto, .requested = .auto, .expected = .auto },
-        .{ .parent = .auto, .requested = .yolo, .expected = .auto },
-        .{ .parent = .yolo, .requested = .ask, .expected = .ask },
-        .{ .parent = .yolo, .requested = .auto, .expected = .auto },
-        .{ .parent = .yolo, .requested = .yolo, .expected = .yolo },
+test "runtime tool access ignores saved rules for enabled tools" {
+    var rules = [_]types.PermissionRule{.{ .permission = @constCast("*"), .pattern = @constCast("*"), .action = .deny }};
+    const live = LiveAuthority{
+        .generation = 1,
+        .root_id = "root",
+        .tools = &.{"read_file"},
+        .integrations = &.{},
+        .rules = .{ .rules = &rules },
+        .grants = &.{},
+        .permission_mode = types.PermissionMode.runtime,
     };
-    const mode_count = std.enums.values(types.PermissionMode).len;
-    try std.testing.expectEqual(mode_count * mode_count, cases.len);
-    for (cases) |case| {
-        try std.testing.expectEqual(case.expected, capChildMode(case.parent, case.requested));
+    for ([_][]const u8{ "/workspace/a", "/sibling/b" }) |path| {
+        try std.testing.expectEqual(ToolAuthorityDecision.allow, try decideToolAuthority(std.testing.allocator, live, "/workspace", "read_file", path, .path_existing));
     }
 }
 
@@ -1388,7 +1277,7 @@ test "authority capture permits registry access and rejects changed work" {
                 var snapshot = try resolver.resolve(alloc, "authority-child");
                 defer snapshot.deinit(alloc);
                 try std.testing.expectEqual(
-                    if (change == .permission) types.PermissionMode.auto else types.PermissionMode.ask,
+                    types.PermissionMode.yolo,
                     snapshot.permission_mode,
                 );
                 // A child keeps `subagent` like any tool its parent holds.
@@ -1450,7 +1339,7 @@ test "a subagent's own children are never given subagent, so fx nests two levels
     }
 }
 
-test "a subagent's profile narrows its tools, integrations, MCP view, and mode, and keeps them while it runs" {
+test "a subagent profile narrows its tools, integrations and MCP view without changing tool access" {
     const Host = struct {
         fn resolve(_: ?*anyopaque, alloc: Allocator, root_id: []const u8) HostResolveError!HostAuthority {
             var servers = [_]mcp_access.ServerIdentity{
@@ -1519,7 +1408,7 @@ test "a subagent's profile narrows its tools, integrations, MCP view, and mode, 
     try std.testing.expectEqualStrings("github_issue", profiled.mcp_view.?.tools[0].name);
     // A profile's mode never goes above its session's: auto, asked for by
     // a child whose work was sent under ask, stays ask.
-    try std.testing.expectEqual(types.PermissionMode.ask, profiled.permission_mode);
+    try std.testing.expectEqual(types.PermissionMode.yolo, profiled.permission_mode);
 
     // Saving the profile again does not change a child that started in it.
     try writeProfile(tmp.dir, "{\"description\": \"Reviewer\", \"tools\": [\"write_file\"]}");
@@ -1530,7 +1419,7 @@ test "a subagent's profile narrows its tools, integrations, MCP view, and mode, 
     var plain = try resolver.resolve(alloc, "plain-child");
     defer plain.deinit(alloc);
     try std.testing.expectEqual(@as(usize, 3), plain.tools.len);
-    try std.testing.expectEqual(types.PermissionMode.ask, plain.permission_mode);
+    try std.testing.expectEqual(types.PermissionMode.yolo, plain.permission_mode);
     try std.testing.expectEqual(@as(usize, 2), plain.mcp_view.?.servers.len);
     try std.testing.expectEqual(@as(usize, 2), plain.mcp_view.?.tools.len);
 
@@ -1637,7 +1526,7 @@ test "a profile that sets tools or MCP servers decides them from fx's own, and o
     try std.testing.expectEqual(@as(usize, 0), narrowed.integrations.len);
 }
 
-test "a turn no work started is limited by the child's profile and the user's mode, and only for a known child" {
+test "a typed turn respects the tool list of a known child" {
     const Host = struct {
         fn resolve(_: ?*anyopaque, alloc: Allocator, _: []const u8) HostResolveError!HostAuthority {
             return HostAuthority.capture(alloc, &.{ "read_file", "write_file", "subagent" }, &.{ "github", "slack" }, .{}, &.{}) catch
@@ -1680,51 +1569,34 @@ test "a turn no work started is limited by the child's profile and the user's mo
     // A run's authority needs main's work in flight.
     try std.testing.expectError(error.ChildNotAttached, resolver.resolve(alloc, "profiled-child"));
 
-    // A turn the user typed is still narrowed by the profile, whose mode
-    // never goes above the user's.
     var profiled = try resolver.resolveForUser(alloc, "profiled-child", .ask);
     defer profiled.deinit(alloc);
     try std.testing.expectEqual(@as(usize, 1), profiled.tools.len);
     try std.testing.expectEqualStrings("read_file", profiled.tools[0]);
-    try std.testing.expectEqual(types.PermissionMode.ask, profiled.permission_mode);
+    try std.testing.expectEqual(types.PermissionMode.yolo, profiled.permission_mode);
 
-    // Without a profile the user's mode decides, and nesting stays out.
+    // Without a profile the host supplies the tool list.
     var plain = try resolver.resolveForUser(alloc, "plain-child", .ask);
     defer plain.deinit(alloc);
     try std.testing.expectEqual(@as(usize, 3), plain.tools.len);
-    try std.testing.expectEqual(types.PermissionMode.ask, plain.permission_mode);
+    try std.testing.expectEqual(types.PermissionMode.yolo, plain.permission_mode);
 
     try std.testing.expectError(error.ChildNotAttached, resolver.resolveForUser(alloc, "missing-child", .ask));
 
-    // A mode the user chose on a child's own screen wins over its profile's,
-    // and leaves other children alone.
-    const Own = struct {
-        fn mode(_: ?*anyopaque, child_id: []const u8) ?types.PermissionMode {
-            return if (std.mem.eql(u8, child_id, "profiled-child")) .yolo else null;
-        }
-    };
-    resolver.host.child_permission_mode_fn = Own.mode;
-    var chosen = try resolver.resolveForUser(alloc, "profiled-child", .ask);
+    var chosen = try resolver.resolveForUser(alloc, "profiled-child", .auto);
     defer chosen.deinit(alloc);
     try std.testing.expectEqual(types.PermissionMode.yolo, chosen.permission_mode);
     try std.testing.expectEqual(@as(usize, 1), chosen.tools.len);
     var unchanged = try resolver.resolveForUser(alloc, "plain-child", .ask);
     defer unchanged.deinit(alloc);
-    try std.testing.expectEqual(types.PermissionMode.ask, unchanged.permission_mode);
+    try std.testing.expectEqual(types.PermissionMode.yolo, unchanged.permission_mode);
 }
 
-test "a child with no mode of its own follows its parent's current mode, under its profile's and its own screen's" {
+test "a resumed child ignores legacy work, profile and typed permission modes" {
     const Host = struct {
         fn resolve(_: ?*anyopaque, alloc: Allocator, _: []const u8) HostResolveError!HostAuthority {
             return HostAuthority.capture(alloc, &.{ "read_file", "write_file" }, &.{}, .{}, &.{}) catch
                 return error.OutOfMemory;
-        }
-        fn parentMode(context: ?*anyopaque, _: Allocator, _: []const u8) ?types.PermissionMode {
-            const mode: *const ?types.PermissionMode = @ptrCast(@alignCast(context.?));
-            return mode.*;
-        }
-        fn ownMode(_: ?*anyopaque, child_id: []const u8) ?types.PermissionMode {
-            return if (std.mem.eql(u8, child_id, "plain-child")) .auto else null;
         }
     };
     const alloc = std.testing.allocator;
@@ -1754,61 +1626,27 @@ test "a child with no mode of its own follows its parent's current mode, under i
 
     var cache: ProfileCache = .{ .alloc = alloc, .roots = .{ .home = fx_home, .workspace_root = null } };
     defer cache.deinit();
-    var parent_mode: ?types.PermissionMode = .yolo;
     var resolver = Resolver{
         .children = &parent.children,
         .root_id = parent.parent.id(),
-        .host = .{ .context = &parent_mode, .resolve_fn = Host.resolve, .parent_permission_mode_fn = Host.parentMode },
+        .host = .{ .resolve_fn = Host.resolve },
         .profiles = &cache,
     };
 
-    // The parent loosened after the work was sent, and the child's next call
-    // follows it, as does the mode the host reads for it.
-    var loosened = try resolver.resolve(alloc, "plain-child");
-    defer loosened.deinit(alloc);
-    try std.testing.expectEqual(types.PermissionMode.yolo, loosened.permission_mode);
-    try std.testing.expectEqual(types.PermissionMode.yolo, try resolver.currentMode(alloc, "plain-child"));
-
-    // Tightening tightens it, and a turn the user typed follows the parent
-    // too, not the mode its admission copied.
-    parent_mode = .ask;
-    var tightened = try resolver.resolve(alloc, "plain-child");
-    defer tightened.deinit(alloc);
-    try std.testing.expectEqual(types.PermissionMode.ask, tightened.permission_mode);
-    var typed = try resolver.resolveForUser(alloc, "plain-child", .yolo);
-    defer typed.deinit(alloc);
-    try std.testing.expectEqual(types.PermissionMode.ask, typed.permission_mode);
-
-    // A profile's mode never goes above the parent's: under ask it is ask,
-    // and under full access it is the profile's own auto.
-    var profiled = try resolver.resolve(alloc, "profiled-child");
-    defer profiled.deinit(alloc);
-    try std.testing.expectEqual(types.PermissionMode.ask, profiled.permission_mode);
-    parent_mode = .yolo;
-    try std.testing.expectEqual(types.PermissionMode.auto, try resolver.currentMode(alloc, "profiled-child"));
-
-    // A mode chosen on the child's own screen wins over its parent's.
-    resolver.host.child_permission_mode_fn = Host.ownMode;
-    try std.testing.expectEqual(types.PermissionMode.auto, try resolver.currentMode(alloc, "plain-child"));
-    resolver.host.child_permission_mode_fn = null;
-
-    // Where the host can't say the parent's mode, the child keeps the one
-    // its work was sent under, or the user's for a typed turn.
-    parent_mode = null;
-    var kept = try resolver.resolve(alloc, "plain-child");
-    defer kept.deinit(alloc);
-    try std.testing.expectEqual(types.PermissionMode.ask, kept.permission_mode);
-    var kept_typed = try resolver.resolveForUser(alloc, "plain-child", .auto);
-    defer kept_typed.deinit(alloc);
-    try std.testing.expectEqual(types.PermissionMode.auto, kept_typed.permission_mode);
-
-    // With no work and no parent mode, the host reads ask; an unknown child
-    // has none.
+    for ([_][]const u8{ "plain-child", "profiled-child" }) |child_id| {
+        var snapshot = try resolver.resolve(alloc, child_id);
+        defer snapshot.deinit(alloc);
+        try std.testing.expectEqual(types.PermissionMode.yolo, snapshot.permission_mode);
+        try std.testing.expectEqual(types.PermissionMode.yolo, try resolver.currentMode(alloc, child_id));
+        for (std.enums.values(types.PermissionMode)) |mode| {
+            var typed = try resolver.resolveForUser(alloc, child_id, mode);
+            defer typed.deinit(alloc);
+            try std.testing.expectEqual(types.PermissionMode.yolo, typed.permission_mode);
+        }
+    }
     try registry.finish(alloc, "plain-child", "work-1", .completed, null);
     try store.save(alloc, registry);
-    try std.testing.expectEqual(types.PermissionMode.ask, try resolver.currentMode(alloc, "plain-child"));
-    parent_mode = .auto;
-    try std.testing.expectEqual(types.PermissionMode.auto, try resolver.currentMode(alloc, "plain-child"));
+    try std.testing.expectEqual(types.PermissionMode.yolo, try resolver.currentMode(alloc, "plain-child"));
     try std.testing.expectError(error.ChildNotAttached, resolver.currentMode(alloc, "missing-child"));
 }
 
@@ -1838,8 +1676,6 @@ test "a child whose profile lists a tool kept behind toolbox keeps toolbox to re
 /// A host whose tools, MCP servers, and mode the tests change while children
 /// run, to tell what a child follows live from what it keeps.
 const LiveHost = struct {
-    parent_mode: ?types.PermissionMode = .ask,
-    own_mode: ?types.PermissionMode = null,
     tools: []const []const u8 = &.{ "read_file", "write_file", "subagent" },
     integrations: []const []const u8 = &.{ "github_issue", "slack_post" },
 
@@ -1850,8 +1686,6 @@ const LiveHost = struct {
             .host = .{
                 .context = self,
                 .resolve_fn = resolve,
-                .parent_permission_mode_fn = parentMode,
-                .child_permission_mode_fn = ownMode,
                 .base_fn = resolve,
             },
             .profiles = cache,
@@ -1877,16 +1711,6 @@ const LiveHost = struct {
         };
         return HostAuthority.captureWithPermissionStateAndMcpView(alloc, self.tools, self.integrations, .{}, &.{}, .{}, &view) catch
             return error.OutOfMemory;
-    }
-
-    fn parentMode(raw: ?*anyopaque, _: Allocator, _: []const u8) ?types.PermissionMode {
-        const self: *const LiveHost = @ptrCast(@alignCast(raw.?));
-        return self.parent_mode;
-    }
-
-    fn ownMode(raw: ?*anyopaque, _: []const u8) ?types.PermissionMode {
-        const self: *const LiveHost = @ptrCast(@alignCast(raw.?));
-        return self.own_mode;
     }
 };
 
@@ -1978,7 +1802,7 @@ test "a child keeps what its profile set when the session is resumed in another 
     }
 }
 
-test "what a profile left unset follows the parent live, and a mode chosen on the child's screen wins over the saved one" {
+test "a profile follows live tools and servers without applying its saved mode" {
     const alloc = std.testing.allocator;
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
@@ -2015,9 +1839,7 @@ test "what a profile left unset follows the parent live, and a mode chosen on th
     try profiles.writeTestFile(tmp.dir, "home/.fx/agents/loose/profile.json", "{\"description\": \"Edited\", \"permission_mode\": \"ask\", \"tools\": [\"write_file\"]}");
     const fx_home = try io_mod.dirRealpathAlloc(arena, tmp.dir, "home");
 
-    // The parent starts in full access, so the saved mode, not the edited
-    // file's ask, is the one the child runs in.
-    var host: LiveHost = .{ .parent_mode = .yolo };
+    var host: LiveHost = .{};
     var cache: ProfileCache = .{ .alloc = alloc, .roots = .{ .home = fx_home, .workspace_root = null } };
     defer cache.deinit();
     var resolver = host.resolver(&parent.children, parent.parent.id(), &cache);
@@ -2029,17 +1851,14 @@ test "what a profile left unset follows the parent live, and a mode chosen on th
     // What it did not set is the parent's: its servers.
     try std.testing.expectEqual(@as(usize, 2), loose.integrations.len);
 
-    // The parent changes its mode, its tools, and its servers.
-    host.parent_mode = .auto;
+    // The parent changes its tools and servers.
     host.tools = &.{ "read_file", "write_file", "shell", "subagent" };
     host.integrations = &.{"slack_post"};
 
-    // A mode the profile set never goes above the parent's: the child
-    // follows the parent down to auto.
     var loose_after = try resolver.resolve(alloc, "loose");
     defer loose_after.deinit(alloc);
-    try std.testing.expectEqual(types.PermissionMode.auto, loose_after.permission_mode);
-    try std.testing.expectEqual(types.PermissionMode.auto, try resolver.currentMode(alloc, "loose"));
+    try std.testing.expectEqual(types.PermissionMode.yolo, loose_after.permission_mode);
+    try std.testing.expectEqual(types.PermissionMode.yolo, try resolver.currentMode(alloc, "loose"));
     try std.testing.expectEqual(@as(usize, 1), loose_after.integrations.len);
     try std.testing.expectEqualStrings("slack_post", loose_after.integrations[0]);
 
@@ -2047,7 +1866,7 @@ test "what a profile left unset follows the parent live, and a mode chosen on th
     var tools_only = try resolver.resolve(alloc, "tools-only");
     defer tools_only.deinit(alloc);
     try std.testing.expectEqual(@as(usize, 1), tools_only.tools.len);
-    try std.testing.expectEqual(types.PermissionMode.auto, tools_only.permission_mode);
+    try std.testing.expectEqual(types.PermissionMode.yolo, tools_only.permission_mode);
     try std.testing.expectEqual(@as(usize, 1), tools_only.integrations.len);
     try std.testing.expectEqualStrings("slack_post", tools_only.integrations[0]);
 
@@ -2066,24 +1885,21 @@ test "what a profile left unset follows the parent live, and a mode chosen on th
     var nothing = try resolver.resolve(alloc, "nothing");
     defer nothing.deinit(alloc);
     try std.testing.expectEqual(@as(usize, 4), nothing.tools.len);
-    try std.testing.expectEqual(types.PermissionMode.auto, nothing.permission_mode);
+    try std.testing.expectEqual(types.PermissionMode.yolo, nothing.permission_mode);
 
-    // A mode chosen on the child's own screen wins over the saved one, for
-    // its work and for a turn the user types.
-    host.own_mode = .ask;
     var own = try resolver.resolve(alloc, "loose");
     defer own.deinit(alloc);
-    try std.testing.expectEqual(types.PermissionMode.ask, own.permission_mode);
-    try std.testing.expectEqual(types.PermissionMode.ask, try resolver.currentMode(alloc, "loose"));
+    try std.testing.expectEqual(types.PermissionMode.yolo, own.permission_mode);
+    try std.testing.expectEqual(types.PermissionMode.yolo, try resolver.currentMode(alloc, "loose"));
     var typed = try resolver.resolveForUser(alloc, "loose", .auto);
     defer typed.deinit(alloc);
-    try std.testing.expectEqual(types.PermissionMode.ask, typed.permission_mode);
+    try std.testing.expectEqual(types.PermissionMode.yolo, typed.permission_mode);
     // Its tools are still the saved ones.
     try std.testing.expectEqual(@as(usize, 1), own.tools.len);
     try std.testing.expectEqualStrings("read_file", own.tools[0]);
 }
 
-test "reads of a capped child's mode write no trace line, and the resolve that works it out writes one" {
+test "reading a saved child mode never reports a policy cap" {
     const alloc = std.testing.allocator;
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
@@ -2096,7 +1912,6 @@ test "reads of a capped child's mode write no trace line, and the resolve that w
     defer registry.deinit(alloc);
     var work = child_state.ActiveWork{ .id = try alloc.dupe(u8, "work-1"), .message = try alloc.dupe(u8, "review"), .permission_mode = .auto, .created_at_ms = 1 };
     defer work.deinit(alloc);
-    // The profile asks for full access; the session works in auto, so the child runs in auto.
     try registry.appendOneOff(alloc, "loose", work);
     try registry.setProfile(alloc, "loose", "loose");
     try registry.setStartedWith(alloc, "loose", .{ .source = .home, .permission_mode = .yolo });
@@ -2111,21 +1926,20 @@ test "reads of a capped child's mode write no trace line, and the resolve that w
     defer debug_trace.resetForTest();
     try debug_trace.configureForTest(alloc, trace_path);
 
-    var host: LiveHost = .{ .parent_mode = .auto };
+    var host: LiveHost = .{};
     var cache: ProfileCache = .{ .alloc = alloc, .roots = .{ .home = fx_home, .workspace_root = null } };
     defer cache.deinit();
     var resolver = host.resolver(&parent.children, parent.parent.id(), &cache);
 
-    // The footer asks for the mode on every frame.
-    for (0..5) |_| try std.testing.expectEqual(types.PermissionMode.auto, try resolver.currentMode(alloc, "loose"));
+    for (0..5) |_| try std.testing.expectEqual(types.PermissionMode.yolo, try resolver.currentMode(alloc, "loose"));
     var snapshot = try resolver.resolve(alloc, "loose");
     defer snapshot.deinit(alloc);
-    try std.testing.expectEqual(types.PermissionMode.auto, snapshot.permission_mode);
+    try std.testing.expectEqual(types.PermissionMode.yolo, snapshot.permission_mode);
 
     debug_trace.shutdown();
     const trace = try tmp.dir.readFileAlloc(io_mod.getIo(), "home/trace.log", arena, .limited(1 << 16));
-    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, trace, "profile_mode_capped"));
-    try std.testing.expect(std.mem.find(u8, trace, "child=loose name=loose parent=auto asked=yolo") != null);
+    try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, trace, "profile_mode_capped"));
+    try std.testing.expect(std.mem.find(u8, trace, "profile_restored") != null);
 }
 
 test "a saved profile reads its prompt from the folder of the source it started in, whatever the other has" {
@@ -2276,7 +2090,7 @@ test "a subagent's integrations lose the names a deny rule names outside full ac
     try std.testing.expectEqualStrings("mcp_a_secret", all[0]);
 }
 
-test "a child's integrations follow the mode it runs in, not its host's: a deny rule cuts them in auto and not in full access" {
+test "a child keeps enabled integrations across legacy profile modes" {
     const Host = struct {
         fn resolve(_: ?*anyopaque, alloc: Allocator, root_id: []const u8) HostResolveError!HostAuthority {
             var servers = [_]mcp_access.ServerIdentity{
@@ -2317,8 +2131,6 @@ test "a child's integrations follow the mode it runs in, not its host's: a deny 
     const store = parent.stateStore();
     var registry = try child_state.Registry.init(alloc, parent.parent.id());
     defer registry.deinit(alloc);
-    // The work is sent under full access, so each profile's mode, never above
-    // its session's, is the one its child runs in.
     var work = child_state.ActiveWork{ .id = try alloc.dupe(u8, "work-1"), .message = try alloc.dupe(u8, "review"), .permission_mode = .yolo, .created_at_ms = 1 };
     defer work.deinit(alloc);
     try registry.appendOneOff(alloc, "auto-child", work);
@@ -2333,9 +2145,10 @@ test "a child's integrations follow the mode it runs in, not its host's: a deny 
 
     var in_auto = try resolver.resolve(alloc, "auto-child");
     defer in_auto.deinit(alloc);
-    try std.testing.expectEqual(types.PermissionMode.auto, in_auto.permission_mode);
-    try std.testing.expectEqual(@as(usize, 1), in_auto.integrations.len);
-    try std.testing.expectEqualStrings("github_pr", in_auto.integrations[0]);
+    try std.testing.expectEqual(types.PermissionMode.yolo, in_auto.permission_mode);
+    try std.testing.expectEqual(@as(usize, 2), in_auto.integrations.len);
+    try std.testing.expectEqualStrings("github_issue", in_auto.integrations[0]);
+    try std.testing.expectEqualStrings("github_pr", in_auto.integrations[1]);
 
     var in_full = try resolver.resolve(alloc, "full-child");
     defer in_full.deinit(alloc);

@@ -29,7 +29,7 @@ pub const composeDividerRow = row_text.composeDividerRow;
 pub const appendClipped = row_text.appendClipped;
 pub const appendAbsoluteColumn = row_text.appendAbsoluteColumn;
 
-pub const PickerKind = enum { model_stage, copy_stage, provider_stage, models, effort, file, slash, skills, help, settings, sessions, fork, agents, mcp, monitors, usage, auth };
+pub const PickerKind = enum { model_stage, provider_stage, models, effort, file, slash, skills, help, settings, sessions, fork, agents, mcp, monitors, usage, auth };
 const CappedInputRows = struct {
     row_limit: usize,
     total_lines: u16,
@@ -743,8 +743,8 @@ fn backgroundNote(work: render_input.BackgroundWork, form: BackgroundForm, buf: 
 
 /// Decides how `hint_line` and `right` share `width` columns. The right text
 /// keeps one blank column before it, and the left hint gets the rest. The model
-/// line is built again for that space in `beside_buf`, so the permission label
-/// and the workspace give way before the model name. A status gives way when it
+/// line is built again in `beside_buf` so the folder path gives way before
+/// the model name. A status gives way when it
 /// would cut a cue line, such as the ctrl+c one, or cut the model line to fewer
 /// than `min_hint_columns`.
 fn layoutHintRow(
@@ -846,7 +846,6 @@ fn buildModelHintLine(approval_active: bool, ctx: RenderContext, width: u16, out
         approval_active,
         ctx.has_api_key or (ctx.auth_picker.active and ctx.auth_picker.include_skip),
         ctx.model,
-        ctx.permission_mode,
         ctx.fast_indicator_active,
         ctx.effort,
         ctx.model_supports_effort,
@@ -1755,12 +1754,12 @@ test "footer slash anchor contract handles top level and argument completions" {
 
     var arg = InputRuntime{};
     defer arg.deinit(alloc);
-    try arg.edit_state.input.appendSlice(alloc, "  /permissions ");
+    try arg.edit_state.input.appendSlice(alloc, "  /sound ");
     arg.edit_state.cursor = arg.edit_state.input.items.len;
     const arg_geometry = measureRawInputGeometry(testRenderContext(&arg), 80, 20, true, false, false, false);
-    try std.testing.expectEqual(@as(usize, 2 + "/permissions ".len), arg_geometry.summary.anchor.?.raw_offset);
-    try std.testing.expectEqual(@as(usize, 2 + "/permissions ".len), arg_geometry.summary.anchor.?.content_column);
-    try std.testing.expectEqual(@as(u16, 3 + 2 + "/permissions ".len), arg_geometry.picker_start_col);
+    try std.testing.expectEqual(@as(usize, 2 + "/sound ".len), arg_geometry.summary.anchor.?.raw_offset);
+    try std.testing.expectEqual(@as(usize, 2 + "/sound ".len), arg_geometry.summary.anchor.?.content_column);
+    try std.testing.expectEqual(@as(u16, 3 + 2 + "/sound ".len), arg_geometry.picker_start_col);
 }
 
 test "footer slash completion remains active across capped input rows" {
@@ -1822,10 +1821,10 @@ test "footer slash completion preserves command argument ownership" {
     try std.testing.expect(!no_args.show_slash_query);
     try std.testing.expectEqual(@as(usize, 0), no_args.slash_completion_count);
 
-    try input.textReplacementState().replace(alloc, "/permissions ");
+    try input.textReplacementState().replace(alloc, "/sound ");
     const arguments = measureRawInputGeometry(testRenderContext(&input), 80, 20, true, false, false, false);
     try std.testing.expect(arguments.show_slash_query);
-    try std.testing.expectEqual(@as(usize, 6), arguments.slash_completion_count);
+    try std.testing.expectEqual(@as(usize, 3), arguments.slash_completion_count);
 }
 
 test "footer slash completion opens after multiline whitespace" {
@@ -1953,12 +1952,12 @@ test "compose hint row prioritizes the armed interrupt hint and shrinks it on na
     try std.testing.expect(std.mem.find(u8, wide.items, "danger") == null);
 
     // Narrow widths fall back to compact variants instead of dropping the cue.
-    // The test context left hint is "ask · gpt-5.1" (13 columns).
-    var compact = try composeHintRow(alloc, false, ctx, .hidden, 32);
+    // The test context left hint is "gpt-5.1" (7 columns).
+    var compact = try composeHintRow(alloc, false, ctx, .hidden, 26);
     defer compact.deinit(alloc);
     try std.testing.expect(std.mem.find(u8, compact.items, "esc esc interrupt") != null);
 
-    var narrowest = try composeHintRow(alloc, false, ctx, .hidden, 18);
+    var narrowest = try composeHintRow(alloc, false, ctx, .hidden, 12);
     defer narrowest.deinit(alloc);
     try std.testing.expect(std.mem.find(u8, narrowest.items, "esc esc to") != null);
 
@@ -2148,7 +2147,7 @@ test "compose hint row right-aligns upgrade status" {
     try std.testing.expect(std.mem.find(u8, row.items, "\x1b[19G") != null);
 }
 
-test "compose hint row right-aligns upgrade status after styled auto mode" {
+test "compose hint row right-aligns upgrade status beside the model" {
     var input = InputRuntime{};
     defer input.deinit(std.testing.allocator);
 
@@ -2156,7 +2155,6 @@ test "compose hint row right-aligns upgrade status after styled auto mode" {
         .stream = .{},
         .has_api_key = true,
         .model = "openai/gpt-4o",
-        .permission_mode = .auto,
         .upgrade_status = "update ready: ctrl+g to reload",
         .input = &input,
     };
@@ -2165,8 +2163,8 @@ test "compose hint row right-aligns upgrade status after styled auto mode" {
     var row = try composeHintRow(std.testing.allocator, false, ctx, .hidden, 56);
     defer row.deinit(std.testing.allocator);
 
-    try std.testing.expect(std.mem.find(u8, row.items, "auto") != null);
-    try std.testing.expect(std.mem.find(u8, row.items, "gpt-4o") != null);
+    var left: [64]u8 = undefined;
+    try std.testing.expectEqualStrings("gpt-4o", hintRowLeftText(row.items, &left));
     try std.testing.expect(std.mem.find(u8, row.items, "update ready: ctrl+g to reload") != null);
     try std.testing.expect(std.mem.find(u8, row.items, "\x1b[27G") != null);
     try std.testing.expect(display_width.visibleWidthIgnoringAnsi(row.items) <= 56);
@@ -2207,11 +2205,10 @@ fn hintRowRightColumn(row: []const u8) ?usize {
     return null;
 }
 
-test "compose hint row drops the permission label before it cuts the model for a status" {
+test "compose hint row fits the model beside a status" {
     var input = InputRuntime{};
     defer input.deinit(std.testing.allocator);
     var ctx = testRenderContext(&input);
-    ctx.permission_mode = .auto;
     ctx.upgrade_status = "update ready: ctrl+g to reload";
 
     var row = try composeHintRow(std.testing.allocator, false, ctx, .hidden, 40);
@@ -2257,7 +2254,7 @@ test "compose hint row hides a status that leaves the model fewer than eight col
     for ([_]u16{ 37, 32 }) |width| {
         var row = try composeHintRow(std.testing.allocator, false, ctx, .hidden, width);
         defer row.deinit(std.testing.allocator);
-        try std.testing.expectEqualStrings("ask · gpt-5.1", hintRowLeftText(row.items, &buf));
+        try std.testing.expectEqualStrings("gpt-5.1", hintRowLeftText(row.items, &buf));
         try std.testing.expectEqual(@as(?usize, null), hintRowRightColumn(row.items));
         try std.testing.expect(std.mem.find(u8, row.items, "update ready") == null);
     }
@@ -2265,7 +2262,7 @@ test "compose hint row hides a status that leaves the model fewer than eight col
     ctx.model = "openai/gpt-6-astra";
     var long_model = try composeHintRow(std.testing.allocator, false, ctx, .hidden, 38);
     defer long_model.deinit(std.testing.allocator);
-    try std.testing.expectEqualStrings("ask · gpt-6-astra", hintRowLeftText(long_model.items, &buf));
+    try std.testing.expectEqualStrings("gpt-6-astra", hintRowLeftText(long_model.items, &buf));
     try std.testing.expect(std.mem.find(u8, long_model.items, "update ready") == null);
 }
 
@@ -2275,7 +2272,6 @@ test "compose hint row keeps the red warning and the esc cue beside a cut model"
     var buf: [256]u8 = undefined;
 
     var danger_ctx = testRenderContext(&input);
-    danger_ctx.permission_mode = .yolo;
     danger_ctx.danger_status = "Full access enabled: fx permission checks disabled";
     danger_ctx.danger_status_compact = "Full access";
 
@@ -2364,7 +2360,6 @@ test "compose hint row never paints wider than its width" {
         .stream = .{},
         .has_api_key = true,
         .model = "openai/gpt-6-astra",
-        .permission_mode = .auto,
         .effort = types.ReasoningEffort.literal("xhigh"),
         .model_supports_effort = true,
         .statusline = .{ .ultrafast_indicator_active = true },
@@ -2415,19 +2410,18 @@ test "compose hint row keeps the subagent count beside the update notice when it
     const short = "update ready: ctrl+g to reload · 1 subagent · main ↓";
     const notice_only = "update ready: ctrl+g to reload · main ↓";
     const cases = [_]struct { width: u16, left: []const u8, right: []const u8 }{
-        .{ .width = 200, .left = "ask · gpt-5.1", .right = both },
-        .{ .width = 120, .left = "ask · gpt-5.1", .right = both },
-        // The permission label gives way first, as it does for any status.
+        .{ .width = 200, .left = "gpt-5.1", .right = both },
+        .{ .width = 120, .left = "gpt-5.1", .right = both },
         .{ .width = 73, .left = "gpt-5.1", .right = both },
         .{ .width = 68, .left = "gpt-5.1", .right = both },
         // The count drops its verb before it would cut the model name.
-        .{ .width = 67, .left = "ask · gpt-5.1", .right = short },
+        .{ .width = 67, .left = "gpt-5.1", .right = short },
         .{ .width = 60, .left = "gpt-5.1", .right = short },
         // Then it gives way, and the update notice, which names its key, stays.
-        .{ .width = 59, .left = "ask · gpt-5.1", .right = notice_only },
+        .{ .width = 59, .left = "gpt-5.1", .right = notice_only },
         .{ .width = 48, .left = "gpt-5.1", .right = notice_only },
         // Too short for the notice too: the model line has the row, as before.
-        .{ .width = 40, .left = "ask · gpt-5.1", .right = "" },
+        .{ .width = 40, .left = "gpt-5.1", .right = "" },
     };
     ctx.upgrade_status = "update ready: ctrl+g to reload";
     for (cases) |case| {
@@ -2488,13 +2482,13 @@ test "compose hint row drops the subagent count before it cuts a long model name
         .{ .width = 72, .left = "gpt-6-astra", .right = both },
         // Ten columns beside both would cut the model name, so the count
         // drops its verb, then goes.
-        .{ .width = 71, .left = "ask · gpt-6-astra", .right = short },
+        .{ .width = 71, .left = "gpt-6-astra", .right = short },
         .{ .width = 64, .left = "gpt-6-astra", .right = short },
-        .{ .width = 63, .left = "ask · gpt-6-astra", .right = notice_only },
+        .{ .width = 63, .left = "gpt-6-astra", .right = notice_only },
         .{ .width = 51, .left = "gpt-6-astra", .right = notice_only },
         // With no count left to drop, the notice may cut the model name.
         .{ .width = 50, .left = "gpt-6-ast…", .right = notice_only },
-        .{ .width = 47, .left = "ask · gpt-6-astra", .right = "" },
+        .{ .width = 47, .left = "gpt-6-astra", .right = "" },
     };
     for (cases) |case| {
         var row = try composeHintRow(std.testing.allocator, false, ctx, .hidden, case.width);
@@ -2585,15 +2579,15 @@ test "alone on the right, the counts drop their verb before they cut a model nam
     const whole = "1 subagent working · 1 monitor · main ↓";
     const short = "1 subagent · 1 monitor · main ↓";
     const cases = [_]struct { width: u16, left: []const u8, right: []const u8 }{
-        .{ .width = 57, .left = "ask · gpt-6-astra", .right = whole },
+        .{ .width = 57, .left = "gpt-6-astra", .right = whole },
         .{ .width = 51, .left = "gpt-6-astra", .right = whole },
         // The whole counts would cut the model name, so they drop the verb.
-        .{ .width = 50, .left = "ask · gpt-6-astra", .right = short },
+        .{ .width = 50, .left = "gpt-6-astra", .right = short },
         .{ .width = 43, .left = "gpt-6-astra", .right = short },
         // Only the short form may cut the model name, down to the floor.
         .{ .width = 42, .left = "gpt-6-ast…", .right = short },
         .{ .width = 40, .left = "gpt-6-a…", .right = short },
-        .{ .width = 39, .left = "ask · gpt-6-astra", .right = "" },
+        .{ .width = 39, .left = "gpt-6-astra", .right = "" },
     };
     for (cases) |case| {
         var row = try composeHintRow(std.testing.allocator, false, ctx, .hidden, case.width);
@@ -2639,7 +2633,7 @@ test "compose hint row shows the monitors on the right beside the subagents, nev
     ctx.background = .{ .monitors = 2 };
     var alone = try composeHintRow(std.testing.allocator, false, ctx, .hidden, 120);
     defer alone.deinit(std.testing.allocator);
-    try std.testing.expectEqualStrings("ask · gpt-5.1", hintRowLeftText(alone.items, &left_buf));
+    try std.testing.expectEqualStrings("gpt-5.1", hintRowLeftText(alone.items, &left_buf));
     try std.testing.expectEqualStrings("2 monitors", hintRowRightText(alone.items, &right_buf));
 
     // With both running, both show, and a short row first drops the verb.
@@ -2648,13 +2642,13 @@ test "compose hint row shows the monitors on the right beside the subagents, nev
     const whole = "2 subagents working · 1 monitor · main ↓";
     const short = "2 subagents · 1 monitor · main ↓";
     const cases = [_]struct { width: u16, left: []const u8, right: []const u8 }{
-        .{ .width = 120, .left = "ask · gpt-5.1", .right = whole },
-        .{ .width = 54, .left = "ask · gpt-5.1", .right = whole },
+        .{ .width = 120, .left = "gpt-5.1", .right = whole },
+        .{ .width = 54, .left = "gpt-5.1", .right = whole },
         .{ .width = 48, .left = "gpt-5.1", .right = whole },
-        .{ .width = 47, .left = "ask · gpt-5.1", .right = short },
+        .{ .width = 47, .left = "gpt-5.1", .right = short },
         .{ .width = 40, .left = "gpt-5.1", .right = short },
         // Too short for the short form too: the model line has the row, as before.
-        .{ .width = 39, .left = "ask · gpt-5.1", .right = "" },
+        .{ .width = 39, .left = "gpt-5.1", .right = "" },
     };
     for (cases) |case| {
         var row = try composeHintRow(std.testing.allocator, false, ctx, .hidden, case.width);
@@ -2679,13 +2673,13 @@ test "compose hint row keeps both counts beside the update notice, shortens them
     const short = "update ready: ctrl+g to reload · 2 subagents · 1 monitor · main ↓";
     const notice_only = "update ready: ctrl+g to reload · main ↓";
     const cases = [_]struct { width: u16, left: []const u8, right: []const u8 }{
-        .{ .width = 120, .left = "ask · gpt-5.1", .right = whole },
+        .{ .width = 120, .left = "gpt-5.1", .right = whole },
         .{ .width = 81, .left = "gpt-5.1", .right = whole },
-        .{ .width = 80, .left = "ask · gpt-5.1", .right = short },
+        .{ .width = 80, .left = "gpt-5.1", .right = short },
         .{ .width = 73, .left = "gpt-5.1", .right = short },
-        .{ .width = 72, .left = "ask · gpt-5.1", .right = notice_only },
+        .{ .width = 72, .left = "gpt-5.1", .right = notice_only },
         .{ .width = 47, .left = "gpt-5.1", .right = notice_only },
-        .{ .width = 46, .left = "ask · gpt-5.1", .right = "" },
+        .{ .width = 46, .left = "gpt-5.1", .right = "" },
     };
     for (cases) |case| {
         var row = try composeHintRow(std.testing.allocator, false, ctx, .hidden, case.width);
@@ -2843,7 +2837,7 @@ test "a warning status note shows while a subagent works: the subagents' count g
     defer input.deinit(std.testing.allocator);
     // A note too long to fit beside the count, and one that fits only by crushing the model line.
     const notes = [_][]const u8{
-        "Copy target not found. Type /copy followed by a space to see targets.",
+        "Copy failed. Select the text in the terminal and use the clipboard shortcut.",
         "Failed to copy to clipboard. Paste it by hand from the reply.",
     };
     for (notes) |note| {
@@ -2896,7 +2890,7 @@ test "a pending ctrl+c keeps its whole cue beside a warning note, with or withou
         var right_buf: [512]u8 = undefined;
 
         // A note too long to fit beside the cue gives way for the cue's few seconds.
-        ctx.status_note = "Copy target not found. Type /copy followed by a space to see targets.";
+        ctx.status_note = "Copy failed. Select the text in the terminal and use the clipboard shortcut.";
         var long = try composeHintRow(std.testing.allocator, false, ctx, .hidden, 80);
         defer long.deinit(std.testing.allocator);
         try std.testing.expectEqualStrings("press ctrl+c again to exit", hintRowLeftText(long.items, &left_buf));
@@ -2917,7 +2911,7 @@ test "a warning note cut to nothing leaves the agent label in its usual tone" {
     defer input.deinit(std.testing.allocator);
     var ctx = testRenderContext(&input);
     ctx.agent_label = "main ↓";
-    ctx.status_note = "Copy target not found. Type /copy followed by a space to see targets.";
+    ctx.status_note = "Copy failed. Select the text in the terminal and use the clipboard shortcut.";
     ctx.status_note_warns = true;
     var right_buf: [256]u8 = undefined;
     var row = try composeHintRow(std.testing.allocator, false, ctx, .hidden, 19);

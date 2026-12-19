@@ -66,7 +66,7 @@ pub const Host = struct {
 pub const Gate = enum {
     /// It starts.
     run,
-    /// It waits for trust, such as after its folder lost its trust: it does not start and has no say.
+    /// A disabled or unapproved hook does not start or affect the event.
     waits,
     /// The person approved its hook file, and the file's hooks differ now: it does not start, and on an event
     /// that can deny, the run denies, since the guard the person approved is not what would run.

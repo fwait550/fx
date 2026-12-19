@@ -1091,7 +1091,7 @@ pub fn Runtime(comptime App: type) type {
             // Its sender may only have paused: what it still sends is dropped.
             app.input_runtime.late_paste.begin(owner, now);
             // A menu that borrows the composer for its search acts on Enter,
-            // as `/settings` sets the permission mode: the paste's rest holds
+            // as `/settings` sets the sound level. The paste's rest holds
             // every key until its end marker, as a decision's does.
             const holds_to_end = owner == .composer and paste_rt.composerBorrowedAsQuery(app);
             if (holds_to_end) app.input_runtime.late_paste.holdToEndMarker();
@@ -2257,7 +2257,7 @@ pub fn Runtime(comptime App: type) type {
                     if (resolved == .cycle_effort and composerPickerSurfaceVisible(app, agent) and
                         try tabOpenSurface(app, agent, -1)) return .done;
                     if (!composerOwnsKeyboard(app, agent) or completion_rt.hasFileQuery(app) or
-                        completion_rt.hasCopyQuery(app) or provider_picker_rt.hasQuery(app))
+                        provider_picker_rt.hasQuery(app))
                     {
                         debug_trace.logf("input", "{s} ignored reason=surface_owns_input", .{key});
                         return .done;
@@ -2494,7 +2494,7 @@ pub fn Runtime(comptime App: type) type {
                     return true;
                 }
                 switch (byte) {
-                    '\r' => try submitCompactCommandMenuSelection(app, menu, max_input_len),
+                    '\r' => try submitCompactCommandMenuSelection(app, menu),
                     10 => {
                         _ = moveCompactCommandMenu(app, menu, 1);
                         app.shell.render_requests.request(.footer);
@@ -2684,8 +2684,6 @@ pub fn Runtime(comptime App: type) type {
                         try completion_rt.openCurrentModelPicker(app);
                     } else if (picker_state.isBareEffortCommandAtCursor(&app.input_runtime.edit_state)) {
                         try completion_rt.openCurrentEffortPicker(app);
-                    } else if (completion_rt.hasCopyQuery(app)) {
-                        _ = try completion_rt.autocompleteCopyPickerSelection(app, agent);
                     } else if (completion_rt.hasFileQuery(app)) {
                         if ((try completion_rt.autocompleteFilePickerSelection(app, agent, max_input_len)) == .limit_exceeded) {
                             try input_limit_feedback.report(App, app, .composer, 1);
@@ -2797,23 +2795,6 @@ pub fn Runtime(comptime App: type) type {
                     if (try submitSlashPickerSelection(app, agent)) return;
                     if (comptime runtime_profile.allows(App, .durable_sessions)) {
                         if (try submitForkMenuSelection(app, agent, null, max_input_len)) return;
-                    }
-                    if (app.input_runtime.picker.rawCopyPickerQuery(&app.input_runtime.edit_state)) |query| {
-                        const picker = &app.input_runtime.picker;
-                        const picker_open = completion_rt.hasCopyQuery(app);
-                        // A typed name, or a row moved to in the open picker, names a target of
-                        // the picker's replies. A bare /copy after a dismissed picker names none,
-                        // and neither do spaces after it, as the router trims them.
-                        const names_target = std.mem.trim(u8, query.query, " \t").len > 0 or (picker_open and picker.draft.copy_completion_moved);
-                        if (names_target and completion_rt.copyPickerStale(app, agent)) {
-                            debug_trace.logf("input", "copy submit refused reason=replies_changed", .{});
-                            picker.revealStaleCopyPicker(&app.input_runtime.edit_state);
-                            app.shell.render_requests.request(.footer);
-                            return;
-                        }
-                        if (picker_open and names_target) {
-                            _ = try completion_rt.autocompleteCopyPickerSelection(app, agent);
-                        }
                     }
                     if (try completion_rt.submitFilePickerOnEnter(app, agent, max_input_len)) |result| {
                         if (result == .limit_exceeded) {
@@ -4351,10 +4332,10 @@ pub fn Runtime(comptime App: type) type {
         fn submitCompactCommandMenuSelection(
             app: *App,
             menu: CompactCommandMenuKind,
-            max_input_len: usize,
         ) !void {
             if (menu == .workspace) {
-                try prepareWorkspaceMenuCommand(app, max_input_len);
+                app.input_runtime.workspace_menu.close();
+                app.shell.render_requests.request(.footer);
                 return;
             }
             // The panel only shows; Enter closes it as Esc does.
@@ -4371,37 +4352,6 @@ pub fn Runtime(comptime App: type) type {
             if (comptime @hasDecl(App, "notificationPreferences")) {
                 try app_commands.applySettingsCatalogMenuChange(app, change);
             }
-            app.shell.render_requests.request(.footer);
-        }
-
-        fn prepareWorkspaceMenuCommand(app: *App, max_input_len: usize) !void {
-            if (comptime !@hasDecl(App, "workspaceAccess")) return;
-            const entries = app.workspaceAccess().entries;
-            const action = app.input_runtime.workspace_menu.selectedAction(entries) orelse return;
-
-            var command: std.Io.Writer.Allocating = .init(app.alloc);
-            defer command.deinit();
-            switch (action) {
-                .add => try command.writer.writeAll("/workspace add "),
-                .remove => |index| {
-                    if (index >= entries.len) return;
-                    try command.writer.print("/workspace remove {s}", .{entries[index].path});
-                },
-                .clear => try command.writer.writeAll("/workspace clear"),
-            }
-            const text = command.written();
-            if (text.len > max_input_len) return;
-            var prepared_input = try app.input_runtime.textReplacementState().prepare(
-                app.alloc,
-                text,
-            );
-            defer prepared_input.deinit(app.alloc);
-
-            app.input_runtime.workspace_menu.close();
-            app.input_runtime.inputResetState().clearCurrent(app.alloc);
-            paste_blocks.clearBlocks(app.alloc, &app.input_runtime.entities.pasted_blocks);
-            app.input_runtime.textReplacementState().commit(app.alloc, &prepared_input);
-            app.input_runtime.picker.dismissInlinePicker(&app.input_runtime.edit_state, .slash);
             app.shell.render_requests.request(.footer);
         }
 
@@ -4676,7 +4626,6 @@ pub fn Runtime(comptime App: type) type {
         }
 
         fn nonSlashPickerOwnsEnter(app: *App, agent: *AppAgent) bool {
-            if (completion_rt.hasCopyQuery(app)) return true;
             if (completion_rt.filePickerOwnsSurface(app, agent)) return true;
             // Bare `/model` and `/model …` own Enter over slash/skill bind. Mid-turn
             // commit is gated separately when the model list stays hidden.
@@ -5686,11 +5635,11 @@ const FakeApprovalShell = struct {
 const routing_test_slash_specs = [_]command_specs.SlashSpec{
     .{ .kind = .help, .command = "/help", .help_entry = "/help", .completion_description = "show available slash commands", .presentation_category = .general },
     .{ .kind = .clear_screen, .command = "/clear", .help_entry = "/clear", .completion_description = "clear the terminal transcript", .presentation_category = .general },
-    .{ .kind = .image, .command = "/image", .aliases = &.{"/img"}, .help_entry = "/image <path> (/img)", .completion_description = "attach an image by path", .presentation_category = .media, .has_args = true, .accepts_payload = true },
-    .{ .kind = .images, .command = "/images", .help_entry = "/images [clear]", .completion_description = "manage pending image attachments", .presentation_category = .media, .has_args = true, .accepts_payload = true },
+    .{ .kind = .status, .command = "/status", .help_entry = "/status", .completion_description = "show status", .presentation_category = .general },
+    .{ .kind = .usage, .command = "/usage", .help_entry = "/usage", .completion_description = "show spend", .presentation_category = .account },
     .{ .kind = .model, .command = "/model", .help_entry = "/model <id-or-query>", .completion_description = "choose a model", .presentation_category = .model, .has_args = true, .accepts_payload = true, .requires_prompt_credential = true },
     .{ .kind = .skills, .command = "/skills", .help_entry = "/skills", .completion_description = "browse and manage skills", .presentation_category = .extensions, .has_args = true, .accepts_payload = true },
-    .{ .kind = .workspace, .command = "/workspace", .help_entry = "/workspace [list|add PATH|remove PATH|clear]", .completion_description = "manage additional workspace directories", .presentation_category = .workspace, .has_args = true, .accepts_payload = true },
+    .{ .kind = .reload, .command = "/reload", .help_entry = "/reload [shell]", .completion_description = "reload settings or shell startup files", .presentation_category = .session, .has_args = true, .accepts_payload = true },
 };
 const routing_test_slash_registry = command_specs.SlashRegistry.fromSpecs(routing_test_slash_specs[0..]);
 
@@ -5723,7 +5672,14 @@ const FakeApprovalCancelApp = struct {
     notice_tone: types.NoticeTone = .information,
 
     pub fn slashRegistry(_: *const FakeApprovalCancelApp) command_specs.SlashRegistry {
-        return routing_test_slash_registry;
+        var registry = routing_test_slash_registry;
+        registry.argument_groups[0] = &.{
+            .{ .full = "/theme one", .description = "" },   .{ .full = "/theme two", .description = "" },
+            .{ .full = "/theme three", .description = "" }, .{ .full = "/theme four", .description = "" },
+            .{ .full = "/theme five", .description = "" },  .{ .full = "/theme six", .description = "" },
+            .{ .full = "/theme seven", .description = "" },
+        };
+        return registry;
     }
 
     fn deinit(self: *FakeApprovalCancelApp) void {
@@ -6782,7 +6738,7 @@ test "app_input_runtime argument completions scroll only past the rows they draw
 
     // Argument completions draw as a plain list of six rows; one that
     // overflows gives its last row to `↓ N more`, so five show items.
-    try app.input_runtime.edit_state.input.appendSlice(alloc, "/allowlist add tool ");
+    try app.input_runtime.edit_state.input.appendSlice(alloc, "/theme ");
     app.input_runtime.edit_state.cursor = app.input_runtime.edit_state.input.items.len;
     try std.testing.expect(command_specs.slashCompletionCount(app.slashRegistry(), app.input_runtime.edit_state.input.items) > 6);
 
@@ -6884,13 +6840,13 @@ test "app_input_runtime help menu inserts argument commands with a trailing spac
     const alloc = std.testing.allocator;
     var app = try RoutingFakeApp.init(alloc);
     defer app.deinit();
-    try app.input_runtime.textReplacementState().replace(alloc, "additional directories");
+    try app.input_runtime.textReplacementState().replace(alloc, "shell startup files");
     app.input_runtime.help_menu.open();
 
     try Runtime(RoutingFakeApp).handleByte(&app, '\r', RoutingFakeApp.input_byte_limit, 100);
 
     try std.testing.expect(!app.input_runtime.help_menu.active);
-    try std.testing.expectEqualStrings("/workspace ", app.input_runtime.edit_state.input.items);
+    try std.testing.expectEqualStrings("/reload ", app.input_runtime.edit_state.input.items);
     try std.testing.expect(app.last_command == null);
 }
 
@@ -6898,15 +6854,15 @@ fn checkHelpMenuArgumentCommandIsAtomic(failing: *std.testing.FailingAllocator) 
     const alloc = failing.allocator();
     var app = try RoutingFakeApp.init(alloc);
     defer app.deinit();
-    try app.input_runtime.textReplacementState().replace(alloc, "additional directories");
+    try app.input_runtime.textReplacementState().replace(alloc, "shell startup files");
     app.input_runtime.help_menu.open();
 
     Runtime(RoutingFakeApp).handleByte(&app, '\r', RoutingFakeApp.input_byte_limit, 100) catch |err| {
-        try std.testing.expectEqualStrings("additional directories", app.input_runtime.edit_state.input.items);
+        try std.testing.expectEqualStrings("shell startup files", app.input_runtime.edit_state.input.items);
         try std.testing.expect(app.input_runtime.help_menu.active);
         return err;
     };
-    try std.testing.expectEqualStrings("/workspace ", app.input_runtime.edit_state.input.items);
+    try std.testing.expectEqualStrings("/reload ", app.input_runtime.edit_state.input.items);
 }
 
 test "app_input_runtime help menu leaves the draft and the menu when an argument command cannot allocate" {
@@ -7934,22 +7890,6 @@ test "app_input_runtime Tab leaves a dismissed slash query unchanged" {
     try std.testing.expect(app.input_runtime.picker.isInlinePickerDismissed(&app.input_runtime.edit_state));
 }
 
-test "app_input_runtime workspace add handoff dismisses argument completion" {
-    const alloc = std.testing.allocator;
-    var app = try RoutingFakeApp.init(alloc);
-    defer app.deinit();
-    app.input_runtime.workspace_menu.open();
-
-    try Runtime(RoutingFakeApp).handleByte(&app, '\r', RoutingFakeApp.input_byte_limit, 100);
-
-    try std.testing.expect(!app.input_runtime.workspace_menu.active);
-    try std.testing.expectEqualStrings(
-        "/workspace add ",
-        app.input_runtime.edit_state.input.items,
-    );
-    try std.testing.expect(app.input_runtime.picker.isInlinePickerDismissed(&app.input_runtime.edit_state));
-}
-
 test "help menu whole replacement preserves the prior draft when staging fails" {
     var failing = std.testing.FailingAllocator.init(testing_allocator.no_resize, .{});
     const alloc = failing.allocator();
@@ -7957,7 +7897,7 @@ test "help menu whole replacement preserves the prior draft when staging fails" 
     defer app.deinit();
     try app.input_runtime.textReplacementState().replace(
         alloc,
-        "additional directories",
+        "shell startup files",
     );
     app.input_runtime.help_menu.open();
     failing.fail_index = failing.alloc_index;
@@ -7969,29 +7909,7 @@ test "help menu whole replacement preserves the prior draft when staging fails" 
 
     try std.testing.expect(app.input_runtime.help_menu.active);
     try std.testing.expectEqualStrings(
-        "additional directories",
-        app.input_runtime.edit_state.input.items,
-    );
-}
-
-test "workspace menu whole replacement preserves the prior draft when staging fails" {
-    var failing = std.testing.FailingAllocator.init(testing_allocator.no_resize, .{});
-    const alloc = failing.allocator();
-    var app = try RoutingFakeApp.init(alloc);
-    defer app.deinit();
-    try app.input_runtime.textReplacementState().replace(alloc, "existing draft");
-    app.input_runtime.workspace_menu.open();
-    // The command writer owns the first allocation; fail replacement staging.
-    failing.fail_index = failing.alloc_index + 1;
-
-    try std.testing.expectError(
-        error.OutOfMemory,
-        Runtime(RoutingFakeApp).handleByte(&app, '\r', RoutingFakeApp.input_byte_limit, 100),
-    );
-
-    try std.testing.expect(app.input_runtime.workspace_menu.active);
-    try std.testing.expectEqualStrings(
-        "existing draft",
+        "shell startup files",
         app.input_runtime.edit_state.input.items,
     );
 }
@@ -8822,22 +8740,14 @@ test "app_input_runtime Tab toggles session picker scope before autocomplete" {
     try std.testing.expectEqualStrings("/sk", app.input_runtime.edit_state.input.items);
 }
 
-test "app_input_runtime selecting a permission mode updates queued prompts and persists" {
+test "app_input_runtime retired permission commands cannot change queued work" {
     var app = try RoutingFakeApp.init(std.testing.allocator);
     defer app.deinit();
-    try std.testing.expectEqual(types.PermissionMode.ask, app.permission_engine.mode);
-
-    for ([_]types.PermissionMode{ .auto, .yolo, .ask }, 1..) |mode, count| {
-        app.shell.render_requests.clearReason(.footer);
-        const result = try app_permission_runtime.Runtime(RoutingFakeApp).trySelectMode(&app, app.agent(), mode, .typed);
-        try std.testing.expectEqual(app_permission_runtime.ModeChange.applied, result);
-        try std.testing.expectEqual(mode, app.permission_engine.mode);
-        try std.testing.expectEqual(mode, app.agent().worker.synced_permission_mode.?);
-        try std.testing.expectEqual(count, app.agent().worker.permission_mode_sync_count);
-        try std.testing.expectEqual(mode, app.last_preference_permission_mode.?);
-        try std.testing.expectEqual(count, app.permission_mode_preference_commit_count);
-        try std.testing.expect(app.shell.render_requests.hasReason(.footer));
-        try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
+    for ([_][]const u8{ "/permissions ask", "/permissions auto", "/permissions full-access", "/allowlist reset" }) |command| {
+        try std.testing.expect(@import("../slash_commands/command_specs.zig").removedSlashNotice(command) != null);
+        try std.testing.expectEqual(types.PermissionMode.runtime, app.permission_engine.mode);
+        try std.testing.expectEqual(@as(usize, 0), app.agent().worker.permission_mode_sync_count);
+        try std.testing.expectEqual(@as(usize, 0), app.permission_mode_preference_commit_count);
     }
 }
 
@@ -8855,7 +8765,7 @@ test "app_input_runtime Shift+Tab reverses skills source without changing permis
     try feedRoutingBytes(&app, "\x1b[Z");
 
     try std.testing.expectEqual(skill_runtime.SkillMenuSourceFilter.agents, app.skills.menu.source_filter);
-    try std.testing.expectEqual(types.PermissionMode.ask, app.permission_engine.mode);
+    try std.testing.expectEqual(types.PermissionMode.runtime, app.permission_engine.mode);
     try std.testing.expectEqual(@as(usize, 0), app.agent().worker.permission_mode_sync_count);
 }
 
@@ -8869,7 +8779,7 @@ test "app_input_runtime an open skills menu with no other source keeps Tab and S
 
     try feedRoutingBytes(&app, "\x1b[Z");
     try std.testing.expect(app.skills.menu.active);
-    try std.testing.expectEqual(types.PermissionMode.ask, app.permission_engine.mode);
+    try std.testing.expectEqual(types.PermissionMode.runtime, app.permission_engine.mode);
     try std.testing.expectEqual(@as(usize, 0), app.agent().worker.permission_mode_sync_count);
 
     try Runtime(RoutingFakeApp).handleByte(&app, '\t', RoutingFakeApp.input_byte_limit, 100);
@@ -8907,7 +8817,7 @@ test "app_input_runtime routes horizontal arrows to inline settings" {
     const alloc = std.testing.allocator;
     var app = try RoutingFakeApp.init(alloc);
     defer app.deinit();
-    try app.input_runtime.textReplacementState().replace(alloc, "permission");
+    try app.input_runtime.textReplacementState().replace(alloc, "session titles");
     app.input_runtime.settings_menu.open();
     app.input_runtime.settings_menu.category = .agent;
     const cursor_before = app.input_runtime.edit_state.cursor;
@@ -8928,7 +8838,7 @@ test "app_input_runtime Enter stays inside the inline settings list" {
     try Runtime(RoutingFakeApp).handleByte(&app, '\r', RoutingFakeApp.input_byte_limit, 100);
 
     try std.testing.expect(app.input_runtime.settings_menu.active);
-    try std.testing.expectEqual(types.PermissionMode.ask, app.permission_engine.mode);
+    try std.testing.expectEqual(types.PermissionMode.runtime, app.permission_engine.mode);
     try std.testing.expectEqual(@as(usize, 0), app.agent().worker.permission_mode_sync_count);
 }
 
@@ -14996,7 +14906,7 @@ test "app_input_runtime Shift+Tab steps from default through the model's effort 
         try std.testing.expectEqual(effort, app.last_preference_effort.?);
         try std.testing.expectEqual(press, app.preference_commit_count);
         try std.testing.expect(app.shell.render_requests.hasReason(.footer));
-        try std.testing.expectEqual(types.PermissionMode.ask, app.permission_engine.mode);
+        try std.testing.expectEqual(types.PermissionMode.runtime, app.permission_engine.mode);
         try std.testing.expectEqual(@as(usize, 0), app.agent().worker.permission_mode_sync_count);
         try std.testing.expectEqual(@as(usize, 0), app.permission_mode_preference_commit_count);
         try std.testing.expectEqual(@as(usize, 0), app.thinking_toggles);
@@ -15028,7 +14938,7 @@ test "app_input_runtime raw and reported Ctrl+T toggle thinking without changing
         try std.testing.expectEqual(count, app.thinking_toggles);
         try std.testing.expectEqual(routing_cycle_efforts[1], app.agent().effort);
         try std.testing.expectEqual(@as(usize, 0), app.preference_commit_count);
-        try std.testing.expectEqual(types.PermissionMode.ask, app.permission_engine.mode);
+        try std.testing.expectEqual(types.PermissionMode.runtime, app.permission_engine.mode);
         try std.testing.expectEqual(@as(usize, 0), app.permission_mode_preference_commit_count);
         try std.testing.expectEqualStrings("keep this draft", app.input_runtime.edit_state.input.items);
         try std.testing.expectEqual(@as(usize, 4), app.input_runtime.edit_state.cursor);
@@ -15135,7 +15045,7 @@ test "app_input_runtime effort and thinking shortcuts stay inactive while the mo
 
 test "app_input_runtime effort and thinking shortcuts stay inactive while another surface owns the keyboard" {
     const alloc = std.testing.allocator;
-    const Surface = enum { effort_query, model_query, file_query, slash_query, copy_query, provider_query, auth_picker, settings_menu, help_menu };
+    const Surface = enum { effort_query, model_query, file_query, slash_query, provider_query, auth_picker, settings_menu, help_menu };
     for (std.enums.values(Surface)) |surface| {
         var app = try RoutingFakeApp.init(alloc);
         defer app.deinit();
@@ -15147,7 +15057,6 @@ test "app_input_runtime effort and thinking shortcuts stay inactive while anothe
             .model_query => try app.input_runtime.textReplacementState().replace(alloc, "/model test"),
             .file_query => try app.input_runtime.textReplacementState().replace(alloc, "@src"),
             .slash_query => try app.input_runtime.textReplacementState().replace(alloc, "/hel"),
-            .copy_query => try app.input_runtime.textReplacementState().replace(alloc, "/copy "),
             .provider_query => try app.input_runtime.textReplacementState().replace(alloc, "/provider "),
             .auth_picker => try openRoutingAuthPicker(&app),
             .settings_menu => app.input_runtime.settings_menu.open(),
@@ -16643,15 +16552,12 @@ fn collectRoutingClipboardRead(app: *RoutingFakeApp) !void {
     while (clipboardReadStarted(&app.clipboard_read)) : (rounds += 1) {
         if (rounds == 2) return error.TestClipboardReadsNeverEnded;
         try waitClipboardReadDone(&app.clipboard_read);
+        const was_text = app.clipboard_read.text_only;
         try Runtime(RoutingFakeApp).collectClipboardImageFacts(app);
-        if (app.clipboard_read.task != null and clipboardReadDone(&app.clipboard_read)) return;
+        // A new text read can finish before this thread observes it. Only
+        // stop for a held result when it is still the same stage.
+        if (app.clipboard_read.task != null and app.clipboard_read.text_only == was_text) return;
     }
-}
-
-fn clipboardReadDone(read: *clipboard_read.Runtime) bool {
-    read.mutex.lockUncancelable(std.testing.io);
-    defer read.mutex.unlock(std.testing.io);
-    return read.phase == .done;
 }
 
 fn waitClipboardReadDone(read: *clipboard_read.Runtime) !void {
@@ -17281,7 +17187,7 @@ test "a clipboard read that writes nothing and ends while a key field is open sa
             app.clipboard_text = "sk-copied-key";
             try app.input_runtime.textReplacementState().replace(alloc, "draft ");
 
-            // `/paste` started the read before the field opened.
+            // An empty paste started the read before the field opened.
             try std.testing.expectEqual(clipboard_read.Start.started, try app.clipboard_read.start(alloc, (&app).agent(), .notice));
             try waitClipboardReadDone(&app.clipboard_read);
             entry.open(&app);
@@ -17476,7 +17382,7 @@ test "app_input_runtime ctrl+v with a clipboard image attaches it and reads no c
     try std.testing.expect(app.clipboard_read.phase == .idle);
 }
 
-test "app_input_runtime /paste with no clipboard image shows the notice and reads no clipboard text" {
+test "app_input_runtime an image-only paste with no clipboard image shows the notice and reads no clipboard text" {
     const alloc = std.testing.allocator;
     var app = try RoutingFakeApp.init(alloc);
     defer app.deinit();
@@ -24671,20 +24577,9 @@ const FakeSubmitApp = struct {
         self.last_command = try self.alloc.dupe(u8, text);
         self.command_count += 1;
         self.input_len_at_command = self.input_runtime.edit_state.input.items.len;
-        if (std.mem.eql(u8, text, "/images clear")) {
+        if (std.mem.eql(u8, text, "/clear")) {
             self.clearPendingImages(&self.main_agent);
             if (self.fail_command_after_pending_clear) return error.InjectedCommandFailure;
-        }
-        // Attach through the production handler so routing tests observe real placeholder
-        // insertion, id allocation, and snapshot capture rather than a stub.
-        const attach_prefix: ?[]const u8 = if (std.mem.startsWith(u8, text, "/image "))
-            "/image "
-        else if (std.mem.startsWith(u8, text, "/img "))
-            "/img "
-        else
-            null;
-        if (attach_prefix) |prefix| {
-            try image_commands.Commands(FakeSubmitApp).attachPath(self, text[prefix.len..]);
         }
     }
 
@@ -25848,7 +25743,7 @@ test "app_input_runtime local commands clear unrelated pending images" {
     try std.testing.expectEqual(@as(usize, 0), app.agent().pending_images.items.len);
 }
 
-test "app_input_runtime routes pending image list locally and preserves its placeholder" {
+test "app_input_runtime keeps the removed /images command local and preserves its placeholder" {
     const alloc = std.testing.allocator;
     var app = FakeSubmitApp{ .alloc = alloc, .prompt_admitted = false };
     defer app.deinit();
@@ -25898,7 +25793,7 @@ test "app_input_runtime routes image-prefixed slash command with reversed pendin
     try std.testing.expectEqual(@as(usize, 1), app.agent().pending_images.items[1].id);
 }
 
-test "app_input_runtime clears pending image placeholders after image command state clears" {
+test "app_input_runtime clears pending image placeholders after a local command clears them" {
     const alloc = std.testing.allocator;
 
     for ([_]bool{ false, true }) |fail_after_clear| {
@@ -25909,7 +25804,7 @@ test "app_input_runtime clears pending image placeholders after image command st
         };
         defer app.deinit();
         try appendOwnedPendingImage(&app, 1, "/tmp/image.png");
-        try app.input_runtime.edit_state.input.appendSlice(alloc, "[Image #1]/images clear");
+        try app.input_runtime.edit_state.input.appendSlice(alloc, "[Image #1]/clear");
         try app.input_runtime.entities.image_tokens.append(alloc, .{
             .id = 1,
             .span = .{ .raw_start = 0, .raw_end = "[Image #1]".len },
@@ -25926,7 +25821,7 @@ test "app_input_runtime clears pending image placeholders after image command st
         }
 
         const command = app.last_command orelse return error.TestExpectedImageCommand;
-        try std.testing.expectEqualStrings("/images clear", command);
+        try std.testing.expectEqualStrings("/clear", command);
         try std.testing.expectEqual(@as(usize, "[Image #1]".len), app.input_len_at_command);
         try std.testing.expectEqual(@as(usize, 0), app.input_runtime.edit_state.input.items.len);
         try std.testing.expectEqual(@as(usize, 0), app.input_runtime.edit_state.cursor);
@@ -25938,7 +25833,7 @@ test "app_input_runtime clears pending image placeholders after image command st
             app.input_runtime.composer_history.count(),
         );
         try std.testing.expectEqualStrings(
-            "/images clear",
+            "/clear",
             app.input_runtime.composer_history.entryText(0).?,
         );
         try std.testing.expect(app.last_prompt == null);
@@ -26013,7 +25908,25 @@ test "app_input_runtime preserves pending image draft when model selection prefl
     try std.testing.expectEqual(@as(usize, 0), app.queue_accept_count);
 }
 
-test "app_input_runtime routes image slash commands before inline attachment extraction" {
+test "app_input_runtime keeps removed commands local even with arguments or a dismissed menu" {
+    const alloc = std.testing.allocator;
+    for ([_][]const u8{
+        "/image",     "/img",               "/images clear",    "/paste",                        "/copy all",     "/feedback",     "/trace",         "/credits", "/balance",
+        "/trust yes", "/workspace add dir", "/permissions ask", "/allowlist add tool read_file", "/shell reload", "/COPY\tsample", "/img\nfile.png",
+    }) |text| {
+        var app = FakeSubmitApp{ .alloc = alloc };
+        defer app.deinit();
+        try app.input_runtime.textReplacementState().replace(alloc, text);
+        app.input_runtime.picker.dismissInlinePicker(&app.input_runtime.edit_state, .slash);
+        try Runtime(FakeSubmitApp).submit(&app, 100);
+        try std.testing.expectEqualStrings(text, app.last_command.?);
+        try std.testing.expect(app.last_prompt == null);
+        try std.testing.expectEqual(@as(usize, 0), app.preflight_count);
+        try std.testing.expectEqual(@as(usize, 0), app.queue_accept_count);
+    }
+}
+
+test "app_input_runtime routes removed image slash commands before inline attachment extraction" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -26090,11 +26003,9 @@ test "app_input_runtime keeps a repeated image command local while an image is p
         const last_command = app.last_command orelse return error.TestExpectedImageCommand;
         try std.testing.expectEqualStrings(input["[Image #1]".len..], last_command);
         try std.testing.expectEqual(@as(usize, 1), app.command_count);
-        try std.testing.expectEqual(@as(usize, 2), app.agent().pending_images.items.len);
+        try std.testing.expectEqual(@as(usize, 1), app.agent().pending_images.items.len);
         try std.testing.expectEqual(@as(usize, 1), app.agent().pending_images.items[0].id);
-        try std.testing.expectEqual(@as(usize, 2), app.agent().pending_images.items[1].id);
-        try std.testing.expectEqualStrings(second_path, app.agent().pending_images.items[1].path);
-        try std.testing.expectEqualStrings("[Image #1][Image #2] ", app.input_runtime.edit_state.input.items);
+        try std.testing.expectEqualStrings("[Image #1]", app.input_runtime.edit_state.input.items);
         try std.testing.expectEqual(@as(usize, 0), app.preflight_count);
         try std.testing.expectEqual(@as(usize, 0), app.queue_accept_count);
         try std.testing.expectEqual(@as(usize, 1), app.input_runtime.composer_history.count());
@@ -26108,7 +26019,7 @@ test "app_input_runtime keeps a repeated image command local while an image is p
     }
 }
 
-test "app_input_runtime attaches three sequential image commands in appearance order" {
+test "app_input_runtime attaches three sequential images in appearance order" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -26121,24 +26032,20 @@ test "app_input_runtime attaches three sequential image commands in appearance o
     for (names, 1..) |name, expected_id| {
         const path = try realTmpPath(alloc, &tmp, name);
         defer alloc.free(path);
-        const suffix = try alloc.print("/image {s}", .{path});
-        defer alloc.free(suffix);
-        try app.input_runtime.insertionState().insertSlice(alloc, suffix);
-
-        try Runtime(FakeSubmitApp).submit(&app, 100);
+        try image_commands.Commands(FakeSubmitApp).attachPath(&app, path);
 
         try std.testing.expectEqual(expected_id, app.agent().pending_images.items.len);
         try std.testing.expectEqual(expected_id, app.agent().pending_images.items[expected_id - 1].id);
     }
 
     try std.testing.expectEqualStrings("[Image #1] [Image #2] [Image #3] ", app.input_runtime.edit_state.input.items);
-    try std.testing.expectEqual(@as(usize, 3), app.command_count);
+    try std.testing.expectEqual(@as(usize, 0), app.command_count);
     try std.testing.expectEqual(@as(usize, 0), app.preflight_count);
     try std.testing.expectEqual(@as(usize, 0), app.queue_accept_count);
     try std.testing.expect(app.last_prompt == null);
 }
 
-test "app_input_runtime submits one prompt carrying every image attached by repeated commands" {
+test "app_input_runtime submits one prompt carrying every image attached in sequence" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -26150,13 +26057,10 @@ test "app_input_runtime submits one prompt carrying every image attached by repe
     defer app.deinit();
     try appendOwnedPendingImage(&app, 1, "/tmp/first.png");
     app.next_image_id_counter = 2;
-    const attach = try alloc.print("[Image #1]/image {s}", .{second_path});
-    defer alloc.free(attach);
-    try app.input_runtime.edit_state.input.appendSlice(alloc, attach);
+    try app.input_runtime.edit_state.input.appendSlice(alloc, "[Image #1]");
     try appendImageTokenForPlaceholderAt(&app, 1, 0);
     app.input_runtime.edit_state.cursor = app.input_runtime.edit_state.input.items.len;
-
-    try Runtime(FakeSubmitApp).submit(&app, 100);
+    try image_commands.Commands(FakeSubmitApp).attachPath(&app, second_path);
     try std.testing.expectEqual(@as(usize, 2), app.agent().pending_images.items.len);
     try std.testing.expectEqual(@as(usize, 0), app.queue_accept_count);
 
@@ -26235,21 +26139,16 @@ test "app_input_runtime rejected second image keeps the first pending image and 
         .snapshot_dir = snapshot_dir,
     };
     defer app.deinit();
-    const attach_first = try alloc.print("/image {s}", .{first_path});
-    defer alloc.free(attach_first);
-    try app.input_runtime.insertionState().insertSlice(alloc, attach_first);
-    try Runtime(FakeSubmitApp).submit(&app, 100);
+    try image_commands.Commands(FakeSubmitApp).attachPath(&app, first_path);
     try std.testing.expectEqual(@as(usize, 1), app.agent().pending_images.items.len);
     const first_snapshot = try alloc.dupe(u8, app.agent().pending_images.items[0].snapshot_path.?);
     defer alloc.free(first_snapshot);
 
     const missing = try realTmpPath(alloc, &tmp, ".");
     defer alloc.free(missing);
-    const attach_missing = try alloc.print("/image {s}/absent.png", .{missing});
+    const attach_missing = try alloc.print("{s}/absent.png", .{missing});
     defer alloc.free(attach_missing);
-    try app.input_runtime.insertionState().insertSlice(alloc, attach_missing);
-
-    try Runtime(FakeSubmitApp).submit(&app, 100);
+    try image_commands.Commands(FakeSubmitApp).attachPath(&app, attach_missing);
 
     try std.testing.expectEqualStrings("images", app.notice_topic.items);
     try std.testing.expectEqualStrings("image file not found", app.notice_body.items);
@@ -28563,7 +28462,7 @@ fn checkImagePastedAfterBareImageCommandIsAtomic(
         return err;
     };
 
-    try std.testing.expectEqualStrings("[Image #7] ", app.input_runtime.edit_state.input.items);
+    try std.testing.expectEqualStrings("/image [Image #7] ", app.input_runtime.edit_state.input.items);
     try std.testing.expectEqual(@as(usize, 1), app.agent().pending_images.items.len);
 }
 

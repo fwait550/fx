@@ -175,8 +175,7 @@ pub const Overrides = struct {
         return self.placements[@backingInt(tool)];
     }
 
-    /// A later layer, such as this folder's entry over the profile, wins for
-    /// each tool it names.
+    /// A later layer wins for each tool it names.
     pub fn merge(self: *Overrides, incoming: Overrides) void {
         for (&self.placements, incoming.placements) |*current, value| {
             if (value) |placement| current.* = placement;
@@ -226,25 +225,15 @@ pub fn parseJsonObject(value: std.json.Value) ParseError!Overrides {
     return result;
 }
 
-/// Where in a settings file a `tool_placement` object is.
-pub const Scope = enum {
-    /// The file's top level.
-    top_level,
-    /// This folder's entry of the profile, under `workspaces`.
-    folder_entry,
-};
-
 /// One entry of a settings file's `tool_placement` that uses an older word.
 const OlderEntry = struct {
     tool: Tool,
     placement: Placement,
-    scope: Scope,
 };
 
-/// The entries of one settings file that use an older word: its top level,
-/// then this folder's entry.
+/// Entries in the profile that use an older word.
 pub const OlderEntries = struct {
-    items: [2 * tool_count]OlderEntry = undefined,
+    items: [tool_count]OlderEntry = undefined,
     len: usize = 0,
 
     fn slice(self: *const OlderEntries) []const OlderEntry {
@@ -254,7 +243,7 @@ pub const OlderEntries = struct {
     /// Adds the entries of a `tool_placement` object that use an older word.
     /// It adds nothing for an object fx refuses, since fx then ignores the
     /// file and says why.
-    pub fn collect(self: *OlderEntries, value: std.json.Value, scope: Scope) void {
+    pub fn collect(self: *OlderEntries, value: std.json.Value) void {
         _ = parseJsonObject(value) catch return;
         var iterator = value.object.iterator();
         while (iterator.next()) |entry| {
@@ -264,23 +253,16 @@ pub const OlderEntries = struct {
             self.items[self.len] = .{
                 .tool = Tool.parse(entry.key_ptr.*).?,
                 .placement = placement.placement,
-                .scope = scope,
             };
             self.len += 1;
         }
     }
 
-    /// "web_search is toolbox, now called on_demand; shell in this folder's
-    /// entry is direct, now called always".
     pub fn format(self: *const OlderEntries, writer: *std.Io.Writer) std.Io.Writer.Error!void {
         for (self.slice(), 0..) |entry, index| {
             if (index > 0) try writer.writeAll("; ");
-            try writer.print("{s}{s} is {s}, now called {s}", .{
+            try writer.print("{s} is {s}, now called {s}", .{
                 @tagName(entry.tool),
-                switch (entry.scope) {
-                    .top_level => "",
-                    .folder_entry => " in this folder's entry",
-                },
                 entry.placement.olderWord(),
                 @tagName(entry.placement),
             });
@@ -298,9 +280,7 @@ pub const Behind = struct {
     }
 };
 
-/// The tools behind toolbox: `toolbox.default_behind`, then `settings` (the
-/// profile with this folder's entry merged over it), then `command_line`,
-/// whose last value for a tool wins.
+/// The command line takes precedence over the profile and built-in tool placement.
 pub fn behindToolbox(settings: Overrides, command_line: []const Override) Behind {
     var placements = settings;
     for (command_line) |override| placements.set(override.tool, override.placement);
@@ -354,13 +334,13 @@ test "setting keys name each movable tool" {
     try std.testing.expectEqual(Placement.always, placementOf(.{}, .shell));
 }
 
-test "a folder's entry wins over the profile for the tools it names" {
+test "later overrides win only for the tools they name" {
     var profile: Overrides = .{};
     profile.set(.web_fetch, .on_demand);
     profile.set(.web_search, .on_demand);
-    var folder: Overrides = .{};
-    folder.set(.web_search, .always);
-    profile.merge(folder);
+    var incoming: Overrides = .{};
+    incoming.set(.web_search, .always);
+    profile.merge(incoming);
     try std.testing.expectEqual(Placement.on_demand, profile.get(.web_fetch).?);
     try std.testing.expectEqual(Placement.always, profile.get(.web_search).?);
 }
@@ -422,22 +402,19 @@ test "one warning names each older word typed with its new word and the release 
     try std.testing.expectEqual(@as(usize, 0), olderWordsOf(&.{.{ .tool = .shell, .placement = .always }}).count());
 }
 
-test "a settings file's entries with older words are named, at the top and in this folder's entry" {
+test "a settings file names the entries with older words" {
     const top = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, "{\"web_search\":\"toolbox\",\"shell\":\"always\",\"monitor\":\"Direct\"}", .{});
     defer top.deinit();
-    const folder = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, "{\"shell\":\"direct\"}", .{});
-    defer folder.deinit();
     const refused = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, "{\"web_fetch\":\"toolbox\",\"shell\":\"hidden\"}", .{});
     defer refused.deinit();
     var entries: OlderEntries = .{};
-    entries.collect(top.value, .top_level);
-    entries.collect(folder.value, .folder_entry);
-    entries.collect(refused.value, .top_level);
+    entries.collect(top.value);
+    entries.collect(refused.value);
     var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer out.deinit();
     try out.writer.print("{f}", .{&entries});
     try std.testing.expectEqualStrings(
-        "web_search is toolbox, now called on_demand; monitor is direct, now called always; shell in this folder's entry is direct, now called always",
+        "web_search is toolbox, now called on_demand; monitor is direct, now called always",
         out.written(),
     );
 }

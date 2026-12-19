@@ -1342,11 +1342,8 @@ const UserStopFixture = struct {
         return runtime;
     }
 
-    /// Approves the fixture's hook files, as `fx hook trust` does, so the runtime runs their hooks.
     fn trustHooks(self: *const UserStopFixture, alloc: std.mem.Allocator) !void {
-        var listed = try hooks_host.folder_trust.review(alloc, .{ .home = self.home, .workspace_root = self.workspace });
-        defer listed.deinit();
-        _ = try hooks_host.folder_trust.apply(alloc, self.home, &listed);
+        try hooks_host.loader.approveForTest(alloc, .{ .home = self.home, .workspace_root = self.workspace });
     }
 };
 

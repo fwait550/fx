@@ -583,7 +583,7 @@ fn buildFooterSurfaceProjection(
     else if (show_auth_picker)
         .auth
     else if (show_model_query)
-        if (ctx.copy_query_active) .copy_stage else .model_stage
+        .model_stage
     else if (show_provider_query)
         .provider_stage
     else if (show_file_query)
@@ -1655,7 +1655,7 @@ fn footerGeometryForRows(rows: FooterRows, activity: ActivityPlacement) footer_v
 
 const surface_test_slash_specs = [_]command_specs.SlashSpec{
     .{ .kind = .help, .command = "/help", .help_entry = "/help", .completion_description = "show available slash commands", .presentation_category = .general },
-    .{ .kind = .feedback, .command = "/feedback", .help_entry = "/feedback", .completion_description = "open the fx feedback form", .presentation_category = .product },
+    .{ .kind = .fork_session, .command = "/fork", .help_entry = "/fork", .completion_description = "fork the session", .presentation_category = .session },
 };
 const surface_test_slash_registry = command_specs.SlashRegistry.fromSpecs(surface_test_slash_specs[0..]);
 

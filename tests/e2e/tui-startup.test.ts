@@ -223,7 +223,7 @@ describe.skipIf(SKIP_TMUX)("tui: fresh-session commands", () => {
       writeFileSync(headPath, "ref: refs/heads/initial-branch\n");
       writeFileSync(
         join(home, ".fx", "settings.json"),
-        `${JSON.stringify({ status_line: { workspace: true }, fast_mode: false })}\n`,
+        `${JSON.stringify({ status_line: { folder: true }, fast_mode: false })}\n`,
       );
       writeFileSync(stderrPath, "");
 

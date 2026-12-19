@@ -5,7 +5,6 @@ const profile_paths = @import("../shared/profile_paths.zig");
 const build_options = @import("build_options");
 const agents = @import("../agents/agents.zig");
 const composer_menu = @import("composer_menu.zig");
-const composer_clipboard = @import("composer_clipboard.zig");
 const ComposerMenu = composer_menu.ComposerMenu;
 const activity_status = @import("../output/activity_status.zig");
 const runtime_profile = @import("../hosts/runtime_profile.zig");
@@ -16,8 +15,6 @@ const app_agent_runtime = @import("app_agent_runtime.zig");
 const app_hook_gate_runtime = @import("app_hook_gate_runtime.zig");
 const app_hook_job_runtime = if (experiment_build.included) @import("app_hook_job_runtime.zig") else struct {};
 const app_monitor_runtime = if (experiment_build.included) @import("app_monitor_runtime.zig") else struct {};
-const app_trace_job_runtime = @import("app_trace_job_runtime.zig");
-const app_host_calls = @import("app_host_calls.zig");
 const app_theme_runtime = @import("app_theme_runtime.zig");
 const app_skills_install_job_runtime = @import("app_skills_install_job_runtime.zig");
 const monitor = if (experiment_build.included) @import("../monitor/monitor.zig") else struct {};
@@ -25,20 +22,11 @@ const session_display_metadata = @import("../session/session_display_metadata.zi
 const app_bootstrap_runtime = @import("app_bootstrap_runtime.zig");
 const io_mod = @import("../shared/io.zig");
 const shell_snapshot = @import("../terminal/shell_snapshot.zig");
-const credentials = @import("../auth/credentials.zig");
-const credits_lookup = @import("../gateway/credits_lookup.zig");
-const gateway_provider = @import("../gateway/gateway_provider.zig");
-const token_pass = @import("../gateway/token_pass.zig");
-const token_pass_check = @import("../gateway/token_pass_check.zig");
-const token_pass_runtime = @import("token_pass_runtime.zig");
 const update_target = @import("../upgrade/update_target.zig");
-const host = @import("../hosts/host.zig");
 const change_tracker_mod = @import("../workspace/change_tracker.zig");
 const command_router = @import("../slash_commands/command_router.zig");
 const shared_theme = @import("../shared/theme.zig");
 const themes = @import("../themes/themes.zig");
-const copy_targets = @import("copy_targets.zig");
-const picker_state = @import("../input/picker_state.zig");
 const config_runtime = @import("../config/config_runtime.zig");
 const runner = if (experiment_build.included) @import("../runner/runner.zig") else struct {};
 const host_target = @import("../hosts/target.zig");
@@ -48,20 +36,12 @@ const settings_catalog = @import("../config/settings_catalog.zig");
 const setting_change = @import("../config/setting_change.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const pasted_blocks = @import("../input/pasted_blocks.zig");
-const feedback_runtime = @import("../feedback/runtime.zig");
-const output_contracts = @import("../output/output_contracts.zig");
-const workspace_commands = @import("../workspace/workspace_commands.zig");
-const image_commands = @import("../images/image_commands.zig");
-const app_mcp_runtime = @import("app_mcp_runtime.zig");
-const app_folder_trust_runtime = @import("app_folder_trust_runtime.zig");
 const provider_runtime = @import("provider_runtime.zig");
 const provider_picker_runtime = @import("provider_picker_runtime.zig");
-const session_permission_state = @import("../permissions/session_permission_state.zig");
 const skill_commands = @import("../skills/skill_commands.zig");
 const skill_runtime = @import("../skills/skill_runtime.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const terminal_env = @import("../shared/terminal_env.zig");
-const trace_report = @import("trace_report.zig");
 const session_commands = @import("../session/session_commands.zig");
 // The on/off helpers the settings menu, the statusline, and the typed commands share
 // (setting_change.zig, and app_agent_runtime.zig for holding a setting).
@@ -72,7 +52,6 @@ const info_panel = @import("../input/info_panel.zig");
 const usage = @import("../../usage/usage.zig");
 const usage_host = @import("usage_host.zig");
 const types = @import("../shared/types.zig");
-const worker_runtime = @import("../agent/worker_runtime.zig");
 const transcript_runtime = @import("../../ui/transcript/runtime.zig");
 const ui_render = @import("../../ui/render.zig");
 const app_render_runtime = @import("app_render_runtime.zig");
@@ -82,125 +61,8 @@ const test_builtin_skills = if (@import("builtin").is_test)
     @import("../../builtins/skills.zig")
 else
     struct {};
-const test_mcp_contract = if (@import("builtin").is_test)
-    @import("../mcp/mcp_contract.zig")
-else
-    struct {};
-const test_mcp_config = if (@import("builtin").is_test)
-    @import("../mcp_host/config.zig")
-else
-    struct {};
-const test_mcp_host = if (@import("builtin").is_test)
-    @import("../mcp_host/host.zig")
-else
-    struct {};
-const test_tool_dispatch = if (@import("builtin").is_test)
-    @import("../tooling/tool_dispatch.zig")
-else
-    struct {};
 
 const mcp_unavailable_notice = "MCP servers are unavailable in this host; the embedding app provides MCP tools.";
-
-/// Shows how `/trace` went in the status line, where "Preparing trace…" showed while it ran, so the flow starts
-/// and ends in one place.
-fn write_trace_notice(app: anytype, tone: types.NoticeTone, body: []const u8) !void {
-    try status_note.showOn(app, .{ .topic = "trace", .tone = tone, .body = body });
-}
-
-/// Where a finished `/trace` job left the trace, as its notice says it.
-fn traceDisposition(outcome: app_trace_job_runtime.Outcome) ?TraceReportDisposition {
-    return switch (outcome) {
-        .cancelled, .build_failed => null,
-        .write_failed => |failed| .{ .unavailable = failed },
-        .written => |written| if (written.copied)
-            .{ .copied_file = written.path }
-        else if (@import("builtin").target.os.tag == .macos)
-            .{ .copy_failed = written.path }
-        else
-            .{ .saved = written.path },
-    };
-}
-
-const TraceReportDisposition = union(enum) {
-    copied_file: []const u8,
-    copy_failed: []const u8,
-    saved: []const u8,
-    unavailable: app_trace_job_runtime.WriteFailed,
-};
-
-/// Returns an owned trace notice whose bytes belong to the caller. When the
-/// trace includes a saved crash report, the notice says so, with its time.
-fn format_trace_notice(
-    alloc: std.mem.Allocator,
-    disposition: TraceReportDisposition,
-    crash: ?trace_report.IncludedCrash,
-) ![]u8 {
-    var out: std.Io.Writer.Allocating = .init(alloc);
-    defer out.deinit();
-
-    switch (disposition) {
-        .copied_file => try out.writer.writeAll("Trace copied to clipboard. Review and redact it before sharing."),
-        // The path is in the transcript (`tracePathLine`): a status line can be too short for it, and it goes.
-        .copy_failed => try out.writer.writeAll("Clipboard copy failed. Trace saved. Review and redact it before sharing."),
-        .saved => try out.writer.writeAll("Trace saved. Review and redact it before sharing."),
-        .unavailable => |failed| try writeTraceFailure(&out.writer, failed),
-    }
-    // A trace that was not written contains no crash report to name.
-    if (crash) |included| if (disposition != .unavailable) try writeIncludedCrash(&out.writer, included);
-    return out.toOwnedSlice();
-}
-
-/// The transcript line that names a saved trace's file, or the folder it could not be written in, its cause, and
-/// the fix; null when the trace was copied. The person may need these after the status line's note has gone, so
-/// the transcript keeps them. The path comes from `TMPDIR` or `HOME`, outside text, so it is drawn terminal-safe
-/// (R4.6). The caller owns the returned bytes.
-fn tracePathLine(alloc: std.mem.Allocator, disposition: TraceReportDisposition) !?[]u8 {
-    return switch (disposition) {
-        .copy_failed, .saved => |path| try alloc.print("Trace saved at {f}.", .{text_utils.terminalSafe(path)}),
-        .copied_file => null,
-        .unavailable => |failed| try alloc.print(
-            "Could not create trace in {f}: {s}. {s}",
-            .{ text_utils.terminalSafe(trace_report.traceFolder()), failureDetail(failed), failureFix(failed.reason) },
-        ),
-    };
-}
-
-/// The status line's words for a trace that could not be written: the short cause. The transcript line from
-/// `tracePathLine` names the folder and the fix, since the status line is short and goes.
-fn writeTraceFailure(writer: *std.Io.Writer, failed: app_trace_job_runtime.WriteFailed) !void {
-    switch (failed.reason) {
-        .missing_folder => try writer.writeAll("Could not create trace: the temp folder does not exist."),
-        .not_folder => try writer.writeAll("Could not create trace: the temp path is not a folder."),
-        .no_permission => try writer.writeAll("Could not create trace: fx cannot write to the temp folder."),
-        .disk_full => try writer.writeAll("Could not create trace: the disk is full."),
-        .other => try writer.print("Could not create trace (error: {s}).", .{failed.error_name}),
-    }
-}
-
-/// Why the write failed, for the transcript line: the cause in words, or the error's name.
-fn failureDetail(failed: app_trace_job_runtime.WriteFailed) []const u8 {
-    return switch (failed.reason) {
-        .missing_folder => "the folder does not exist",
-        .not_folder => "it is not a folder",
-        .no_permission => "fx cannot write to it",
-        .disk_full => "the disk is full",
-        .other => failed.error_name,
-    };
-}
-
-/// The step that lets the next `/trace` write its file.
-fn failureFix(reason: trace_report.WriteFailure) []const u8 {
-    return switch (reason) {
-        .disk_full => "Free some disk space, then run /trace again.",
-        .other => "Run /trace again. If it fails again, set TMPDIR to another folder.",
-        else => "Set TMPDIR to a folder that you can write to, then run /trace again.",
-    };
-}
-
-fn writeIncludedCrash(writer: *std.Io.Writer, included: trace_report.IncludedCrash) !void {
-    var time_buf: [32]u8 = undefined;
-    try writer.print(" Includes the crash report from {s}.", .{try trace_report.formatUtcMinute(&time_buf, included.at_ms)});
-}
 
 fn persistUserPreferences(
     app: anytype,
@@ -233,51 +95,21 @@ fn clearSessionForClearCommand(app: anytype) !void {
     try app.clearSession(agents.screenAgentOf(app));
 }
 
-noinline fn parseWorkspaceCommand(rest: []const u8) !?workspace_commands.Action {
-    const trimmed = std.mem.trim(u8, rest, " \t");
-    if (trimmed.len == 0 or std.mem.eql(u8, trimmed, "list")) return null;
-    if (std.mem.eql(u8, trimmed, "clear")) return .clear;
-    if (std.mem.startsWith(u8, trimmed, "add") and trimmed.len > "add".len and
-        std.ascii.isWhitespace(trimmed["add".len]))
-    {
-        const path = std.mem.trim(u8, trimmed["add".len..], " \t");
-        if (path.len == 0) return error.InvalidWorkspaceCommand;
-        return .{ .add = path };
+fn handleReloadCommand(app: anytype, rest: []const u8) !void {
+    const target = std.mem.trim(u8, rest, " \t");
+    if (std.mem.eql(u8, target, "shell")) {
+        shell_snapshot.processOwner().markDirty(.user_reload);
+        return app.writeDomainNotice(.{
+            .topic = "shell",
+            .tone = .neutral,
+            .body = "The next command reloads your shell startup files.",
+        }, true);
     }
-    if (std.mem.startsWith(u8, trimmed, "remove") and trimmed.len > "remove".len and
-        std.ascii.isWhitespace(trimmed["remove".len]))
-    {
-        const path = std.mem.trim(u8, trimmed["remove".len..], " \t");
-        if (path.len == 0) return error.InvalidWorkspaceCommand;
-        return .{ .remove = path };
+    if (target.len != 0) return app.writeDomainNotice(.{ .topic = "", .tone = .@"error", .body = "usage: /reload [shell]" }, true);
+    if (comptime !@hasDecl(@TypeOf(app.*), "requestReload") or host_target.is_wasm) {
+        return app.writeDomainNotice(.{ .topic = "reload", .tone = .warning, .body = "Reload is available in a native terminal." }, true);
     }
-    return error.InvalidWorkspaceCommand;
-}
-
-noinline fn tryBeginWorkspaceMutation(app: anytype) bool {
-    if (agents.screenAgentOf(app).stream.active) return false;
-    return agents.screenAgentOf(app).worker.tryHoldTurnStart();
-}
-
-fn refreshWorkspaceAvailabilityForList(app: anytype) !void {
-    if (!tryBeginWorkspaceMutation(app)) return;
-    defer agents.screenAgentOf(app).worker.releaseTurnStartHold();
-    if (comptime @hasDecl(@TypeOf(app.*), "refreshWorkspaceAccess")) {
-        _ = try app.refreshWorkspaceAccess();
-    }
-}
-
-fn handleShellCommand(app: anytype, rest: []const u8) !void {
-    if (!std.mem.eql(u8, std.mem.trim(u8, rest, " \t"), "reload")) {
-        try app.writeDomainNotice(.{ .topic = "", .tone = .@"error", .body = "usage: /shell reload" }, true);
-        return;
-    }
-    shell_snapshot.processOwner().markDirty(.user_reload);
-    try app.writeDomainNotice(.{
-        .topic = "shell",
-        .tone = .neutral,
-        .body = "The next command reloads your shell startup files. Remembered command approvals were reset.",
-    }, true);
+    try app.requestReload();
 }
 
 fn handleSandboxCommand(app: anytype, rest: []const u8) !void {
@@ -336,106 +168,6 @@ fn handleSandboxCommand(app: anytype, rest: []const u8) !void {
     try app.submitUserPrompt(prompt);
 }
 
-fn handleWorkspaceCommand(app: anytype, rest: []const u8) !void {
-    const maybe_action = parseWorkspaceCommand(rest) catch {
-        try app.writeDomainNotice(.{
-            .topic = "",
-            .tone = .@"error",
-            .body = "usage: /workspace [add PATH|remove PATH|clear]",
-        }, true);
-        return;
-    };
-    const action = maybe_action orelse {
-        refreshWorkspaceAvailabilityForList(app) catch |err| {
-            const reason = output_contracts.workspaceErrorMessage(err) orelse "workspace refresh failed";
-            const message = try app.alloc.print("Workspace refresh rejected: {s}", .{reason});
-            defer app.alloc.free(message);
-            try app.writeDomainNotice(.{
-                .topic = "workspace",
-                .tone = .@"error",
-                .body = message,
-            }, true);
-            return;
-        };
-        return writeWorkspaceSnapshot(app, null);
-    };
-
-    if (!tryBeginWorkspaceMutation(app)) {
-        try status_note.showOn(app, .{
-            .topic = "workspace",
-            .tone = .neutral,
-            .body = "Workspace changes are unavailable until the active and queued work finishes.",
-        });
-        return;
-    }
-    defer agents.screenAgentOf(app).worker.releaseTurnStartHold();
-
-    var failure_phase: workspace_commands.FailurePhase = .stage;
-    var result = workspace_commands.execute(
-        app.alloc,
-        app.workspace_root,
-        app.workspaceAccess(),
-        action,
-        &failure_phase,
-    ) catch |err| {
-        const reason = output_contracts.workspaceErrorMessage(err) orelse "workspace update failed";
-        const prefix: []const u8 = switch (failure_phase) {
-            .stage => "Workspace update rejected",
-            .commit => "Workspace settings were not changed",
-            .reconcile => "Workspace settings are uncertain and could not be reloaded",
-        };
-        const message = try app.alloc.print("{s}: {s}", .{ prefix, reason });
-        defer app.alloc.free(message);
-        try app.writeDomainNotice(.{
-            .topic = "workspace",
-            .tone = .@"error",
-            .body = message,
-        }, true);
-        return;
-    };
-    defer result.deinit(app.alloc);
-
-    switch (result) {
-        .updated => |*updated| {
-            _ = app.installWorkspaceAccess(&updated.access);
-            try writeWorkspaceSnapshot(app, updated.mutation);
-        },
-        .indeterminate => |*reconciliation| {
-            const message: []const u8 = switch (reconciliation.*) {
-                .intended => |*reconciled| blk: {
-                    _ = app.installWorkspaceAccess(reconciled);
-                    break :blk "Workspace settings durability is uncertain; reloaded settings match the requested update.";
-                },
-                .previous => |*reconciled| blk: {
-                    _ = app.installWorkspaceAccess(reconciled);
-                    break :blk "Workspace settings durability is uncertain; reloaded settings match the previous state, so the update is not active.";
-                },
-                .unconfirmed => "Workspace settings durability is uncertain; reloaded settings match neither the requested nor previous state, so runtime access is unchanged.",
-            };
-            try app.writeDomainNotice(.{
-                .topic = "workspace",
-                .tone = .warning,
-                .body = message,
-            }, true);
-        },
-    }
-}
-
-fn writeWorkspaceSnapshot(
-    app: anytype,
-    mutation: ?workspace_commands.Mutation,
-) !void {
-    var snapshot = output_contracts.WorkspaceSnapshot.fromAccess(app.workspace_root, app.workspaceAccess());
-    snapshot.mutation = mutation;
-    const body = try snapshot.renderInteractiveBody(app.alloc);
-    defer app.alloc.free(body);
-    try app.writeDomainNotice(.{
-        .topic = "workspace",
-        .tone = .neutral,
-        .body = body,
-    }, true);
-}
-
 fn requestResumeExit(app: anytype) void {
     const App = @TypeOf(app.*);
     app_agents_runtime.Runtime(App).decideExit(app, agents.screenAgentOf(app));
@@ -468,35 +200,24 @@ pub fn Handlers(comptime App: type) type {
                 .logout = commandLogout,
                 .provider = commandProvider,
                 .show_status = commandShowStatus,
-                .attach_image = commandAttachImage,
-                .manage_images = commandManageImages,
                 .handle_model = commandHandleModel,
                 .handle_effort = commandHandleEffort,
-                .handle_permissions = commandHandlePermissions,
-                .handle_allowlist = commandHandleAllowlist,
                 .show_stats = commandShowStats,
                 .show_usage = commandShowUsage,
                 .undo_last = commandUndoLast,
                 .handle_mcp = commandHandleMcp,
                 .handle_hook = if (comptime experiment_build.included) commandHandleHook else commandUnknown,
-                .trust = commandTrustFolder,
                 .handle_mods = if (comptime experiment_build.included) commandHandleMods else commandUnknown,
                 .handle_skills = commandHandleSkills,
-                .copy_last = commandCopyLast,
-                .submit_feedback = commandSubmitFeedback,
-                .create_trace = commandCreateTrace,
                 .compact_history = commandCompactHistory,
                 .handle_settings = commandHandleSettings,
-                .show_credits = commandShowCredits,
-                .paste_clipboard = commandPasteClipboard,
                 .handle_fast = commandHandleFast,
                 .handle_ultrafast = commandHandleUltrafast,
                 .handle_statusline = commandHandleStatusline,
                 .rename_session = commandRenameSession,
                 .handle_notifications = commandHandleNotifications,
                 .handle_theme = commandHandleTheme,
-                .handle_workspace = commandHandleWorkspace,
-                .handle_shell = commandHandleShell,
+                .handle_reload = commandHandleReload,
                 .handle_sandbox = if (comptime experiment_build.included) commandHandleSandbox else commandUnknown,
                 .handle_monitor = if (comptime experiment_build.included) commandHandleMonitor else commandUnknown,
                 .show_version = commandShowVersion,
@@ -537,21 +258,10 @@ pub fn Handlers(comptime App: type) type {
             app.shell.render_requests.request(.footer);
         }
 
-        /// Shows what a finished `/trust` step found. The tick calls it.
-        pub fn collectFolderTrustFacts(app: *App) !void {
-            if (comptime !@hasField(App, "folder_trust")) return;
-            if (try app_folder_trust_runtime.collect(app, &app.folder_trust)) app.shell.render_requests.request(.footer);
-        }
-
         pub fn collectMcpHostFacts(app: *App, agent: *AppAgent) !void {
             if (comptime !@hasDecl(App, "takeMcpHostNotices")) return;
             // A reload that fails leaves its warning among the notices.
             app.applyMcpHostReload(agent);
-            if (comptime runtime_profile.allows(App, .mcp) and @hasDecl(App, "takeStartupTrustNotice")) {
-                if (try app.takeStartupTrustNotice()) |notice| {
-                    try app.writeDomainNotice(.{ .topic = "", .tone = .neutral, .body = notice }, true);
-                }
-            }
             const notices = app.takeMcpHostNotices();
             defer {
                 for (notices) |n| std.heap.c_allocator.free(n.text);
@@ -587,100 +297,6 @@ pub fn Handlers(comptime App: type) type {
             var buffer: [shell_snapshot.max_notice_bytes]u8 = undefined;
             const notice = shell_snapshot.processOwner().takeUiNotice(&buffer) orelse return;
             try app.writeDomainNotice(.{ .topic = "shell", .tone = .warning, .body = notice }, true);
-        }
-
-        /// `/feedback` opens https://fx.sh/feedback off the input loop
-        /// (`app_host_calls.zig`), and the tick says how it went once it
-        /// ended (`collectFeedbackFacts`). While an open still runs, another
-        /// starts nothing. A test app with no jobs opens in place.
-        fn handleFeedback(app: *App) !void {
-            if (comptime !@hasDecl(App, "urlOpener")) return writeFeedbackNotice(app, false);
-            if (comptime @hasField(App, "host_calls")) {
-                var call = try app_host_calls.OpenUrl.init(app.urlOpener(), feedback_runtime.url);
-                app.host_calls.feedback_open.begin(app.alloc, call) catch |err| {
-                    call.deinit();
-                    debug_trace.logf("core", "feedback open not started err={s}", .{@errorName(err)});
-                    if (err != error.JobBusy) try writeFeedbackNotice(app, false);
-                };
-                return;
-            }
-            try writeFeedbackNotice(app, app.urlOpener().open(app.alloc, feedback_runtime.url) catch false);
-        }
-
-        /// Says how `/feedback`'s open went, once it ended.
-        pub fn collectFeedbackFacts(app: *App) !void {
-            if (comptime !@hasField(App, "host_calls")) return;
-            var call = app.host_calls.feedback_open.take() orelse return;
-            defer call.deinit();
-            try writeFeedbackNotice(app, call.opened);
-        }
-
-        fn writeFeedbackNotice(app: *App, opened: bool) !void {
-            if (opened) {
-                try status_note.showOn(app, .{
-                    .topic = "",
-                    .tone = .neutral,
-                    .body = "Opened https://fx.sh/feedback.",
-                });
-                return;
-            }
-            try status_note.showOn(app, .{
-                .topic = "",
-                .tone = .@"error",
-                .body = "Could not open https://fx.sh/feedback. Open it manually.",
-            });
-        }
-
-        /// Takes the trace's snapshot here, with reads that never wait, and
-        /// starts the job that runs git and `ps`, writes the file, and copies
-        /// it, off the terminal's thread (app_trace_job_runtime.zig, R2.1).
-        /// The tick shows its result (`collectTraceFacts`).
-        fn handleTraceReport(app: *App) !void {
-            if (comptime !@hasField(App, "trace_job")) return;
-            if (app.trace_job.running()) {
-                try write_trace_notice(app, .warning, "/trace is still running. Wait for it to finish.");
-                return;
-            }
-            // The job frees the snapshot on its own thread, so both use an allocator any thread may use.
-            const alloc = std.heap.c_allocator;
-            var taken = trace_report.snapshot(alloc, app) catch {
-                try write_trace_notice(app, .@"error", "Failed to build trace.");
-                return;
-            };
-            const clipboard = if (comptime @hasDecl(App, "clipboard")) app.clipboard() else host.unavailable_clipboard;
-            app.trace_job.start(alloc, taken, app_trace_job_runtime.traceSteps(clipboard)) catch |err| {
-                taken.deinit(alloc);
-                debug_trace.logf("core", "trace job could not start err={s}", .{@errorName(err)});
-                try write_trace_notice(app, .@"error", "Failed to build trace.");
-                return;
-            };
-            if (comptime @hasField(App, "status_note")) app.status_note.clear();
-            app.shell.render_requests.request(.footer);
-        }
-
-        /// Shows how a finished `/trace` job ended. The tick calls it.
-        pub fn collectTraceFacts(app: *App) !void {
-            if (comptime !@hasField(App, "trace_job")) return;
-            const result = app.trace_job.finished() orelse return;
-            defer {
-                const finished_wait = input_loop_guard.beginFinishedWait(app.trace_job.finished() != null);
-                app.trace_job.finish();
-                finished_wait.end();
-            }
-            app.shell.render_requests.request(.footer);
-            if (result.outcome == .build_failed) return write_trace_notice(app, .@"error", "Failed to build trace.");
-            const disposition = traceDisposition(result.outcome) orelse return;
-            if (try tracePathLine(app.alloc, disposition)) |line| {
-                defer app.alloc.free(line);
-                try app.writeDomainNotice(.{ .topic = "", .tone = .neutral, .body = line }, true);
-            }
-            const body = try format_trace_notice(app.alloc, disposition, result.crash);
-            defer app.alloc.free(body);
-            const tone: types.NoticeTone = switch (disposition) {
-                .copied_file, .saved => .neutral,
-                .copy_failed, .unavailable => .@"error",
-            };
-            try write_trace_notice(app, tone, body);
         }
 
         fn commandQuit(ctx: *anyopaque) !void {
@@ -866,7 +482,7 @@ pub fn Handlers(comptime App: type) type {
             return true;
         }
 
-        /// Rebuilds the open `/status` or `/permissions` panel when a running
+        /// Rebuilds the open `/status` panel when a running
         /// turn changed what it shows. Returns whether it did, so the footer
         /// repaints.
         pub fn collectInfoPanelFacts(app: *App) !bool {
@@ -877,20 +493,10 @@ pub fn Handlers(comptime App: type) type {
             const agent = agents.screenAgentOf(app);
             const next = (switch (shown.kind()) {
                 .status => try session_commands.Commands(App).refreshedStatusSnapshot(app, agent, shown),
-                .permissions => try session_commands.Commands(App).refreshedPermissionsSnapshot(app, agent, shown),
+                .permissions => null,
             }) orelse return false;
             panel.replace(next);
             return true;
-        }
-
-        fn commandAttachImage(ctx: *anyopaque, path: []const u8) !void {
-            const app: *App = @ptrCast(@alignCast(ctx));
-            try image_commands.Commands(App).attachPath(app, path);
-        }
-
-        fn commandManageImages(ctx: *anyopaque, rest: []const u8) !void {
-            const app: *App = @ptrCast(@alignCast(ctx));
-            try image_commands.Commands(App).managePending(app, agents.screenAgentOf(app), rest);
         }
 
         fn commandHandleModel(ctx: *anyopaque, query: []const u8) !void {
@@ -912,224 +518,6 @@ pub fn Handlers(comptime App: type) type {
                     app.shell.render_requests.request(.footer);
                 },
             }
-        }
-
-        /// Bare `/permissions` opens its panel and writes nothing to the
-        /// transcript; a subcommand changes the mode or a saved-session rule.
-        fn commandHandlePermissions(ctx: *anyopaque, rest: []const u8) !void {
-            const app: *App = @ptrCast(@alignCast(ctx));
-            const agent = agents.screenAgentOf(app);
-            if (std.mem.trim(u8, rest, " \t").len == 0) {
-                openInfoPanel(app, try session_commands.Commands(App).openPermissionsSnapshot(app, agent));
-                return;
-            }
-            if (try handlePermissionRuleManagement(app, agent, rest)) return;
-            try session_commands.Commands(App).handlePermissions(app, agent, rest);
-        }
-
-        fn handlePermissionRuleManagement(app: *App, agent: *AppAgent, rest: []const u8) !bool {
-            if (comptime !agents.hasAgentField(App, "approval_prompt") or
-                !agents.hasAgentField(App, "session_persistence") or
-                !@hasDecl(App, "preparePermissionStateAction"))
-            {
-                return false;
-            } else {
-                const trimmed = std.mem.trim(u8, rest, " \t");
-                const action = splitPermissionWord(trimmed) orelse return false;
-                const remember = std.ascii.eqlIgnoreCase(action.word, "remember");
-                const revoke = std.ascii.eqlIgnoreCase(action.word, "revoke");
-                if (!remember and !revoke) return false;
-                debug_trace.logf("permission", "event=rule_management_begin action={s}", .{action.word});
-                if (app_session_runtime.Runtime(App).activeSessionId(agent) == null) {
-                    try writePermissionManagementNotice(
-                        app,
-                        .@"error",
-                        "saved-session permission rules require an active saved session",
-                    );
-                    return true;
-                }
-                debug_trace.logf("permission", "event=rule_management_session_ready", .{});
-                if (agent.approval_prompt.isActive()) {
-                    try writePermissionManagementNotice(
-                        app,
-                        .warning,
-                        "finish the active permission prompt before managing saved-session rules",
-                    );
-                    return true;
-                }
-
-                debug_trace.logf("permission", "event=rule_management_snapshot_start", .{});
-                var snapshot = try agent.session.snapshotPermissionState(app.alloc);
-                defer snapshot.deinit(app.alloc);
-                debug_trace.logf("permission", "event=rule_management_snapshot_done rules={d}", .{snapshot.rules.items.len});
-                if (remember) {
-                    const decision_word = splitPermissionWord(action.rest) orelse {
-                        try writePermissionManagementUsage(app);
-                        return true;
-                    };
-                    const decision: session_permission_state.Decision =
-                        if (std.ascii.eqlIgnoreCase(decision_word.word, "allow"))
-                            .allow
-                        else if (std.ascii.eqlIgnoreCase(decision_word.word, "deny"))
-                            .deny
-                        else {
-                            try writePermissionManagementUsage(app);
-                            return true;
-                        };
-                    const tool_word = splitPermissionWord(decision_word.rest) orelse {
-                        try writePermissionManagementUsage(app);
-                        return true;
-                    };
-                    if (tool_word.rest.len == 0) {
-                        try writePermissionManagementUsage(app);
-                        return true;
-                    }
-                    var arena_state = std.heap.ArenaAllocator.init(app.alloc);
-                    defer arena_state.deinit();
-                    debug_trace.logf("permission", "event=rule_management_prepare_start tool={s}", .{tool_word.word});
-                    const prepared = app.preparePermissionStateAction(
-                        agent,
-                        arena_state.allocator(),
-                        .{
-                            .id = "permission-rule-management",
-                            .name = tool_word.word,
-                            .arguments_json = tool_word.rest,
-                        },
-                    ) catch {
-                        try writePermissionManagementNotice(
-                            app,
-                            .@"error",
-                            "could not prepare that exact permission action without executing it",
-                        );
-                        return true;
-                    };
-                    debug_trace.logf("permission", "event=rule_management_prepare_done kind={s}", .{@tagName(prepared.key.kind)});
-                    const existing = session_permission_state.ruleForKey(
-                        snapshot,
-                        prepared.key,
-                    );
-                    try agent.approval_prompt.syncRuleManagement(
-                        app.alloc,
-                        .{
-                            .id = debug_trace.nextStepId(),
-                            .label = if (decision == .allow)
-                                "Remember allow for this saved session"
-                            else
-                                "Remember deny for this saved session",
-                            .explanation = if (existing == null)
-                                "Confirm this exact saved-session permission rule. The action will not run."
-                            else
-                                "Confirm replacement of the existing exact saved-session rule. The action will not run.",
-                            .command = prepared.display_identity,
-                            .amendment_allowed = false,
-                            .confirmation_only = true,
-                        },
-                        .{ .set = .{
-                            .key = prepared.key,
-                            .display_identity = prepared.display_identity,
-                            .decision = decision,
-                            .expected_generation = if (existing) |rule|
-                                rule.generation
-                            else
-                                null,
-                        } },
-                    );
-                    debug_trace.logf("permission", "event=rule_management_prompt_published", .{});
-                    showNewApprovalPrompt(app);
-                    return true;
-                }
-
-                const id_word = splitPermissionWord(action.rest) orelse {
-                    try writePermissionManagementUsage(app);
-                    return true;
-                };
-                if (id_word.rest.len != 0) {
-                    try writePermissionManagementUsage(app);
-                    return true;
-                }
-                const raw_id = std.fmt.parseUnsigned(u64, id_word.word, 10) catch {
-                    try writePermissionManagementUsage(app);
-                    return true;
-                };
-                const rule = session_permission_state.ruleForId(
-                    snapshot,
-                    .{ .value = raw_id },
-                ) orelse {
-                    try writePermissionManagementNotice(
-                        app,
-                        .warning,
-                        "saved-session permission rule not found",
-                    );
-                    return true;
-                };
-                try agent.approval_prompt.syncRuleManagement(
-                    app.alloc,
-                    .{
-                        .id = debug_trace.nextStepId(),
-                        .label = "Revoke saved-session permission rule",
-                        .explanation = "Confirm revocation of this stored rule. No current action will be prepared or run.",
-                        .command = rule.display_identity,
-                        .amendment_allowed = false,
-                        .confirmation_only = true,
-                    },
-                    .{ .revoke = .{
-                        .id = rule.id,
-                        .expected_generation = rule.generation,
-                    } },
-                );
-                showNewApprovalPrompt(app);
-                return true;
-            }
-        }
-
-        /// A rule prompt is a new approval: what a frame showed of an
-        /// earlier one, whose id can be the same number, says nothing about
-        /// it, and its Confirm waits for its own frame
-        /// (`render_request.reasonsAffectApproval`).
-        fn showNewApprovalPrompt(app: *App) void {
-            if (comptime @hasField(App, "approval_screen")) app.approval_screen.clear();
-            app.shell.render_requests.request(.modal);
-        }
-
-        const PermissionWord = struct {
-            word: []const u8,
-            rest: []const u8,
-        };
-
-        fn splitPermissionWord(value: []const u8) ?PermissionWord {
-            const trimmed = std.mem.trim(u8, value, " \t");
-            if (trimmed.len == 0) return null;
-            const end = std.mem.findAny(u8, trimmed, " \t") orelse trimmed.len;
-            return .{
-                .word = trimmed[0..end],
-                .rest = std.mem.trim(u8, trimmed[end..], " \t"),
-            };
-        }
-
-        fn writePermissionManagementUsage(app: *App) !void {
-            // Usage lines name the command; a topic tag would repeat it.
-            try app.writeDomainNotice(.{
-                .topic = "",
-                .tone = .@"error",
-                .body = "usage: /permissions remember <allow|deny> <tool-name> <arguments-json>\n       /permissions revoke <rule-id>",
-            }, true);
-        }
-
-        fn writePermissionManagementNotice(
-            app: *App,
-            tone: types.NoticeTone,
-            body: []const u8,
-        ) !void {
-            try app.writeDomainNotice(.{
-                .topic = "permissions",
-                .tone = tone,
-                .body = body,
-            }, true);
-        }
-
-        fn commandHandleAllowlist(ctx: *anyopaque, rest: []const u8) !void {
-            const app: *App = @ptrCast(@alignCast(ctx));
-            try session_commands.Commands(App).handleAllowlist(app, agents.screenAgentOf(app), rest);
         }
 
         fn commandShowStats(ctx: *anyopaque) !void {
@@ -1417,25 +805,6 @@ pub fn Handlers(comptime App: type) type {
 
         fn openMonitorMenu(app: *App) !void {
             try app_monitor_runtime.Runtime(App).openMenu(app);
-        }
-
-        fn commandTrustFolder(ctx: *anyopaque, rest: []const u8) !void {
-            const app: *App = @ptrCast(@alignCast(ctx));
-            if (comptime !runtime_profile.allows(App, .mcp)) {
-                try app.writeDomainNotice(.{
-                    .topic = "mcp",
-                    .tone = .warning,
-                    .body = mcp_unavailable_notice,
-                }, true);
-                return;
-            }
-            if (comptime !@hasField(App, "mcp")) return;
-            // Every app with MCP has the /trust state; /trust grants trust only through it, after its check that the
-            // person, not fx's own agent, asks.
-            if (comptime !@hasField(App, "folder_trust")) return;
-            // The hook part runs on its own thread, and the tick shows what it found (collectFolderTrustFacts).
-            try app_folder_trust_runtime.run(app, &app.folder_trust, std.heap.c_allocator, rest, if (comptime experiment_build.included) hooksEnabled(app) else false);
-            app.shell.render_requests.request(.footer);
         }
 
         fn commandHandleMods(ctx: *anyopaque, rest: []const u8) !void {
@@ -1996,85 +1365,6 @@ pub fn Handlers(comptime App: type) type {
             return true;
         }
 
-        /// Copies one reply for `/copy` off the input loop
-        /// (`app_host_calls.zig`), and the tick says whether the clipboard
-        /// took it (`collectCopyFacts`). A test app with no jobs copies in
-        /// place.
-        fn copyReply(app: *App, text: []const u8) !void {
-            if (comptime @hasField(App, "host_calls")) {
-                var call = try app_host_calls.CopyText.init(app.clipboard(), text);
-                app.host_calls.copy.begin(app.alloc, call) catch |err| {
-                    call.deinit();
-                    debug_trace.logf("core", "copy not started err={s}", .{@errorName(err)});
-                    if (err == error.JobBusy) {
-                        return status_note.showOn(app, .{ .topic = "clipboard", .tone = .warning, .body = "/copy is still running. Wait for it to finish." });
-                    }
-                    return writeCopyNotice(app, false);
-                };
-                return;
-            }
-            try writeCopyNotice(app, app.clipboard().copy(text) catch false);
-        }
-
-        /// Says whether `/copy`'s clipboard took the reply, once it ended.
-        pub fn collectCopyFacts(app: *App) !void {
-            if (comptime !@hasField(App, "host_calls")) return;
-            var call = app.host_calls.copy.take() orelse return;
-            defer call.deinit();
-            try writeCopyNotice(app, call.copied);
-        }
-
-        fn writeCopyNotice(app: *App, copied: bool) !void {
-            if (!copied) {
-                try status_note.showOn(app, .{
-                    .topic = "clipboard",
-                    .tone = .@"error",
-                    .body = composer_clipboard.copy_failed_note,
-                });
-                return;
-            }
-            try status_note.showOn(app, .{
-                .topic = "clipboard",
-                .tone = .neutral,
-                .body = "Copied to clipboard.",
-            });
-        }
-
-        fn commandCopyLast(ctx: *anyopaque, target: []const u8) !void {
-            const app: *App = @ptrCast(@alignCast(ctx));
-            var buffer: [picker_state.max_copy_replies][]const u8 = undefined;
-            const replies = agents.screenAgentOf(app).session.copyReplies(&buffer);
-            if (replies.len == 0) {
-                try status_note.showOn(app, .{
-                    .topic = "clipboard",
-                    .tone = .neutral,
-                    .body = "No assistant reply to copy.",
-                });
-                return;
-            }
-            if (target.len == 0 or std.mem.eql(u8, target, "all")) return copyReply(app, replies[0]);
-            const targets = try copy_targets.collect(app.alloc, replies);
-            defer copy_targets.free(app.alloc, targets);
-            for (targets) |candidate| {
-                if (std.mem.eql(u8, candidate.name, target)) return copyReply(app, candidate.text);
-            }
-            try status_note.showOn(app, .{
-                .topic = "clipboard",
-                .tone = .@"error",
-                .body = "Copy target not found. Type /copy followed by a space to see targets.",
-            });
-        }
-
-        fn commandSubmitFeedback(ctx: *anyopaque) !void {
-            const app: *App = @ptrCast(@alignCast(ctx));
-            try handleFeedback(app);
-        }
-
-        fn commandCreateTrace(ctx: *anyopaque) !void {
-            const app: *App = @ptrCast(@alignCast(ctx));
-            try handleTraceReport(app);
-        }
-
         fn commandCompactHistory(ctx: *anyopaque) !void {
             const app: *App = @ptrCast(@alignCast(ctx));
             if (comptime @hasDecl(App, "request_context_compaction")) {
@@ -2103,142 +1393,6 @@ pub fn Handlers(comptime App: type) type {
 
         fn openSettingsMenu(app: *App) !void {
             app.input_runtime.settings_menu.open();
-        }
-
-        fn commandShowCredits(ctx: *anyopaque) !void {
-            const app: *App = @ptrCast(@alignCast(ctx));
-            // The lookup runs in a `std.Io` task so a slow Gateway or issuer
-            // never holds the input loop; `collectCreditsFacts` writes its result.
-            if (comptime @hasField(App, "credits_lookup") and !@import("builtin").single_threaded) {
-                return startCreditsLookup(app);
-            }
-            const input: gateway_provider.CreditsLookupInput = .{
-                .credential = app.auth.apiKey(),
-                .credential_source = if (comptime @hasDecl(@TypeOf(app.auth), "credentialSource"))
-                    app.auth.credentialSource()
-                else
-                    null,
-                .tenant = app.auth.gatewayTeam(),
-            };
-            var snapshot = app.creditsProvider().fetch(app.alloc, input);
-            defer snapshot.deinit(app.alloc);
-            try writeCreditsNotice(app, snapshot, .current_credential);
-        }
-
-        const CreditsLookupArgs = struct {
-            input: gateway_provider.CreditsLookupInput,
-            renewal: ?credits_lookup.Renewal,
-        };
-
-        fn creditsLookupArgs(app: *App) CreditsLookupArgs {
-            // A due token still names the session; the task renews it before
-            // asking for credits.
-            const queued = app.auth.queuedPromptCredential();
-            const source = app.auth.credentialSource();
-            const renewal: ?credits_lookup.Renewal = if (source) |active|
-                if (credentials.sourceRefreshable(active) and app.auth.credentialNeedsRefresh())
-                    .{ .transport = app.auth.oauthTransport(), .source = active, .account_id = app.auth.accountId() }
-                else
-                    null
-            else
-                null;
-            return .{
-                .input = .{
-                    .credential = if (queued) |credential| credential.api_key else null,
-                    .credential_source = source,
-                    .tenant = if (queued) |credential| credential.gateway_team else null,
-                },
-                .renewal = renewal,
-            };
-        }
-
-        fn startCreditsLookup(app: *App) !void {
-            const args = creditsLookupArgs(app);
-            const started = app.credits_lookup.start(app.creditsProvider(), args.input, args.renewal, tokenPassEpoch(app)) catch |err| {
-                if (err == error.OutOfMemory) return err;
-                debug_trace.logf("credits", "lookup start failed err={s}", .{@errorName(err)});
-                return app.writeDomainNotice(.{
-                    .topic = "credits",
-                    .tone = .@"error",
-                    .body = "fx could not start a background task to check credits. Try again.",
-                }, true);
-            };
-            try app.writeDomainNotice(.{
-                .topic = "credits",
-                .tone = .neutral,
-                .body = switch (started) {
-                    .started => "Checking credits…",
-                    .busy => "Credits are still loading.",
-                },
-            }, true);
-        }
-
-        /// Writes the `/credits` result once its background lookup finishes,
-        /// after adopting a credential the lookup renewed.
-        pub fn collectCreditsFacts(app: *App) !void {
-            if (comptime !@hasField(App, "credits_lookup")) return;
-            var result = app.credits_lookup.take() orelse return;
-            defer result.deinit();
-            if (result.renewed) |*renewed| try app.adoptRenewedCredential(renewed);
-            // A reply that started before the credential changed says
-            // nothing about the current team's Token Pass.
-            const current = result.epoch == tokenPassEpoch(app);
-            if (!current) debug_trace.logf("credits", "token pass reply ignored reason=credential_changed", .{});
-            try writeCreditsNotice(app, result.snapshot, if (current) .current_credential else .earlier_credential);
-        }
-
-        fn tokenPassEpoch(app: *App) u32 {
-            if (comptime !@hasField(App, "model_cache")) return 0;
-            return app.model_cache.token_pass_epoch;
-        }
-
-        /// Which credential a credits reply belongs to.
-        const ReplyFor = enum {
-            /// The credential fx uses now: the reply may update Token Pass state.
-            current_credential,
-            /// An earlier credential: show the reply, but it says nothing
-            /// about the current team.
-            earlier_credential,
-        };
-
-        /// Writes the credits notice, and records what it says about Token
-        /// Pass when it belongs to the current credential.
-        fn writeCreditsNotice(app: *App, snapshot: output_contracts.CreditsSnapshot, reply_for: ReplyFor) !void {
-            const text = snapshot.renderInteractiveBody(app.alloc) catch {
-                try app.writeDomainNotice(.{
-                    .topic = "credits",
-                    .tone = .@"error",
-                    .body = "Failed to render credits.",
-                }, true);
-                return;
-            };
-            defer app.alloc.free(text);
-            try app.writeDomainNotice(.{
-                .topic = "credits",
-                .tone = if (snapshot.err_message == null) .neutral else .@"error",
-                .body = text,
-            }, true);
-            if (reply_for == .earlier_credential) return;
-            if (comptime @hasField(App, "model_cache")) {
-                if (snapshot.err_message == null) {
-                    if (token_pass_check.answerOf(snapshot)) |answer| {
-                        token_pass_runtime.Runtime(App).record(app, answer, "credits");
-                    } else if (app.model_cache.tokenPassStatus() == .active) {
-                        // The team uses Token Pass, but this reply does not
-                        // mention Token Pass: point at the tab that has it.
-                        try app.writeDomainNotice(.{
-                            .topic = "credits",
-                            .tone = .neutral,
-                            .body = "Token Pass credit is a separate balance. See it in the Token Pass tab: " ++ token_pass.dashboard_url,
-                        }, true);
-                    }
-                }
-            }
-        }
-
-        fn commandPasteClipboard(ctx: *anyopaque) !void {
-            const app: *App = @ptrCast(@alignCast(ctx));
-            try image_commands.Commands(App).attachClipboard(app);
         }
 
         fn commandHandleFast(ctx: *anyopaque, rest: []const u8) !void {
@@ -2272,44 +1426,14 @@ pub fn Handlers(comptime App: type) type {
             try handleThemeCommand(app, rest);
         }
 
-        fn commandHandleShell(ctx: *anyopaque, rest: []const u8) !void {
+        fn commandHandleReload(ctx: *anyopaque, rest: []const u8) !void {
             const app: *App = @ptrCast(@alignCast(ctx));
-            try handleShellCommand(app, rest);
+            try handleReloadCommand(app, rest);
         }
 
         fn commandHandleSandbox(ctx: *anyopaque, rest: []const u8) !void {
             const app: *App = @ptrCast(@alignCast(ctx));
             try handleSandboxCommand(app, rest);
-        }
-
-        fn commandHandleWorkspace(ctx: *anyopaque, rest: []const u8) !void {
-            const app: *App = @ptrCast(@alignCast(ctx));
-            if (comptime !@hasDecl(App, "workspaceAccess")) {
-                try app.writeDomainNotice(.{
-                    .topic = "workspace",
-                    .tone = .@"error",
-                    .body = "Workspace access is unavailable in this runtime.",
-                }, true);
-                return;
-            }
-            if (std.mem.trim(u8, rest, " \t").len == 0) {
-                refreshWorkspaceAvailabilityForList(app) catch |err| {
-                    const reason = output_contracts.workspaceErrorMessage(err) orelse "workspace refresh failed";
-                    const message = try app.alloc.print("Workspace refresh rejected: {s}", .{reason});
-                    defer app.alloc.free(message);
-                    try app.writeDomainNotice(.{
-                        .topic = "workspace",
-                        .tone = .@"error",
-                        .body = message,
-                    }, true);
-                    return;
-                };
-                closeFooterMenus(app);
-                app.input_runtime.workspace_menu.open();
-                app.shell.render_requests.request(.footer);
-                return;
-            }
-            try handleWorkspaceCommand(app, rest);
         }
 
         fn commandShowVersion(ctx: *anyopaque) !void {
@@ -2337,167 +1461,6 @@ pub fn Handlers(comptime App: type) type {
             }, true);
         }
     };
-}
-
-test "workspace slash parser preserves paths with spaces and rejects incomplete actions" {
-    try std.testing.expect((try parseWorkspaceCommand("")) == null);
-    try std.testing.expect((try parseWorkspaceCommand(" list ")) == null);
-    switch ((try parseWorkspaceCommand("clear")).?) {
-        .clear => {},
-        else => return error.TestExpectedEqual,
-    }
-    switch ((try parseWorkspaceCommand(" add /tmp/shared project ")).?) {
-        .add => |path| try std.testing.expectEqualStrings("/tmp/shared project", path),
-        else => return error.TestExpectedEqual,
-    }
-    switch ((try parseWorkspaceCommand("remove\t/tmp/shared project")).?) {
-        .remove => |path| try std.testing.expectEqualStrings("/tmp/shared project", path),
-        else => return error.TestExpectedEqual,
-    }
-    try std.testing.expectError(error.InvalidWorkspaceCommand, parseWorkspaceCommand("add"));
-    try std.testing.expectError(error.InvalidWorkspaceCommand, parseWorkspaceCommand("remove"));
-    try std.testing.expectError(error.InvalidWorkspaceCommand, parseWorkspaceCommand("unknown"));
-}
-
-test "workspace mutation admission rejects queue-zero processing gap" {
-    const alloc = std.testing.allocator;
-    var app = struct {
-        main_agent: struct {
-            stream: struct { active: bool = false } = .{},
-            worker: worker_runtime.WorkerRuntime = .{},
-        } = .{},
-
-        pub fn agent(self: anytype) @TypeOf(&self.main_agent) {
-            return &self.main_agent;
-        }
-    }{};
-    defer app.agent().worker.deinit(alloc);
-
-    try app.agent().worker.enqueuePrompt(alloc, .{
-        .author = .user,
-        .prompt = try alloc.dupe(u8, "active turn"),
-        .images = &.{},
-        .model = try alloc.dupe(u8, "test-model"),
-        .api_key = try alloc.dupe(u8, "test-key"),
-        .permission_mode = .auto,
-        .history = try alloc.alloc(types.HistoryTurn, 0),
-        .grants = try alloc.alloc(types.PermissionGrant, 0),
-    });
-    const active = (try app.agent().worker.waitAndTakeNextPrompt(alloc)).?;
-    defer worker_runtime.freeQueuedPrompt(alloc, active);
-
-    try std.testing.expectEqual(@as(usize, 0), app.agent().worker.queuedPromptCount());
-    try std.testing.expect(!tryBeginWorkspaceMutation(&app));
-
-    app.agent().worker.finishProcessing();
-    try std.testing.expect(tryBeginWorkspaceMutation(&app));
-    app.agent().worker.releaseTurnStartHold();
-}
-
-test "workspace list refresh waits for an idle turn" {
-    const alloc = std.testing.allocator;
-    const TestApp = struct {
-        main_agent: struct {
-            stream: struct { active: bool = false } = .{},
-            worker: worker_runtime.WorkerRuntime = .{},
-        } = .{},
-        available: bool = true,
-        active: bool = true,
-        index_refresh_count: usize = 0,
-
-        pub fn refreshWorkspaceAccess(self: *@This()) !bool {
-            self.available = false;
-            self.active = false;
-            self.index_refresh_count += 1;
-            return true;
-        }
-
-        pub fn agent(self: anytype) @TypeOf(&self.main_agent) {
-            return &self.main_agent;
-        }
-    };
-    var app = TestApp{};
-    defer app.agent().worker.deinit(alloc);
-
-    app.agent().stream.active = true;
-    try refreshWorkspaceAvailabilityForList(&app);
-    try std.testing.expect(app.available);
-    try std.testing.expect(app.active);
-    try std.testing.expectEqual(@as(usize, 0), app.index_refresh_count);
-
-    app.agent().stream.active = false;
-    try app.agent().worker.enqueuePrompt(alloc, .{
-        .author = .user,
-        .prompt = try alloc.dupe(u8, "active turn"),
-        .images = &.{},
-        .model = try alloc.dupe(u8, "test-model"),
-        .api_key = try alloc.dupe(u8, "test-key"),
-        .permission_mode = .auto,
-        .history = try alloc.alloc(types.HistoryTurn, 0),
-        .grants = try alloc.alloc(types.PermissionGrant, 0),
-    });
-    const queued = (try app.agent().worker.waitAndTakeNextPrompt(alloc)).?;
-    defer worker_runtime.freeQueuedPrompt(alloc, queued);
-
-    try refreshWorkspaceAvailabilityForList(&app);
-    try std.testing.expect(app.available);
-    try std.testing.expect(app.active);
-    try std.testing.expectEqual(@as(usize, 0), app.index_refresh_count);
-
-    app.agent().worker.finishProcessing();
-    try refreshWorkspaceAvailabilityForList(&app);
-    try std.testing.expect(!app.available);
-    try std.testing.expect(!app.active);
-    try std.testing.expectEqual(@as(usize, 1), app.index_refresh_count);
-}
-
-test "workspace list reports refresh rejection without replacing access" {
-    const alloc = std.testing.allocator;
-    const Access = @import("../workspace/workspace_access.zig").WorkspaceAccess;
-    const TestApp = struct {
-        alloc: std.mem.Allocator,
-        workspace_root: []const u8 = "/tmp/workspace",
-        main_agent: struct {
-            stream: struct { active: bool = false } = .{},
-            worker: worker_runtime.WorkerRuntime = .{},
-        } = .{},
-        access: Access = .{},
-        transcript: std.ArrayList(u8) = .empty,
-        last_tone: ?types.NoticeTone = null,
-
-        fn deinit(self: *@This()) void {
-            self.agent().worker.deinit(self.alloc);
-            self.transcript.deinit(self.alloc);
-        }
-
-        pub fn refreshWorkspaceAccess(_: *@This()) !bool {
-            return error.TooManyDirectories;
-        }
-
-        pub fn workspaceAccess(self: *@This()) *const Access {
-            return &self.access;
-        }
-
-        fn installWorkspaceAccess(_: *@This(), _: *Access) bool {
-            return false;
-        }
-
-        pub noinline fn writeDomainNotice(self: *@This(), notice: types.SemanticNotice, _: bool) !void {
-            self.last_tone = notice.tone;
-            try self.transcript.appendSlice(self.alloc, notice.body);
-        }
-
-        pub fn agent(self: anytype) @TypeOf(&self.main_agent) {
-            return &self.main_agent;
-        }
-    };
-
-    var app = TestApp{ .alloc = alloc };
-    defer app.deinit();
-    try handleWorkspaceCommand(&app, "");
-    try std.testing.expectEqual(types.NoticeTone.@"error", app.last_tone.?);
-    try std.testing.expect(std.mem.find(u8, app.transcript.items, "Workspace refresh rejected: additional directory limit reached") != null);
-    try std.testing.expectEqual(@as(usize, 0), app.access.entries.len);
 }
 
 fn handleRenameCommand(app: anytype, rest: []const u8) !void {
@@ -2577,11 +1540,16 @@ fn parseStatuslineItem(raw: []const u8) ?config_runtime.StatuslineItem {
     return null;
 }
 
+test "statusline accepts folder as its directory segment" {
+    try std.testing.expectEqual(config_runtime.StatuslineItem.folder, parseStatuslineItem(" folder ").?);
+    try std.testing.expect(parseStatuslineItem("workspace") == null);
+}
+
 fn statuslineItemForSetting(setting: settings_catalog.SettingId) ?config_runtime.StatuslineItem {
     return switch (setting) {
         .statusline_context => .context,
         .statusline_session => .session,
-        .statusline_workspace => .workspace,
+        .statusline_folder => .folder,
         else => null,
     };
 }
@@ -2591,7 +1559,7 @@ fn statuslineSetting(item: config_runtime.StatuslineItem) settings_catalog.Setti
     return switch (item) {
         .context => .statusline_context,
         .session => .statusline_session,
-        .workspace => .statusline_workspace,
+        .folder => .statusline_folder,
     };
 }
 
@@ -2600,7 +1568,7 @@ fn statuslineItemEnabled(app: anytype, item: config_runtime.StatuslineItem) bool
     return switch (item) {
         .context => app.statusline_context,
         .session => app.statusline_session,
-        .workspace => if (comptime @hasField(App, "workspace_identity"))
+        .folder => if (comptime @hasField(App, "workspace_identity"))
             app.workspace_identity.enabled
         else
             false,
@@ -2613,7 +1581,7 @@ fn assignStatuslineItem(app: anytype, item: config_runtime.StatuslineItem, enabl
     switch (item) {
         .context => app.statusline_context = enabled,
         .session => app.statusline_session = enabled,
-        .workspace => if (comptime @hasField(App, "workspace_identity")) {
+        .folder => if (comptime @hasField(App, "workspace_identity")) {
             app.workspace_identity.enabled = enabled;
         },
     }
@@ -2667,7 +1635,7 @@ fn handleStatuslineCommand(app: anytype, rest: []const u8) !void {
         try app.writeDomainNotice(.{
             .topic = "",
             .tone = .@"error",
-            .body = "usage: /statusline [context|session|workspace]",
+            .body = "usage: /statusline [context|session|folder]",
         }, true);
         return;
     };
@@ -2978,7 +1946,7 @@ pub fn settingsCatalogSnapshotFrom(app: anytype, screen_capabilities: ?model_cap
     if (comptime @hasField(App, "statusline_session")) snapshot.statusline_session = app.statusline_session;
     if (comptime @hasField(App, "session_title_generation")) snapshot.session_titles = app.session_title_generation;
     if (comptime @hasField(App, "rex_session_rename_enabled")) snapshot.rex_session_rename = app.rex_session_rename_enabled;
-    if (comptime @hasField(App, "workspace_identity")) snapshot.statusline_workspace = app.workspace_identity.enabled;
+    if (comptime @hasField(App, "workspace_identity")) snapshot.statusline_folder = app.workspace_identity.enabled;
     if (comptime @hasField(App, "prompt_history")) snapshot.prompt_history = app.prompt_history.enabled;
     if (comptime @hasDecl(App, "notificationPreferences")) {
         const notifications = app.notificationPreferences();
@@ -2993,7 +1961,7 @@ pub fn settingsCatalogSnapshotFrom(app: anytype, screen_capabilities: ?model_cap
 
 pub fn applySettingsCatalogMenuChange(app: anytype, change: settings_catalog.Change) !void {
     switch (change.setting) {
-        .statusline_context, .statusline_session, .statusline_workspace => {
+        .statusline_context, .statusline_session, .statusline_folder => {
             const enabled = parseOnOff(change.value) orelse return error.InvalidSettingsCatalogValue;
             try applyStatuslineItem(
                 app,
@@ -3042,7 +2010,7 @@ test "the /settings effort notice draws escapes in the model id as text" {
 pub fn applySettingsCatalogChange(app: anytype, change: settings_catalog.Change) !void {
     switch (change.setting) {
         .model => unreachable,
-        .statusline_context, .statusline_session, .statusline_workspace => {
+        .statusline_context, .statusline_session, .statusline_folder => {
             const enabled = parseOnOff(change.value) orelse return error.InvalidSettingsCatalogValue;
             const item = statuslineItemForSetting(change.setting).?;
             if (enabled != statuslineItemEnabled(app, item)) {
@@ -3089,7 +2057,7 @@ pub fn applySettingsCatalogChange(app: anytype, change: settings_catalog.Change)
             const enabled = parseOnOff(change.value) orelse return error.InvalidSettingsCatalogValue;
             try session_commands.Commands(@TypeOf(app.*)).setUltrafastMode(app, agents.screenAgentOf(app), enabled);
         },
-        .permission_mode => try session_commands.Commands(@TypeOf(app.*)).handlePermissions(app, agents.screenAgentOf(app), change.value),
+        .permission_mode => return error.InvalidSettingsCatalogValue,
         .sound_level => try handleNotificationsCommand(app, change.value),
         .prompt_history => try session_commands.Commands(@TypeOf(app.*)).handleHistory(app, change.value),
         .rex_session_rename => {
@@ -3208,7 +2176,7 @@ fn finishGatedSetting(app: anytype, taken: *app_hook_gate_runtime.Taken) !void {
 /// The apply step of a setting after its hooks allowed it: the same steps the synchronous path takes.
 fn applySettingFromGate(app: anytype, change: setting_change.SettingChange) !void {
     switch (change.setting) {
-        .statusline_context, .statusline_session, .statusline_workspace => try applyStatuslineItemNow(
+        .statusline_context, .statusline_session, .statusline_folder => try applyStatuslineItemNow(
             app,
             statuslineItemForSetting(change.setting).?,
             try onOffValue(change.value),
@@ -3240,60 +2208,6 @@ fn parseOnOff(value: []const u8) ?bool {
 }
 
 const SurfaceOnlyApp = struct {};
-
-const CreditsCommandFakeApp = struct {
-    const FakeAuth = struct {
-        fn apiKey(_: *const FakeAuth) ?[]const u8 {
-            return "credential";
-        }
-
-        fn gatewayTeam(_: *const FakeAuth) ?[]const u8 {
-            return "tenant";
-        }
-    };
-
-    alloc: std.mem.Allocator,
-    auth: FakeAuth = .{},
-    calls: usize = 0,
-    saw_expected_input: bool = false,
-    notice_body: std.ArrayList(u8) = .empty,
-    notice_topic: ?[]const u8 = null,
-    notice_tone: ?types.NoticeTone = null,
-
-    fn deinit(self: *CreditsCommandFakeApp) void {
-        self.notice_body.deinit(self.alloc);
-    }
-
-    fn creditsProvider(self: *CreditsCommandFakeApp) gateway_provider.CreditsProvider {
-        return .{
-            .context = self,
-            .fetch_fn = fetchCredits,
-        };
-    }
-
-    fn fetchCredits(
-        raw: ?*anyopaque,
-        alloc: std.mem.Allocator,
-        input: gateway_provider.CreditsLookupInput,
-    ) output_contracts.CreditsSnapshot {
-        const self: *CreditsCommandFakeApp = @ptrCast(@alignCast(raw.?));
-        self.calls += 1;
-        self.saw_expected_input =
-            std.mem.eql(u8, input.credential orelse "", "credential") and
-            std.mem.eql(u8, input.tenant orelse "", "tenant");
-        return .{ .balance = alloc.dupe(u8, "10") catch null };
-    }
-
-    pub noinline fn writeDomainNotice(
-        self: *CreditsCommandFakeApp,
-        notice: types.SemanticNotice,
-        _: bool,
-    ) !void {
-        self.notice_topic = notice.topic;
-        self.notice_tone = notice.tone;
-        try self.notice_body.appendSlice(self.alloc, notice.body);
-    }
-};
 
 test "sound command parses toggle and off/on/max levels" {
     try std.testing.expectEqual(ParsedSoundCommand.toggle, parseSoundCommand("  \t"));
@@ -3394,81 +2308,6 @@ test "a /hook test whose cancel flag lands after its last check shows the cancel
     try std.testing.expect(std.mem.find(u8, app.shown.items, "No hook matched") == null);
     try std.testing.expect(std.mem.find(u8, app.shown.items, "/hook test was cancelled. Its hooks were stopped.") != null);
 }
-
-const ClipboardCommandFakeApp = struct {
-    const CopyOutcome = enum {
-        copied,
-        unavailable,
-        failed,
-    };
-
-    const Session = struct {
-        replies: []const []const u8 = &.{},
-
-        fn copyReplies(self: *const Session, buffer: [][]const u8) []const []const u8 {
-            var count: usize = 0;
-            var i = self.replies.len;
-            while (i > 0 and count < buffer.len) {
-                i -= 1;
-                if (self.replies[i].len == 0) continue;
-                buffer[count] = self.replies[i];
-                count += 1;
-            }
-            return buffer[0..count];
-        }
-    };
-
-    alloc: std.mem.Allocator = std.testing.allocator,
-    main_agent: struct {
-        session: Session = .{},
-    } = .{},
-    copy_outcome: CopyOutcome = .copied,
-    copy_calls: usize = 0,
-    copied_text: ?[]u8 = null,
-    last_topic: ?[]const u8 = null,
-    last_tone: ?types.NoticeTone = null,
-    last_body: ?[]const u8 = null,
-
-    pub fn clipboard(self: *ClipboardCommandFakeApp) host.Clipboard {
-        return .{
-            .context = self,
-            .copy_fn = copy,
-        };
-    }
-
-    fn copy(raw_context: ?*anyopaque, text: []const u8) host.ClipboardError!bool {
-        const self: *ClipboardCommandFakeApp = @ptrCast(@alignCast(raw_context.?));
-        self.copy_calls += 1;
-        switch (self.copy_outcome) {
-            .copied => {
-                const copied = self.alloc.dupe(u8, text) catch return error.CopyFailed;
-                if (self.copied_text) |previous| self.alloc.free(previous);
-                self.copied_text = copied;
-                return true;
-            },
-            .unavailable => return false,
-            .failed => return error.CopyFailed,
-        }
-    }
-
-    fn deinit(self: *ClipboardCommandFakeApp) void {
-        if (self.copied_text) |text| self.alloc.free(text);
-    }
-
-    pub noinline fn writeDomainNotice(
-        self: *ClipboardCommandFakeApp,
-        notice: types.SemanticNotice,
-        _: bool,
-    ) !void {
-        self.last_topic = notice.topic;
-        self.last_tone = notice.tone;
-        self.last_body = notice.body;
-    }
-
-    pub fn agent(self: anytype) @TypeOf(&self.main_agent) {
-        return &self.main_agent;
-    }
-};
 
 const SkillsInstallReplayApp = struct {
     main_agent: struct {} = .{},
@@ -3654,121 +2493,6 @@ fn writeTempSkillFile(tmp: *std.testing.TmpDir, sub_path: []const u8, content: [
     try file.writeStreamingAll(io_mod.getIo(), content);
 }
 
-test {
-    _ = trace_report;
-}
-
-test "trace notice distinguishes file outcomes without a feedback CTA" {
-    const report_path = "/tmp/trace.jsonl";
-    const cases = [_]struct {
-        disposition: TraceReportDisposition,
-        expected: []const u8,
-    }{
-        .{
-            .disposition = .{ .copied_file = report_path },
-            .expected = "Trace copied to clipboard. Review and redact it before sharing.",
-        },
-        .{
-            .disposition = .{ .copy_failed = report_path },
-            .expected = "Clipboard copy failed. Trace saved. Review and redact it before sharing.",
-        },
-        .{
-            .disposition = .{ .saved = report_path },
-            .expected = "Trace saved. Review and redact it before sharing.",
-        },
-        .{
-            .disposition = .{ .unavailable = .{ .reason = .missing_folder, .error_name = "FileNotFound" } },
-            .expected = "Could not create trace: the temp folder does not exist.",
-        },
-    };
-
-    for (cases) |case| {
-        const body = try format_trace_notice(std.testing.allocator, case.disposition, null);
-        defer std.testing.allocator.free(body);
-        try std.testing.expectEqualStrings(case.expected, body);
-        try std.testing.expect(std.mem.find(u8, body, "feedback") == null);
-        try std.testing.expect(std.mem.find(u8, body, "Report issue") == null);
-    }
-}
-
-test "only a saved trace gets a transcript line, which names its whole path" {
-    const report_path = "/Users/example/.fx/traces/fx-trace-2026-12-12-185952-cb5dae1b0061.jsonl";
-    for ([_]TraceReportDisposition{ .{ .saved = report_path }, .{ .copy_failed = report_path } }) |disposition| {
-        const line = (try tracePathLine(std.testing.allocator, disposition)).?;
-        defer std.testing.allocator.free(line);
-        try std.testing.expectEqualStrings("Trace saved at " ++ report_path ++ ".", line);
-    }
-    try std.testing.expect(try tracePathLine(std.testing.allocator, .{ .copied_file = report_path }) == null);
-}
-
-test "a trace that could not be written names its cause in the status line and its folder and fix in the transcript" {
-    const folder = trace_report.traceFolder();
-    const set_tmpdir = "Set TMPDIR to a folder that you can write to, then run /trace again.";
-    const cases = [_]struct {
-        failed: app_trace_job_runtime.WriteFailed,
-        status: []const u8,
-        detail: []const u8,
-        fix: []const u8,
-    }{
-        .{ .failed = .{ .reason = .missing_folder, .error_name = "FileNotFound" }, .status = "Could not create trace: the temp folder does not exist.", .detail = "the folder does not exist", .fix = set_tmpdir },
-        .{ .failed = .{ .reason = .not_folder, .error_name = "NotDir" }, .status = "Could not create trace: the temp path is not a folder.", .detail = "it is not a folder", .fix = set_tmpdir },
-        .{ .failed = .{ .reason = .no_permission, .error_name = "AccessDenied" }, .status = "Could not create trace: fx cannot write to the temp folder.", .detail = "fx cannot write to it", .fix = set_tmpdir },
-        .{ .failed = .{ .reason = .disk_full, .error_name = "NoSpaceLeft" }, .status = "Could not create trace: the disk is full.", .detail = "the disk is full", .fix = "Free some disk space, then run /trace again." },
-        .{ .failed = .{ .reason = .other, .error_name = "InputOutput" }, .status = "Could not create trace (error: InputOutput).", .detail = "InputOutput", .fix = "Run /trace again. If it fails again, set TMPDIR to another folder." },
-    };
-    for (cases) |case| {
-        const body = try format_trace_notice(std.testing.allocator, .{ .unavailable = case.failed }, null);
-        defer std.testing.allocator.free(body);
-        try std.testing.expectEqualStrings(case.status, body);
-        const line = (try tracePathLine(std.testing.allocator, .{ .unavailable = case.failed })).?;
-        defer std.testing.allocator.free(line);
-        const expected = try std.testing.allocator.print("Could not create trace in {s}: {s}. {s}", .{ folder, case.detail, case.fix });
-        defer std.testing.allocator.free(expected);
-        try std.testing.expectEqualStrings(expected, line);
-    }
-}
-
-test "a trace's path and folder reach the transcript with their terminal escapes shown, not sent" {
-    var environ = std.process.Environ.Map.init(std.testing.allocator);
-    defer environ.deinit();
-    io_mod.setEnvironMap(&environ);
-    defer io_mod.resetEnvironForTest();
-    try environ.put("TMPDIR", "/tmp/\x1b[31mred");
-
-    const saved = (try tracePathLine(std.testing.allocator, .{ .saved = "/tmp/\x1b[31mred/fx-trace.jsonl" })).?;
-    defer std.testing.allocator.free(saved);
-    try std.testing.expectEqualStrings("Trace saved at /tmp/\\x1b[31mred/fx-trace.jsonl.", saved);
-
-    const failed = (try tracePathLine(std.testing.allocator, .{ .unavailable = .{ .reason = .missing_folder, .error_name = "FileNotFound" } })).?;
-    defer std.testing.allocator.free(failed);
-    try std.testing.expectEqualStrings(
-        "Could not create trace in /tmp/\\x1b[31mred: the folder does not exist. Set TMPDIR to a folder that you can write to, then run /trace again.",
-        failed,
-    );
-}
-
-test "trace notice says when the trace includes a crash report and when it was saved" {
-    const report_path = "/tmp/trace.jsonl";
-    const timed: trace_report.IncludedCrash = .{ .at_ms = 1_794_966_120_000 };
-    const saved = try format_trace_notice(std.testing.allocator, .{ .saved = report_path }, timed);
-    defer std.testing.allocator.free(saved);
-    try std.testing.expectEqualStrings(
-        "Trace saved. Review and redact it before sharing. Includes the crash report from 2026-11-18 01:42 UTC.",
-        saved,
-    );
-
-    const unavailable = try format_trace_notice(std.testing.allocator, .{ .unavailable = .{ .reason = .not_folder, .error_name = "NotDir" } }, timed);
-    defer std.testing.allocator.free(unavailable);
-    try std.testing.expectEqualStrings("Could not create trace: the temp path is not a folder.", unavailable);
-
-    const copied = try format_trace_notice(std.testing.allocator, .{ .copied_file = report_path }, timed);
-    defer std.testing.allocator.free(copied);
-    try std.testing.expectEqualStrings(
-        "Trace copied to clipboard. Review and redact it before sharing. Includes the crash report from 2026-11-18 01:42 UTC.",
-        copied,
-    );
-}
-
 test "app_commands exposes active handler API surface" {
     const HandlerSurface = Handlers(SurfaceOnlyApp);
 
@@ -3783,115 +2507,6 @@ test "app_commands exposes active handler API surface" {
     try std.testing.expect(handlers_info.return_type.? == command_router.CommandHandlers);
 }
 
-test "credits command renders through the composed provider" {
-    var app = CreditsCommandFakeApp{ .alloc = std.testing.allocator };
-    defer app.deinit();
-
-    try Handlers(CreditsCommandFakeApp).commandShowCredits(@ptrCast(&app));
-
-    try std.testing.expectEqual(@as(usize, 1), app.calls);
-    try std.testing.expect(app.saw_expected_input);
-    try std.testing.expectEqualStrings("credits", app.notice_topic.?);
-    try std.testing.expectEqual(types.NoticeTone.neutral, app.notice_tone.?);
-    try std.testing.expectEqualStrings("balance=10", app.notice_body.items);
-}
-
-/// An app whose `/credits` lookup answers that the team has Token Pass, for
-/// the credential epoch in `collectCreditsFacts`.
-const TokenPassReplyFakeApp = struct {
-    const FakeModelCache = struct {
-        token_pass_epoch: u32 = 0,
-        status: token_pass.Status = .unknown,
-
-        fn tokenPassStatus(self: *const FakeModelCache) token_pass.Status {
-            return self.status;
-        }
-
-        pub fn observeTokenPassAnswer(self: *FakeModelCache, answer: token_pass.Answer, _: []const u8) void {
-            self.status = if (answer == .has_pass) .active else .unknown;
-        }
-    };
-
-    alloc: std.mem.Allocator,
-    credits_lookup: credits_lookup.Lookup = .{},
-    model_cache: FakeModelCache = .{},
-    fetches: std.atomic.Value(usize) = .init(0),
-    notices: usize = 0,
-
-    fn deinit(self: *TokenPassReplyFakeApp) void {
-        self.credits_lookup.deinit();
-    }
-
-    fn creditsProvider(self: *TokenPassReplyFakeApp) gateway_provider.CreditsProvider {
-        return .{ .context = self, .fetch_fn = fetchCredits };
-    }
-
-    fn fetchCredits(
-        raw: ?*anyopaque,
-        alloc: std.mem.Allocator,
-        _: gateway_provider.CreditsLookupInput,
-    ) output_contracts.CreditsSnapshot {
-        const self: *TokenPassReplyFakeApp = @ptrCast(@alignCast(raw.?));
-        _ = self.fetches.fetchAdd(1, .seq_cst);
-        return .{
-            .balance = alloc.dupe(u8, "10") catch null,
-            .token_pass = .{ .remaining = alloc.dupe(u8, "79.9") catch "" },
-        };
-    }
-
-    fn adoptRenewedCredential(_: *TokenPassReplyFakeApp, _: *const credentials.Credential) !void {}
-
-    pub fn writeDomainNotice(self: *TokenPassReplyFakeApp, _: types.SemanticNotice, _: bool) !void {
-        self.notices += 1;
-    }
-
-    /// Starts a `/credits` lookup for the current credential.
-    fn startLookup(self: *TokenPassReplyFakeApp) !void {
-        try std.testing.expectEqual(credits_lookup.Start.started, try self.credits_lookup.start(
-            self.creditsProvider(),
-            .{ .credential = null, .tenant = null },
-            null,
-            self.model_cache.token_pass_epoch,
-        ));
-    }
-
-    /// Runs the event loop's credits step until the lookup's reply is taken.
-    fn collectReply(self: *TokenPassReplyFakeApp) !void {
-        while (self.credits_lookup.task != null) {
-            try Handlers(TokenPassReplyFakeApp).collectCreditsFacts(self);
-            std.Thread.yield() catch {};
-        }
-    }
-};
-
-test "a Token Pass reply for an earlier credential does not speak for the current one" {
-    if (@import("builtin").single_threaded) return error.SkipZigTest;
-    var app = TokenPassReplyFakeApp{ .alloc = std.testing.allocator };
-    defer app.deinit();
-
-    try app.startLookup();
-    // A login or team change while the lookup runs moves to a new epoch.
-    app.model_cache.token_pass_epoch += 1;
-    try app.collectReply();
-
-    // The reply still shows, but it records nothing for the new team.
-    try std.testing.expectEqual(token_pass.Status.unknown, app.model_cache.tokenPassStatus());
-    try std.testing.expect(app.notices >= 1);
-    try std.testing.expectEqual(@as(usize, 1), app.fetches.load(.seq_cst));
-}
-
-test "a Token Pass reply for the current credential records that the team has Token Pass" {
-    if (@import("builtin").single_threaded) return error.SkipZigTest;
-    var app = TokenPassReplyFakeApp{ .alloc = std.testing.allocator };
-    defer app.deinit();
-
-    try app.startLookup();
-    try app.collectReply();
-
-    try std.testing.expectEqual(token_pass.Status.active, app.model_cache.tokenPassStatus());
-    try std.testing.expectEqual(@as(usize, 1), app.fetches.load(.seq_cst));
-}
-
 test "app_commands routes clear through carry-forward session reset" {
     var app = ClearCommandFakeApp{};
 
@@ -3899,85 +2514,6 @@ test "app_commands routes clear through carry-forward session reset" {
 
     try std.testing.expectEqual(@as(usize, 1), app.clear_count);
     try std.testing.expectEqual(@as(usize, 0), app.reset_count);
-}
-
-test "copy command routes exact reply bytes through the host clipboard" {
-    var app = ClipboardCommandFakeApp{
-        .main_agent = .{ .session = .{ .replies = &.{ "older", "reply\nwith exact bytes", "" } } },
-    };
-    defer app.deinit();
-
-    for ([_][]const u8{ "", "all" }) |target| {
-        try Handlers(ClipboardCommandFakeApp).commandCopyLast(@ptrCast(&app), target);
-        try std.testing.expectEqualStrings("reply\nwith exact bytes", app.copied_text.?);
-        try std.testing.expectEqualStrings("clipboard", app.last_topic.?);
-        try std.testing.expectEqual(types.NoticeTone.neutral, app.last_tone.?);
-        try std.testing.expectEqualStrings("Copied to clipboard.", app.last_body.?);
-    }
-    try std.testing.expectEqual(@as(usize, 2), app.copy_calls);
-}
-
-test "copy command selects scanner targets from the three latest nonempty replies" {
-    var app = ClipboardCommandFakeApp{
-        .main_agent = .{ .session = .{ .replies = &.{
-            "```\nexcluded\n```\n",
-            "```\nrepeated\nthird\n```\n",
-            "```\nrepeated\nsecond\n```\n",
-            "",
-            "```\nrepeated\nfirst\n```\n",
-        } } },
-    };
-    defer app.deinit();
-    for ([_][]const u8{ "code_repeated", "code_repeated_2", "code_repeated_3" }, [_][]const u8{ "repeated\nfirst\n", "repeated\nsecond\n", "repeated\nthird\n" }) |target, expected| {
-        try Handlers(ClipboardCommandFakeApp).commandCopyLast(@ptrCast(&app), target);
-        try std.testing.expectEqualStrings(expected, app.copied_text.?);
-    }
-    try std.testing.expectEqual(@as(usize, 3), app.copy_calls);
-    for ([_][]const u8{ "code_excluded", "missing" }) |target| {
-        try Handlers(ClipboardCommandFakeApp).commandCopyLast(@ptrCast(&app), target);
-        try std.testing.expectEqual(types.NoticeTone.@"error", app.last_tone.?);
-        try std.testing.expectEqualStrings("Copy target not found. Type /copy followed by a space to see targets.", app.last_body.?);
-    }
-    try std.testing.expectEqual(@as(usize, 3), app.copy_calls);
-}
-
-test "copy command copies deindented nested python" {
-    var app = ClipboardCommandFakeApp{
-        .main_agent = .{ .session = .{ .replies = &.{
-            "- Parent\n  - nested\n    > ```python\n    > if True:\n    >     print(2)\n    > ```\n",
-        } } },
-    };
-    defer app.deinit();
-
-    try Handlers(ClipboardCommandFakeApp).commandCopyLast(@ptrCast(&app), "code_if_true");
-    try std.testing.expectEqual(@as(usize, 1), app.copy_calls);
-    try std.testing.expectEqualStrings("if True:\n    print(2)\n", app.copied_text.?);
-    try std.testing.expectEqual(types.NoticeTone.neutral, app.last_tone.?);
-}
-
-test "copy command reports missing replies and host failures" {
-    var app = ClipboardCommandFakeApp{};
-    defer app.deinit();
-
-    for ([_][]const u8{ "", "all", "missing" }) |target| {
-        try Handlers(ClipboardCommandFakeApp).commandCopyLast(@ptrCast(&app), target);
-        try std.testing.expectEqual(@as(usize, 0), app.copy_calls);
-        try std.testing.expectEqual(types.NoticeTone.neutral, app.last_tone.?);
-        try std.testing.expectEqualStrings("No assistant reply to copy.", app.last_body.?);
-    }
-
-    app.agent().session.replies = &.{"reply"};
-    for ([_]ClipboardCommandFakeApp.CopyOutcome{ .unavailable, .failed }) |outcome| {
-        app.copy_outcome = outcome;
-        app.last_tone = null;
-        app.last_body = null;
-
-        try Handlers(ClipboardCommandFakeApp).commandCopyLast(@ptrCast(&app), "");
-
-        try std.testing.expectEqual(types.NoticeTone.@"error", app.last_tone.?);
-        try std.testing.expectEqualStrings("Failed to copy to clipboard.", app.last_body.?);
-    }
-    try std.testing.expectEqual(@as(usize, 2), app.copy_calls);
 }
 
 test "skills install groups command notice fragments for entry replay" {
@@ -4440,311 +2976,6 @@ test "/version command writes dev build label and omits unresolved revision" {
     try expectVersionCommandBody(.dev, "f1862c5061f5", "0.0.17-f1862c5 (dev)");
     try expectVersionCommandBody(.dev, "unknown", "0.0.17 (dev)");
     try expectVersionCommandBody(.dev, "", "0.0.17 (dev)");
-}
-
-test "/trust writes unavailable warning notice when MCP capability is disabled" {
-    const WasmTrustApp = struct {
-        pub const host_profile = runtime_profile.wasm;
-
-        alloc: std.mem.Allocator,
-        notice_topic: ?[]const u8 = null,
-        notice_tone: ?types.NoticeTone = null,
-        notice_body: std.ArrayList(u8) = .empty,
-
-        fn deinit(self: *@This()) void {
-            self.notice_body.deinit(self.alloc);
-        }
-
-        pub fn writeDomainNotice(self: *@This(), notice: types.SemanticNotice, _: bool) !void {
-            self.notice_topic = notice.topic;
-            self.notice_tone = notice.tone;
-            try self.notice_body.appendSlice(self.alloc, notice.body);
-        }
-    };
-
-    var app = WasmTrustApp{ .alloc = std.testing.allocator };
-    defer app.deinit();
-
-    try Handlers(WasmTrustApp).commandTrustFolder(@ptrCast(&app), "");
-
-    try std.testing.expectEqualStrings("mcp", app.notice_topic.?);
-    try std.testing.expectEqual(types.NoticeTone.warning, app.notice_tone.?);
-    try std.testing.expectEqualStrings(
-        "MCP servers are unavailable in this host; the embedding app provides MCP tools.",
-        app.notice_body.items,
-    );
-}
-
-test "collectMcpHostFacts emits startup trust notice once with empty topic when MCP is allowed" {
-    const FakeApp = struct {
-        alloc: std.mem.Allocator,
-        main_agent: struct {} = .{},
-        pending_trust: ?[]const u8 = app_mcp_runtime.startup_trust_notice,
-        notices_written: usize = 0,
-        last_topic: ?[]const u8 = null,
-        last_tone: ?types.NoticeTone = null,
-        last_body: std.ArrayList(u8) = .empty,
-
-        fn deinit(self: *@This()) void {
-            self.last_body.deinit(self.alloc);
-        }
-
-        pub fn takeMcpHostNotices(_: *@This()) []app_mcp_runtime.State.HostNotice {
-            return &.{};
-        }
-
-        pub fn applyMcpHostReload(_: *@This(), _: anytype) void {}
-
-        pub fn takeStartupTrustNotice(self: *@This()) std.mem.Allocator.Error!?[]const u8 {
-            const out = self.pending_trust;
-            self.pending_trust = null;
-            return out;
-        }
-
-        pub fn refreshMcpHostViews(_: *@This()) void {}
-
-        pub fn writeDomainNotice(self: *@This(), notice: types.SemanticNotice, _: bool) !void {
-            self.notices_written += 1;
-            self.last_topic = notice.topic;
-            self.last_tone = notice.tone;
-            self.last_body.clearRetainingCapacity();
-            try self.last_body.appendSlice(self.alloc, notice.body);
-        }
-    };
-
-    var app = FakeApp{ .alloc = std.testing.allocator };
-    defer app.deinit();
-
-    try Handlers(FakeApp).collectMcpHostFacts(&app, &app.main_agent);
-    try std.testing.expectEqual(@as(usize, 1), app.notices_written);
-    try std.testing.expectEqualStrings("", app.last_topic.?);
-    try std.testing.expectEqual(types.NoticeTone.neutral, app.last_tone.?);
-    try std.testing.expectEqualStrings(
-        "This repo contains .mcp.json – it's ignored until you trust this folder. Run /trust.",
-        app.last_body.items,
-    );
-
-    try Handlers(FakeApp).collectMcpHostFacts(&app, &app.main_agent);
-    try std.testing.expectEqual(@as(usize, 1), app.notices_written);
-}
-
-test "trustFolder reloads host and writes neutral notice on success, and warning notice on failure" {
-    const FakeApp = struct {
-        alloc: std.mem.Allocator,
-        workspace_root: []const u8 = "/tmp/workspace",
-        mcp: app_mcp_runtime.State = .{},
-        reloaded: usize = 0,
-        notice_topic: ?[]const u8 = null,
-        notice_tone: ?types.NoticeTone = null,
-        notice_body: std.ArrayList(u8) = .empty,
-
-        fn deinit(self: *@This()) void {
-            self.mcp.deinit();
-            self.notice_body.deinit(self.alloc);
-        }
-
-        pub fn screenAgent(self: *@This()) *@This() {
-            return self;
-        }
-
-        pub fn applyMcpHostReload(self: *@This(), _: *@This()) void {
-            if (self.mcp.takeHostReload()) self.reloaded += 1;
-        }
-
-        pub fn writeDomainNotice(self: *@This(), notice: types.SemanticNotice, _: bool) !void {
-            self.notice_topic = notice.topic;
-            self.notice_tone = notice.tone;
-            self.notice_body.clearRetainingCapacity();
-            try self.notice_body.appendSlice(self.alloc, notice.body);
-        }
-    };
-
-    var app = FakeApp{ .alloc = std.testing.allocator };
-    defer app.deinit();
-
-    try app_mcp_runtime.trustFolderWithAttempt(&app, .{ .outcome = .unchanged });
-    try std.testing.expectEqual(@as(usize, 1), app.reloaded);
-    try std.testing.expectEqualStrings("mcp", app.notice_topic.?);
-    try std.testing.expectEqual(types.NoticeTone.neutral, app.notice_tone.?);
-    try std.testing.expectEqualStrings(
-        "Trusted this folder. fx starts the servers in its .mcp.json now, and servers added later when fx next starts.",
-        app.notice_body.items,
-    );
-
-    try app_mcp_runtime.trustFolderWithAttempt(&app, .{ .failure = .{ .err = error.AccessDenied } });
-    try std.testing.expectEqual(@as(usize, 1), app.reloaded);
-    try std.testing.expectEqualStrings("mcp", app.notice_topic.?);
-    try std.testing.expectEqual(types.NoticeTone.warning, app.notice_tone.?);
-    try std.testing.expectEqualStrings(
-        "Couldn't trust this folder: permission denied. Check that ~/.fx/settings.json is writable, then run /trust again.",
-        app.notice_body.items,
-    );
-
-    try app_mcp_runtime.writeTrustRefusal(&app, .special_folder);
-    try std.testing.expectEqual(@as(usize, 1), app.reloaded);
-    try std.testing.expectEqualStrings("mcp", app.notice_topic.?);
-    try std.testing.expectEqual(types.NoticeTone.neutral, app.notice_tone.?);
-    try std.testing.expectEqualStrings(
-        "fx doesn't trust this folder as a whole. Approve one server with /mcp approve NAME.",
-        app.notice_body.items,
-    );
-
-    try app_mcp_runtime.writeTrustRefusal(&app, .no_servers);
-    try std.testing.expectEqual(@as(usize, 1), app.reloaded);
-    try std.testing.expectEqualStrings("mcp", app.notice_topic.?);
-    try std.testing.expectEqual(types.NoticeTone.neutral, app.notice_tone.?);
-    try std.testing.expectEqualStrings(
-        "This folder's .mcp.json has no servers to trust.",
-        app.notice_body.items,
-    );
-}
-
-test "trustRefusal blocks root, home parents, and profile folders, and requires a workspace server" {
-    const ws_only = [_]test_mcp_config.Server{testServer(.workspace, .waiting_for_approval)};
-    const profile_only = [_]test_mcp_config.Server{testServer(.profile, null)};
-    const home = "/Users/example";
-    const profile = "/Users/example/.fx";
-
-    try std.testing.expectEqual(app_mcp_runtime.TrustRefusal.special_folder, app_mcp_runtime.trustRefusal("/", home, profile, &ws_only).?);
-    try std.testing.expectEqual(app_mcp_runtime.TrustRefusal.special_folder, app_mcp_runtime.trustRefusal("///", home, profile, &ws_only).?);
-    try std.testing.expectEqual(app_mcp_runtime.TrustRefusal.special_folder, app_mcp_runtime.trustRefusal("/Users", home, profile, &ws_only).?);
-    try std.testing.expectEqual(app_mcp_runtime.TrustRefusal.special_folder, app_mcp_runtime.trustRefusal("/Users/", "/Users/example/", profile, &ws_only).?);
-    try std.testing.expectEqual(@as(?app_mcp_runtime.TrustRefusal, null), app_mcp_runtime.trustRefusal("/Users/example", home, profile, &ws_only));
-    try std.testing.expectEqual(@as(?app_mcp_runtime.TrustRefusal, null), app_mcp_runtime.trustRefusal("/Users/example/", home, profile, &ws_only));
-    try std.testing.expectEqual(app_mcp_runtime.TrustRefusal.special_folder, app_mcp_runtime.trustRefusal("/Users/example/.fx", home, profile, &ws_only).?);
-    try std.testing.expectEqual(app_mcp_runtime.TrustRefusal.special_folder, app_mcp_runtime.trustRefusal("/Users/example/.fx/x", home, profile, &ws_only).?);
-    try std.testing.expectEqual(@as(?app_mcp_runtime.TrustRefusal, null), app_mcp_runtime.trustRefusal("/Users/example2", home, profile, &ws_only));
-    try std.testing.expectEqual(app_mcp_runtime.TrustRefusal.no_servers, app_mcp_runtime.trustRefusal("/Users/example/repo", home, profile, &profile_only).?);
-    try std.testing.expectEqual(@as(?app_mcp_runtime.TrustRefusal, null), app_mcp_runtime.trustRefusal("/Users/example/repo", home, profile, &ws_only));
-}
-
-fn testServer(source: test_mcp_contract.ConfigSource, held: ?test_mcp_config.Held) test_mcp_config.Server {
-    return .{
-        .name = "s",
-        .source = source,
-        .scope = if (source == .workspace) .workspace else .profile,
-        .transport = .stdio,
-        .url = null,
-        .command = "node",
-        .callback_port = null,
-        .held = held,
-    };
-}
-
-test "needsTrustLine returns true only when a workspace server is waiting for approval" {
-    const empty: []const test_mcp_config.Server = &.{};
-    try std.testing.expect(!app_mcp_runtime.needsTrustLine(empty));
-
-    const only_profile = [_]test_mcp_config.Server{
-        testServer(.profile, null),
-        testServer(.profile, .waiting_for_approval),
-    };
-    try std.testing.expect(!app_mcp_runtime.needsTrustLine(&only_profile));
-
-    const approved_and_rejected = [_]test_mcp_config.Server{
-        testServer(.workspace, null),
-        testServer(.workspace, .rejected),
-        testServer(.workspace, .disabled),
-    };
-    try std.testing.expect(!app_mcp_runtime.needsTrustLine(&approved_and_rejected));
-
-    const one_pending = [_]test_mcp_config.Server{
-        testServer(.profile, null),
-        testServer(.workspace, .rejected),
-        testServer(.workspace, .waiting_for_approval),
-    };
-    try std.testing.expect(app_mcp_runtime.needsTrustLine(&one_pending));
-}
-
-test "takeStartupTrustNotice emits once on first load and never repeats on reloads" {
-    const alloc = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
-    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
-    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
-    defer alloc.free(home);
-    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
-    defer alloc.free(root);
-
-    const Loader = struct {
-        fn load(a: std.mem.Allocator, ws: []const u8, builtins: test_tool_dispatch.Registry, extras: test_mcp_host.Extras) anyerror!?*test_mcp_host.Host {
-            _ = extras;
-            var env = std.process.Environ.Map.init(a);
-            defer env.deinit();
-            const configs = [_]test_mcp_contract.McpServerConfig{.{
-                .name = "project",
-                .source = .workspace,
-                .scope = .workspace,
-                .transport = .stdio,
-                .command = "node",
-                .workspace_admission = .pending,
-            }};
-            return try test_mcp_host.Host.create(a, io_mod.getIo(), &configs, &env, .{
-                .client_version = "test",
-                .credentials = .{ .detect = ws },
-                .workspace_root = ws,
-            }, builtins);
-        }
-    };
-
-    const registry: test_tool_dispatch.Registry = .{ .tools = &.{} };
-    var state: app_mcp_runtime.State = .{};
-    defer state.deinit();
-
-    try state.loadHost(Loader.load, alloc, home, root, registry, .{});
-    const first = (try state.takeStartupTrustNotice(alloc, root)) orelse return error.TestExpectedEqual;
-    try std.testing.expectEqualStrings(
-        "This repo contains .mcp.json – it's ignored until you trust this folder. Run /trust.",
-        first,
-    );
-    try std.testing.expectEqual(@as(?[]const u8, null), try state.takeStartupTrustNotice(alloc, root));
-
-    state.host_reload_requested.store(true, .release);
-    try std.testing.expect(state.refreshHost(alloc, home, root, registry, .requested));
-    state.host_reload.awaitForTest();
-    try std.testing.expect(state.takeReload());
-    try std.testing.expectEqual(@as(?[]const u8, null), try state.takeStartupTrustNotice(alloc, root));
-}
-
-test "takeStartupTrustNotice stays silent in a special folder" {
-    const alloc = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
-    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
-    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
-    defer alloc.free(home);
-    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
-    defer alloc.free(root);
-
-    const Loader = struct {
-        fn load(a: std.mem.Allocator, ws: []const u8, builtins: test_tool_dispatch.Registry, extras: test_mcp_host.Extras) anyerror!?*test_mcp_host.Host {
-            _ = extras;
-            var env = std.process.Environ.Map.init(a);
-            defer env.deinit();
-            const configs = [_]test_mcp_contract.McpServerConfig{.{
-                .name = "project",
-                .source = .workspace,
-                .scope = .workspace,
-                .transport = .stdio,
-                .command = "node",
-                .workspace_admission = .pending,
-            }};
-            return try test_mcp_host.Host.create(a, io_mod.getIo(), &configs, &env, .{
-                .client_version = "test",
-                .credentials = .{ .detect = ws },
-                .workspace_root = ws,
-            }, builtins);
-        }
-    };
-
-    const registry: test_tool_dispatch.Registry = .{ .tools = &.{} };
-    var state: app_mcp_runtime.State = .{};
-    defer state.deinit();
-
-    try state.loadHost(Loader.load, alloc, home, root, registry, .{});
-    try std.testing.expectEqual(@as(?[]const u8, null), try state.takeStartupTrustNotice(alloc, "/"));
 }
 
 test "sandbox setup command builds prompt with live settings, last remote destination, and fx binary path" {

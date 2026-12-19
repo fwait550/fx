@@ -116,28 +116,6 @@ pub fn loadModServersForProfile(
     return loaded_mods.configs;
 }
 
-/// The names of the trusted servers `workspace_root` configures
-/// (`loadNativeConfigs`): every one but a workspace server nobody approved or
-/// the person rejected. Read from their files without starting any. Each
-/// name and the slice are owned by `alloc`.
-pub fn configuredServerNames(alloc: Allocator, workspace_root: []const u8) anyerror![][]u8 {
-    var loaded = try loadNativeConfigs(alloc, workspace_root);
-    defer loaded.deinit(alloc);
-    var names: std.ArrayList([]u8) = .empty;
-    errdefer {
-        for (names.items) |name| alloc.free(name);
-        names.deinit(alloc);
-    }
-    for (loaded.configs.items) |server| {
-        if (server.source == .workspace) if (server.workspace_admission) |admission| switch (admission) {
-            .pending, .rejected => continue,
-            .approved => {},
-        };
-        try names.append(alloc, try alloc.dupe(u8, server.name));
-    }
-    return names.toOwnedSlice(alloc);
-}
-
 pub fn loadNativeConfigs(alloc: Allocator, workspace_root: []const u8) !NativeConfigs {
     return loadNativeConfigsStamped(alloc, workspace_root, null);
 }
@@ -251,7 +229,7 @@ fn choicesOnDisk(alloc: Allocator, home: []const u8, workspace_root: []const u8)
 }
 
 fn choicesStamp(choices: project_config.ProjectMcpChoices) u64 {
-    return config_stamp.choices(choices.enable_all, choices.approved, choices.rejected);
+    return config_stamp.choices(choices.approved, choices.rejected);
 }
 
 /// For a catch on the MCP config reload that goes on after an `std.Io` call: a cancel of the reload's task stays
@@ -917,7 +895,8 @@ test "a profile server that fails to expand still shadows the project's server o
     var loaded: NativeConfigs = .{};
     defer loaded.deinit(alloc);
     var profile = try project_config.parseProfileServers(alloc, "{\"mcpServers\":{\"web\":{\"command\":\"true\",\"env\":{\"K\":\"${FX_COMPOSE_UNSET}\"}}}}", &loaded.diagnostics);
-    var workspace = try project_config.parseWorkspaceJson(alloc, "{\"mcpServers\":{\"web\":{\"command\":\"false\"},\"other\":{\"command\":\"false\"}}}", .workspace, .{ .enable_all = true });
+    var approved = [_][]u8{ @constCast("web"), @constCast("other") };
+    var workspace = try project_config.parseWorkspaceJson(alloc, "{\"mcpServers\":{\"web\":{\"command\":\"false\"},\"other\":{\"command\":\"false\"}}}", .workspace, .{ .approved = &approved });
     defer workspace.deinit(alloc);
     try mergeNativeConfigs(alloc, &loaded, &profile, &workspace);
     var inherited: std.process.Environ.Map = .init(alloc);
@@ -1151,7 +1130,7 @@ test "workspace MCP loading expands command args environment and HTTP headers" {
     try std.testing.expectEqualStrings("Bearer secret-value", remote.headers[0].value);
 }
 
-test "fx mcp approve saves the approval of a project server" {
+test "fx mcp approve saves names and --all skips rejected and future project servers" {
     const alloc = std.testing.allocator;
     const mcp_verbs = @import("../core/mcp_host/verbs.zig");
     var tmp = std.testing.tmpDir(.{});
@@ -1191,7 +1170,7 @@ test "fx mcp approve saves the approval of a project server" {
     var err: std.Io.Writer.Allocating = .init(alloc);
     defer err.deinit();
 
-    const code = mcp_verbs.run(.{
+    const context: mcp_verbs.Context = .{
         .gpa = alloc,
         .out = &out.writer,
         .err = &err.writer,
@@ -1200,7 +1179,8 @@ test "fx mcp approve saves the approval of a project server" {
         .workspace_root = workspace_root,
         .hosts = .{ .context = &hosts, .get = Hosts.get, .release = Hosts.release, .changed = Hosts.changed },
         .agent_is_fx = false,
-    }, &.{ "approve", "fixture" });
+    };
+    const code = mcp_verbs.run(context, &.{ "approve", "fixture" });
     try std.testing.expectEqualStrings("", err.written());
     try std.testing.expectEqualStrings("Approved fixture, which runs: fixture-server\n", out.written());
     try std.testing.expectEqual(@as(u8, 0), code);
@@ -1209,6 +1189,29 @@ test "fx mcp approve saves the approval of a project server" {
     defer choices.deinit(alloc);
     try std.testing.expectEqual(@as(usize, 1), choices.choices.approved.len);
     try std.testing.expectEqualStrings("fixture", choices.choices.approved[0]);
+
+    try writeTempFile(&tmp, "workspace/.mcp.json",
+        \\{"mcpServers":{"one":{"command":"first"},"two":{"command":"second"},"blocked":{"command":"blocked"},"off":{"command":"off","enabled":false}}}
+    );
+    try std.testing.expectEqual(@as(u8, 0), mcp_verbs.run(context, &.{ "reject", "blocked" }));
+    try std.testing.expectEqual(@as(u8, 0), mcp_verbs.run(context, &.{ "reject", "off" }));
+    try std.testing.expectEqual(@as(u8, 0), mcp_verbs.run(context, &.{ "approve", "--all" }));
+    try std.testing.expectEqualStrings("", err.written());
+    try writeTempFile(&tmp, "workspace/.mcp.json",
+        \\{"mcpServers":{"one":{"command":"first"},"two":{"command":"second"},"blocked":{"command":"blocked"},"off":{"command":"off"},"later":{"command":"later"}}}
+    );
+    var loaded = try loadNativeConfigs(alloc, workspace_root);
+    defer loaded.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 5), loaded.configs.items.len);
+    for (loaded.configs.items) |server| {
+        const expected: mcp_contract.WorkspaceAdmission = if (std.mem.eql(u8, server.name, "blocked") or std.mem.eql(u8, server.name, "off"))
+            .rejected
+        else if (std.mem.eql(u8, server.name, "later"))
+            .pending
+        else
+            .approved;
+        try std.testing.expectEqual(expected, server.workspace_admission.?);
+    }
 }
 
 test "a profile config fx can't read fails with an error named for the file" {

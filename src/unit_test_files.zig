@@ -112,7 +112,6 @@ test {
     _ = @import("core/app/app_commands.zig");
     _ = @import("core/app/app_control_runtime.zig");
     _ = @import("core/app/app_entry_runtime.zig");
-    _ = @import("core/app/app_folder_trust_runtime.zig");
     _ = @import("core/app/app_hook_gate_runtime.zig");
     _ = @import("core/app/app_hook_job_runtime.zig");
     _ = @import("core/app/app_host_calls.zig");
@@ -293,7 +292,6 @@ test {
     _ = @import("core/hooks/runtime.zig");
     _ = @import("core/hooks_host/decoder_tests.zig");
     _ = @import("core/hooks_host/exit_signals.zig");
-    _ = @import("core/hooks_host/folder_trust.zig");
     _ = @import("core/hooks_host/live_groups.zig");
     _ = @import("core/hooks_host/loader.zig");
     _ = @import("core/hooks_host/process.zig");
@@ -773,7 +771,6 @@ test {
     _ = @import("core/workspace/unicode_simple_fold.zig");
     _ = @import("core/workspace/workspace_access.zig");
     _ = @import("core/workspace/workspace_capture.zig");
-    _ = @import("core/workspace/workspace_commands.zig");
     _ = @import("core/workspace/workspace_menu.zig");
     _ = @import("gateway/anthropic_messages_protocol.zig");
     _ = @import("gateway/catalog_fetch_failure.zig");

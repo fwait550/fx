@@ -383,7 +383,7 @@ const test_snapshot: settings_catalog.Snapshot = .{
     .permission_mode = "ask",
     .statusline_context = true,
     .statusline_session = false,
-    .statusline_workspace = false,
+    .statusline_folder = false,
     .prompt_history = true,
     .sound_level = "on",
 };

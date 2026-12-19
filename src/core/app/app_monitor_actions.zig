@@ -30,7 +30,7 @@ pub const Admission = union(enum) {
 };
 
 const invalid_msg = "Monitor settings are invalid. No changes were applied.";
-const denied_msg = "Blocked by your current permission rules. Review /permissions.";
+const denied_msg = "Blocked by your current permission rules.";
 const placement_msg = "Sandbox placement changed or is unavailable for this monitor.";
 const unapproved_msg = "fx has no record of starting this monitor; ask the agent to start it again.";
 
@@ -403,7 +403,7 @@ test "monitor controls: admit restarts a saved monitor unless a deny rule, a cha
 
     const Case = struct { mode: @TypeOf(app.mode), reason: saved.PauseKind, text: []const u8 };
     for ([_]Case{
-        .{ .mode = .deny, .reason = .policy_denied, .text = "/permissions" },
+        .{ .mode = .deny, .reason = .policy_denied, .text = "permission rules" },
         .{ .mode = .hold, .reason = .placement_missing, .text = "placement" },
         .{ .mode = .invalid, .reason = .uncertain, .text = "invalid" },
         .{ .mode = .throw_err, .reason = .uncertain, .text = "failed" },

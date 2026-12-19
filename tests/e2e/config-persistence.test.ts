@@ -30,7 +30,6 @@ import {
   TmuxSession,
   tmuxAvailable,
   turnSettled,
-  shellQuote,
 } from "./tmux-helpers";
 
 const TIMEOUT = 20_000;
@@ -114,21 +113,6 @@ function tree(root: string, relative = ""): string[] {
   return result.sort();
 }
 
-function migrationSnapshotPath(home: string, field: string): string {
-  const backups = join(home, ".fx", "backups");
-  const name = `settings.json.preference-migration.${field}.json`;
-  expect(readdirSync(backups)).toContain(name);
-  return join(backups, name);
-}
-
-function clearedPaneWithoutAllowlistRules(pane: string): boolean {
-  return (
-    hasEmptyComposer(pane) &&
-    !pane.match(/[*✓!✗⊘i] allowlist:/) &&
-    !pane.includes("user *")
-  );
-}
-
 describe.skipIf(!tmuxAvailable())("config persistence", () => {
   let session: TmuxSession | null = null;
   let secondSession: TmuxSession | null = null;
@@ -152,7 +136,7 @@ describe.skipIf(!tmuxAvailable())("config persistence", () => {
       mkdirSync(workspace);
       // What `mkdir ~/.fx` and an editor leave behind under umask 0002.
       chmodSync(profile, 0o775);
-      writeFileSync(settingsPath, JSON.stringify({ permission_mode: "auto" }) + "\n");
+      writeFileSync(settingsPath, JSON.stringify({ models: { gateway: FAKE_GATEWAY_MODEL } }) + "\n");
       chmodSync(settingsPath, 0o664);
       const env = {
         ...NO_AUTH,
@@ -160,13 +144,14 @@ describe.skipIf(!tmuxAvailable())("config persistence", () => {
         AI_GATEWAY_API_KEY: "test-key",
         FX_GATEWAY_BASE_URL: gateway.baseUrl,
         FX_GATEWAY_CHAT_URL: gateway.chatUrl,
-        FX_MODEL: FAKE_GATEWAY_MODEL,
       };
       const launch = async (label: string) => {
         const stderrPath = join(root, `${label}-stderr.log`);
         session = await TmuxSession.create({ cwd: workspace, env, stderrPath });
-        await session.waitForComposer(TIMEOUT);
-        await Bun.sleep(300);
+        await session.waitForPane(
+          (pane) => hasEmptyComposer(pane) && pane.includes("gpt-5"),
+          TIMEOUT,
+        );
         const pane = await session.captureFullScrollback();
         await session.kill();
         session = null;
@@ -336,7 +321,7 @@ describe.skipIf(!tmuxAvailable())("config persistence", () => {
   }, TIMEOUT * 3);
 
   serialTest(
-    "user preferences migrate globally and load in another project",
+    "global preferences load in another folder without migrating legacy overrides",
     async () => {
       const root = mkdtempSync(join(tmpdir(), "fx-config-persistence-"));
       const gateway = startFakeGateway([], {
@@ -402,6 +387,7 @@ describe.skipIf(!tmuxAvailable())("config persistence", () => {
           }) + "\n",
           { mode: 0o600 },
         );
+        const legacyWorkspaces = JSON.parse(readFileSync(join(home, ".fx", "settings.json"), "utf8")).workspaces;
         const catalogEnv = {
           ...NO_AUTH,
           HOME: home,
@@ -414,8 +400,9 @@ describe.skipIf(!tmuxAvailable())("config persistence", () => {
           stderrPath: stderrAPath,
         });
         await session.waitForText("Run /help", TIMEOUT);
-        await session.sendText("/permissions auto");
-        await session.waitForText("auto ·", TIMEOUT);
+        const initial = await readStatusPanel(session, TIMEOUT);
+        expect(initial.fields).not.toHaveProperty("Permissions");
+        expect(initial.fields).not.toHaveProperty("Session grants");
         await session.pasteText("/model anthropic/claude-opus-4.7 auto normal");
         const beforeModelCommit = JSON.parse(
           readFileSync(join(home, ".fx", "settings.json"), "utf8"),
@@ -434,8 +421,8 @@ describe.skipIf(!tmuxAvailable())("config persistence", () => {
         await session.waitForText("statusline: context:", TIMEOUT);
         await session.sendText("/statusline session");
         await session.waitForText("statusline: session:", TIMEOUT);
-        await session.sendText("/statusline workspace");
-        await session.waitForText("statusline: workspace:", TIMEOUT);
+        await session.sendText("/statusline folder");
+        await session.waitForText("statusline: folder:", TIMEOUT);
         await disablePromptHistory(session, join(home, ".fx", "settings.json"));
         await session.sendText("/quit");
         await session.waitForSessionEnd(TIMEOUT);
@@ -443,7 +430,7 @@ describe.skipIf(!tmuxAvailable())("config persistence", () => {
 
         const stored = JSON.parse(readFileSync(join(home, ".fx", "settings.json"), "utf8"));
         expect(stored.models.gateway).toBe("anthropic/claude-opus-4.7");
-        expect(stored.permission_mode).toBe("auto");
+        expect(stored).not.toHaveProperty("permission_mode");
         expect(stored.effort).toBe("auto");
         expect(stored.fast_mode).toBe(true);
         expect(stored.fast_mode_model_bound).toBe(true);
@@ -451,36 +438,26 @@ describe.skipIf(!tmuxAvailable())("config persistence", () => {
         expect(stored.status_line).toMatchObject({
           context: true,
           session: true,
-          workspace: true,
+          folder: true,
         });
         expect(stored.future_global).toEqual({ nested: "preserve-me" });
-        for (const [workspaceRoot, futureWorkspace, historyFuture, statusFuture] of [
-          [workspaceARoot, "a", "keep-a-history", "keep-a-status"],
-          [workspaceBRoot, "b", "keep-b-history", "keep-b-status"],
-        ] as const) {
-          const override = stored.workspaces[workspaceRoot];
-          expect(override).not.toHaveProperty("model");
-          expect(override).not.toHaveProperty("permission_mode");
-          expect(override).not.toHaveProperty("effort");
-          expect(override).not.toHaveProperty("fast_mode");
-          expect(override.prompt_history).toEqual({ future: historyFuture });
-          expect(override.status_line).toEqual({ sandbox: false, workspace: false, future: statusFuture });
-          expect(override.future_workspace).toEqual({ nested: futureWorkspace });
-        }
+        // Old per-folder settings stay intact, including keys fx no longer reads.
+        expect(stored.workspaces).toEqual(legacyWorkspaces);
         expect(readFileSync(join(workspaceA, ".fx.json"), "utf8")).toBe(projectABytes);
         expect(readFileSync(join(workspaceB, ".fx.json"), "utf8")).toBe(projectBBytes);
 
-        const migrationSnapshots = [
-          "model",
-          "permission_mode",
-          "effort",
-          "fast_mode",
-          "prompt_history_enabled",
-          "statusline_context",
-          "statusline_session",
-        ].map((field) => migrationSnapshotPath(home, field));
-        for (const snapshotPath of migrationSnapshots) {
-          expect(statSync(snapshotPath).mode & 0o777).toBe(0o600);
+        const backups = join(home, ".fx", "backups");
+        const names = readdirSync(backups);
+        expect(names.some((name) => name.startsWith("settings.json.preference-migration."))).toBe(false);
+        const snapshots = names.filter((name) => name.startsWith("settings.json.backup."));
+        expect(snapshots).toHaveLength(5);
+        expect(statSync(backups).mode & 0o777).toBe(0o700);
+        for (const name of snapshots) {
+          const path = join(backups, name);
+          expect(statSync(path).mode & 0o777).toBe(0o600);
+          const saved = JSON.parse(readFileSync(path, "utf8"));
+          expect(saved.workspaces).toEqual(legacyWorkspaces);
+          expect(saved.future_global).toEqual({ nested: "preserve-me" });
         }
 
         session = await TmuxSession.create({
@@ -489,16 +466,17 @@ describe.skipIf(!tmuxAvailable())("config persistence", () => {
           stderrPath: stderrBPath,
         });
         const startup = await session.waitForText(
-          "auto · opus 4.7 · ⚡︎",
+          "opus 4.7 · ⚡︎",
           TIMEOUT,
         );
-        expect(startup).toContain("auto · opus 4.7 · ⚡︎");
+        expect(startup).toContain("opus 4.7 · ⚡︎");
         expect(startup).not.toContain("adaptive");
         expect(startup).not.toContain("⚡︎ fast");
         await session.sendText("/settings");
         const pane = await session.waitForText("←→ change", TIMEOUT);
         expect(pane).toContain("anthropic/claude-opus-4.7");
         expect(pane).toContain("Prompt history");
+        expect(pane).not.toContain("Permission mode");
         await session.sendKeys("Escape");
         await session.waitForPane(
           (current) =>
@@ -511,6 +489,8 @@ describe.skipIf(!tmuxAvailable())("config persistence", () => {
         expect(statusline).not.toContain("Sandbox");
         expect(statusline).toContain("Context");
         expect(statusline).toContain("Session");
+        expect(statusline).toContain("Folder");
+        expect(statusline).not.toContain("Workspace");
         expect(statusline).toContain("off  on");
         await session.sendKeys("Escape");
         await session.waitForComposer(TIMEOUT);
@@ -546,119 +526,62 @@ describe.skipIf(!tmuxAvailable())("config persistence", () => {
   );
 
   serialTest(
-    "unscoped allowlist stays local while explicit user rules cross projects",
+    "removed workspace and approval commands stay local and leave saved settings untouched",
     async () => {
-      const root = mkdtempSync(join(tmpdir(), "fx-config-permission-scopes-"));
+      const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-removed-commands-")));
+      const gateway = startFakeGateway([]);
       try {
         const home = join(root, "home");
-        const workspaceA = join(root, "workspace-a");
-        const workspaceB = join(root, "workspace-b");
-        const stderrAPath = join(root, "stderr-a.log");
-        const stderrBPath = join(root, "stderr-b.log");
+        const cwd = join(root, "project");
+        const shared = join(root, "shared");
+        const stderrPath = join(root, "stderr.log");
+        const settingsPath = join(home, ".fx", "settings.json");
         mkdirSync(join(home, ".fx"), { recursive: true, mode: 0o700 });
-        mkdirSync(workspaceA);
-        mkdirSync(workspaceB);
-        const workspaceARoot = realpathSync(workspaceA);
-        const workspaceBRoot = realpathSync(workspaceB);
-        writeFileSync(
-          join(home, ".fx", "settings.json"),
-          JSON.stringify({
-            permission: {
-              " bash ": {
-                " padded * ": "allow",
-              },
-            },
-          }) + "\n",
-          { mode: 0o600 },
-        );
-
-        session = await TmuxSession.create({
-          cwd: workspaceARoot,
-          env: { ...NO_AUTH, HOME: home },
-          stderrPath: stderrAPath,
-        });
-        await session.waitForText("Run /help", TIMEOUT);
-        await session.sendText('/allowlist add command "local-a *"');
-        await session.waitForText("(scope=workspace)", TIMEOUT);
-        await session.sendText('/allowlist global add command "user *"');
-        await session.waitForText("(scope=global)", TIMEOUT);
+        mkdirSync(cwd);
+        mkdirSync(shared);
+        const original = JSON.stringify({
+          permission_mode: "ask",
+          permission: { bash: { "user *": "allow" } },
+          workspaces: { [cwd]: { additional_directories: [shared] } },
+        }) + "\n";
+        writeFileSync(settingsPath, original, { mode: 0o600 });
+        const env = {
+          ...NO_AUTH,
+          HOME: home,
+          AI_GATEWAY_API_KEY: "test-key",
+          FX_GATEWAY_BASE_URL: gateway.baseUrl,
+          FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+          FX_MODEL: FAKE_GATEWAY_MODEL,
+        };
+        session = await TmuxSession.create({ cwd, env, stderrPath });
+        await session.waitForComposer(TIMEOUT);
+        const notice = "This command was removed. Try /help.";
+        for (const command of [
+          '/allowlist add command "local *"',
+          '/allowlist global remove command "user *"',
+          "/permissions auto",
+          "/workspace list",
+          `/workspace remove ${shared}`,
+          `/workspace add ${home}`,
+        ]) {
+          await session.sendText(command);
+          await session.waitForText(notice, TIMEOUT);
+          expect(readFileSync(settingsPath, "utf8")).toBe(original);
+          await session.sendText("/clear");
+          await session.waitForPane((pane) => hasEmptyComposer(pane) && !pane.includes(notice), TIMEOUT);
+        }
         await session.sendText("/quit");
         await session.waitForSessionEnd(TIMEOUT);
         session = null;
-
-        const afterA = JSON.parse(
-          readFileSync(join(home, ".fx", "settings.json"), "utf8"),
-        );
-        expect(afterA.permission.bash["user *"]).toBe("allow");
-        expect(afterA.workspaces[workspaceARoot].permission.bash["local-a *"]).toBe(
-          "allow",
-        );
-        expect(afterA.workspaces).not.toHaveProperty(workspaceBRoot);
-
-        session = await TmuxSession.create({
-          cwd: workspaceBRoot,
-          env: { ...NO_AUTH, HOME: home },
-          stderrPath: stderrBPath,
-        });
-        await session.waitForText("Run /help", TIMEOUT);
-        await session.sendText("/allowlist view workspace");
-        await session.waitForText(
-          "» allowlist: workspace persistent allow rules: (none)",
-          TIMEOUT,
-        );
-        await session.sendText("/allowlist view global");
-        await session.waitForText("user *", TIMEOUT);
-        await session.sendText('/allowlist global remove command "padded *"');
-        await session.waitForText("» allowlist: removed command", TIMEOUT);
-        await session.sendText("/clear");
-        await session.waitForPane(
-          clearedPaneWithoutAllowlistRules,
-          TIMEOUT,
-        );
-        await session.sendText("/allowlist view effective");
-        const inherited = await session.waitForText("user *", TIMEOUT);
-        expect(inherited).toContain("» allowlist: effective persistent allow rules:");
-
-        await session.sendText('/allowlist add command "local-b *"');
-        await session.waitForText("(scope=workspace)", TIMEOUT);
-        await session.sendText("/allowlist view global");
-        const shadowed = await session.waitForText(
-          "global rules are shadowed by workspace settings",
-          TIMEOUT,
-        );
-        expect(shadowed).toContain("user *");
-        await session.sendText("/clear");
-        await session.waitForPane(
-          clearedPaneWithoutAllowlistRules,
-          TIMEOUT,
-        );
-        await session.sendText("/allowlist view effective");
-        const localEffective = await session.waitForText("local-b *", TIMEOUT);
-        expect(localEffective).not.toContain("user *");
-
-        await session.sendText('/allowlist global remove command "user *"');
-        await session.waitForText("» allowlist: removed command", TIMEOUT);
-        await session.sendText("/quit");
-        await session.waitForSessionEnd(TIMEOUT);
-        session = null;
-
-        const afterB = JSON.parse(
-          readFileSync(join(home, ".fx", "settings.json"), "utf8"),
-        );
-        expect(afterB.permission).toEqual({});
-        expect(afterB.workspaces[workspaceARoot].permission.bash["local-a *"]).toBe(
-          "allow",
-        );
-        expect(afterB.workspaces[workspaceBRoot].permission.bash["local-b *"]).toBe(
-          "allow",
-        );
-        expect(readFileSync(stderrAPath, "utf8")).toBe("");
-        expect(readFileSync(stderrBPath, "utf8")).toBe("");
+        expect(gateway.requests).toHaveLength(0);
+        expect(readFileSync(settingsPath, "utf8")).toBe(original);
+        expect(readFileSync(stderrPath, "utf8")).toBe("");
       } finally {
+        gateway.stop();
         rmSync(root, { recursive: true, force: true });
       }
     },
-    90_000,
+    60_000,
   );
 
   serialTest(
@@ -885,7 +808,6 @@ describe.skipIf(!tmuxAvailable())("config persistence", () => {
             join(home, ".fx", "settings.json"),
             JSON.stringify({
               model: testCase.model,
-              permission_mode: "auto",
               fast_mode: testCase.fastMode,
               fast_mode_model_bound: testCase.modelBound,
             }) + "\n",
@@ -903,7 +825,7 @@ describe.skipIf(!tmuxAvailable())("config persistence", () => {
             stderrPath,
           });
           const modelLabel = testCase.model.split("/").at(-1)!;
-          const before = await session.waitForText(`auto · ${modelLabel}`, TIMEOUT);
+          const before = await session.waitForText(modelLabel, TIMEOUT);
           expect(before.includes("⚡︎")).toBe(testCase.expectedFastIndicator);
           releaseCatalog?.();
           releaseCatalog = null;
@@ -1266,7 +1188,7 @@ describe.skipIf(!tmuxAvailable())("config persistence", () => {
         };
 
         const staleResult = await runFx(
-          ["ask", "--auto", "--json", "--no-save", "Use stale minimal fast."],
+          ["ask", "--json", "--no-save", "Use stale minimal fast."],
           {
             cwd: workspaceRoot,
             env: gatewayEnv,
@@ -1689,7 +1611,7 @@ describe.skipIf(!tmuxAvailable())("config persistence", () => {
   );
 
   serialTest(
-    "workspace statusline stays active when user settings cannot be saved",
+    "folder statusline stays active when user settings cannot be saved",
     async () => {
       const root = mkdtempSync(join(tmpdir(), "fx-statusline-write-failure-"));
       try {
@@ -1700,8 +1622,8 @@ describe.skipIf(!tmuxAvailable())("config persistence", () => {
         const stderrPath = join(root, "stderr.log");
         mkdirSync(join(home, ".fx"), { recursive: true, mode: 0o700 });
         mkdirSync(workspace);
-        writeFileSync(settingsPath, '{"status_line":{"workspace":false}}\n', { mode: 0o600 });
-        writeFileSync(externalSettings, '{"status_line":{"workspace":false}}\n', { mode: 0o600 });
+        writeFileSync(settingsPath, '{"status_line":{"folder":false}}\n', { mode: 0o600 });
+        writeFileSync(externalSettings, '{"status_line":{"folder":false}}\n', { mode: 0o600 });
 
         session = await TmuxSession.create({
           cwd: realpathSync(workspace),
@@ -1713,13 +1635,13 @@ describe.skipIf(!tmuxAvailable())("config persistence", () => {
 
         rmSync(settingsPath);
         symlinkSync(externalSettings, settingsPath);
-        await session.sendText("/statusline workspace");
+        await session.sendText("/statusline folder");
         await session.waitForText("active for this process but not saved to global settings", TIMEOUT);
         await session.waitForPane(
           (pane) => pane.includes("workspace-write-failure-visible"),
           TIMEOUT,
         );
-        expect(JSON.parse(readFileSync(externalSettings, "utf8")).status_line.workspace).toBe(false);
+        expect(JSON.parse(readFileSync(externalSettings, "utf8")).status_line.folder).toBe(false);
 
         await session.sendText("/quit");
         await session.waitForSessionEnd(TIMEOUT);
@@ -2189,776 +2111,109 @@ describe.skipIf(!tmuxAvailable())("config persistence", () => {
     45_000,
   );
 
-  serialTest(
-    "stale workspace mutations preserve an ordered remove and add",
+  test(
+    "config ignores legacy workspaces and falls back to .fx.json after a profile value is unset",
     async () => {
-      const root = mkdtempSync(join(tmpdir(), "fx-workspace-concurrent-"));
+      const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-legacy-folders-")));
       try {
         const home = join(root, "home");
-        const workspace = join(root, "workspace");
-        const added = join(root, "added");
-        const launch = join(root, "launch");
-        const stderrAPath = join(root, "stderr-a.log");
-        const stderrBPath = join(root, "stderr-b.log");
-        mkdirSync(join(home, ".fx"), { recursive: true, mode: 0o700 });
-        mkdirSync(workspace);
-        mkdirSync(added);
-        mkdirSync(launch);
-        const workspaceRoot = realpathSync(workspace);
-        const addedRoot = realpathSync(added);
-        const launchRoot = realpathSync(launch);
-        const savedRoots = Array.from({ length: 15 }, (_, index) => {
-          const path = join(root, `saved-${index}`);
-          mkdirSync(path);
-          return realpathSync(path);
-        });
-        writeFileSync(
-          join(home, ".fx", "settings.json"),
-          JSON.stringify({
-            workspaces: {
-              [workspaceRoot]: {
-                additional_directories: savedRoots,
-              },
-            },
-          }) + "\n",
-          { mode: 0o600 },
-        );
-        writeFileSync(join(home, ".fx", "sessions"), "blocked\n", {
-          mode: 0o600,
-        });
-        const env = {
-          ...NO_AUTH,
-          HOME: home,
-        };
-
-        [session, secondSession] = await Promise.all([
-          TmuxSession.create({
-            cwd: workspaceRoot,
-            env,
-            stderrPath: stderrAPath,
-          }),
-          TmuxSession.create({
-            cmd: `${shellQuote(FX_BIN)} --add-dir ${launchRoot}`,
-            cwd: workspaceRoot,
-            env,
-            stderrPath: stderrBPath,
-          }),
-        ]);
-        await Promise.all([
-          session.waitForText("Run /help", TIMEOUT),
-          secondSession.waitForText("Run /help", TIMEOUT),
-        ]);
-
-        await session.sendText(`/workspace remove ${savedRoots[0]}`);
-        await session.waitForText("remove ", TIMEOUT);
-        await session.waitForText("saved-14 saved=true", TIMEOUT);
-        await secondSession.sendText(`/workspace add ${addedRoot}`);
-        await secondSession.waitForText("add ", TIMEOUT);
-        await secondSession.waitForText("launch saved=false", TIMEOUT);
-
-        await Promise.all([
-          session.sendText("/quit"),
-          secondSession.sendText("/quit"),
-        ]);
-        await Promise.all([
-          session.waitForSessionEnd(TIMEOUT),
-          secondSession.waitForSessionEnd(TIMEOUT),
-        ]);
-        session = null;
-        secondSession = null;
-
-        const stored = JSON.parse(
-          readFileSync(join(home, ".fx", "settings.json"), "utf8"),
-        );
-        expect(
-          stored.workspaces[workspaceRoot].additional_directories,
-        ).toEqual([...savedRoots.slice(1), addedRoot]);
-        expect(readFileSync(stderrAPath, "utf8")).toBe("");
-        expect(readFileSync(stderrBPath, "utf8")).toBe("");
-      } finally {
-        rmSync(root, { recursive: true, force: true });
-      }
-    },
-    60_000,
-  );
-
-  serialTest(
-    "workspace add rejects effective capacity without changing settings",
-    async () => {
-      const root = mkdtempSync(join(tmpdir(), "fx-workspace-capacity-"));
-      try {
-        const home = join(root, "home");
-        const workspace = join(root, "workspace");
-        const added = join(root, "added");
-        const launch = join(root, "launch");
-        const stderrPath = join(root, "stderr.log");
-        mkdirSync(join(home, ".fx"), { recursive: true, mode: 0o700 });
-        mkdirSync(workspace);
-        mkdirSync(added);
-        mkdirSync(launch);
-        const workspaceRoot = realpathSync(workspace);
-        const addedRoot = realpathSync(added);
-        const launchRoot = realpathSync(launch);
-        const savedRoots = Array.from({ length: 15 }, (_, index) => {
-          const path = join(root, `saved-${index}`);
-          mkdirSync(path);
-          return realpathSync(path);
-        });
-        const settingsPath = join(home, ".fx", "settings.json");
-        const originalSettings =
-          JSON.stringify({
-            workspaces: {
-              [workspaceRoot]: {
-                additional_directories: savedRoots,
-              },
-            },
-          }) + "\n";
-        writeFileSync(settingsPath, originalSettings, { mode: 0o600 });
-        writeFileSync(join(home, ".fx", "sessions"), "blocked\n", {
-          mode: 0o600,
-        });
-
-        session = await TmuxSession.create({
-          cmd: `${shellQuote(FX_BIN)} --add-dir ${launchRoot}`,
-          cwd: workspaceRoot,
-          env: {
-            ...NO_AUTH,
-            HOME: home,
-          },
-          stderrPath,
-        });
-        await session.waitForText("Run /help", TIMEOUT);
-        await session.sendText(`/workspace add ${addedRoot}`);
-        await session.waitForText(
-          "Workspace settings were not changed: additional directory limit reached",
-          TIMEOUT,
-        );
-        await session.sendText("/quit");
-        await session.waitForSessionEnd(TIMEOUT);
-        session = null;
-
-        expect(readFileSync(settingsPath, "utf8")).toBe(originalSettings);
-        expect(readFileSync(stderrPath, "utf8")).toBe("");
-      } finally {
-        rmSync(root, { recursive: true, force: true });
-      }
-    },
-    45_000,
-  );
-
-  serialTest(
-    "workspace removal persists after an observed source disappears",
-    async () => {
-      const root = mkdtempSync(join(tmpdir(), "fx-workspace-source-disappears-"));
-      try {
-        const home = join(root, "home");
-        const workspace = join(root, "workspace");
+        const cwd = join(root, "project");
         const shared = join(root, "shared");
-        const savedLink = join(root, "saved-link");
-        const stderrPath = join(root, "stderr.log");
+        const alias = join(root, "alias");
         mkdirSync(join(home, ".fx"), { recursive: true, mode: 0o700 });
-        mkdirSync(workspace);
+        mkdirSync(cwd);
         mkdirSync(shared);
-        symlinkSync(shared, savedLink, "dir");
-        const workspaceRoot = realpathSync(workspace);
+        symlinkSync(shared, alias, "dir");
+        const env = { ...NO_AUTH, HOME: home, FX_DISABLE_KEYCHAIN: "1" };
         const settingsPath = join(home, ".fx", "settings.json");
-        writeFileSync(
-          settingsPath,
-          JSON.stringify({
-            workspaces: {
-              [workspaceRoot]: { additional_directories: [savedLink] },
+        const projectPath = join(cwd, ".fx.json");
+        const project = '{"max_agent_steps":12}\n';
+        const legacy = {
+          additional_directories: [shared],
+          workspaces: {
+            [cwd]: {
+              max_agent_steps: 4,
+              additional_directories: [alias, shared, join(root, "missing")],
+              permission_mode: "ask",
+              future_workspace: { keep: true },
             },
-          }) + "\n",
-          { mode: 0o600 },
-        );
-
-        session = await TmuxSession.create({
-          cwd: workspaceRoot,
-          env: {
-            ...NO_AUTH,
-            HOME: home,
+            [shared]: { max_agent_steps: 5 },
           },
-          stderrPath,
-        });
-        await session.waitForText("Run /help", TIMEOUT);
-        rmSync(savedLink);
-        await session.sendText(`/workspace remove ${savedLink}`);
-        await session.waitForText("additional directories: (none)", TIMEOUT);
-        await session.sendText("/quit");
-        await session.waitForSessionEnd(TIMEOUT);
-        session = null;
-
-        const stored = JSON.parse(readFileSync(settingsPath, "utf8"));
-        expect(
-          stored.workspaces?.[workspaceRoot]?.additional_directories,
-        ).toBeUndefined();
-        expect(readFileSync(stderrPath, "utf8")).toBe("");
-      } finally {
-        rmSync(root, { recursive: true, force: true });
-      }
-    },
-    45_000,
-  );
-
-  serialTest(
-    "workspace removal persists after an observed source retargets",
-    async () => {
-      const root = mkdtempSync(join(tmpdir(), "fx-workspace-source-moves-"));
-      try {
-        const home = join(root, "home");
-        const workspace = join(root, "workspace");
-        const first = join(root, "first");
-        const second = join(root, "second");
-        const savedLink = join(root, "saved-link");
-        const stderrPath = join(root, "stderr.log");
-        mkdirSync(join(home, ".fx"), { recursive: true, mode: 0o700 });
-        mkdirSync(workspace);
-        mkdirSync(first);
-        mkdirSync(second);
-        symlinkSync(first, savedLink, "dir");
-        const workspaceRoot = realpathSync(workspace);
-        const firstRoot = realpathSync(first);
-        const settingsPath = join(home, ".fx", "settings.json");
-        writeFileSync(
-          settingsPath,
-          JSON.stringify({
-            workspaces: {
-              [workspaceRoot]: { additional_directories: [savedLink] },
-            },
-          }) + "\n",
-          { mode: 0o600 },
-        );
-
-        session = await TmuxSession.create({
-          cwd: workspaceRoot,
-          env: {
-            ...NO_AUTH,
-            HOME: home,
-          },
-          stderrPath,
-        });
-        await session.waitForText("Run /help", TIMEOUT);
-        rmSync(savedLink);
-        symlinkSync(second, savedLink, "dir");
-        await session.sendText(`/workspace remove ${firstRoot}`);
-        await session.waitForText("additional directories: (none)", TIMEOUT);
-        await session.sendText("/quit");
-        await session.waitForSessionEnd(TIMEOUT);
-        session = null;
-
-        const stored = JSON.parse(readFileSync(settingsPath, "utf8"));
-        expect(
-          stored.workspaces?.[workspaceRoot]?.additional_directories,
-        ).toBeUndefined();
-        expect(readFileSync(stderrPath, "utf8")).toBe("");
-      } finally {
-        rmSync(root, { recursive: true, force: true });
-      }
-    },
-    45_000,
-  );
-
-  serialTest(
-    "workspace removal consumes a concurrent exact canonical replacement",
-    async () => {
-      const root = mkdtempSync(join(tmpdir(), "fx-workspace-target-replaced-"));
-      try {
-        const home = join(root, "home");
-        const workspace = join(root, "workspace");
-        const target = join(root, "target");
-        const unseenBefore = join(root, "unseen-before");
-        const unseenAfter = join(root, "unseen-after");
-        const targetLink = join(root, "target-link");
-        const stderrPath = join(root, "stderr.log");
-        mkdirSync(join(home, ".fx"), { recursive: true, mode: 0o700 });
-        mkdirSync(workspace);
-        mkdirSync(target);
-        mkdirSync(unseenBefore);
-        mkdirSync(unseenAfter);
-        symlinkSync(target, targetLink, "dir");
-        const workspaceRoot = realpathSync(workspace);
-        const targetRoot = realpathSync(target);
-        const unseenBeforeRoot = realpathSync(unseenBefore);
-        const unseenAfterRoot = realpathSync(unseenAfter);
-        const settingsPath = join(home, ".fx", "settings.json");
-        writeFileSync(
-          settingsPath,
-          JSON.stringify({
-            workspaces: {
-              [workspaceRoot]: { additional_directories: [targetLink] },
-            },
-          }) + "\n",
-          { mode: 0o600 },
-        );
-
-        session = await TmuxSession.create({
-          cwd: workspaceRoot,
-          env: {
-            ...NO_AUTH,
-            HOME: home,
-          },
-          stderrPath,
-        });
-        await session.waitForText("Run /help", TIMEOUT);
-        writeFileSync(
-          settingsPath,
-          JSON.stringify({
-            workspaces: {
-              [workspaceRoot]: {
-                additional_directories: [
-                  unseenBeforeRoot,
-                  targetRoot,
-                  unseenAfterRoot,
-                ],
-              },
-            },
-          }) + "\n",
-          { mode: 0o600 },
-        );
-
-        await session.sendText(`/workspace remove ${targetRoot}`);
-        await session.waitForText("runtime_changed=true", TIMEOUT);
-        const stored = JSON.parse(readFileSync(settingsPath, "utf8"));
-        expect(stored.workspaces[workspaceRoot].additional_directories).toEqual([
-          unseenBeforeRoot,
-          unseenAfterRoot,
-        ]);
-
-        await session.sendText("/clear");
-        await session.waitForPane(
-          (pane) => hasEmptyComposer(pane) && !pane.includes(targetRoot),
-          TIMEOUT,
-        );
-        await session.sendText("/workspace list");
-        await session.waitForText(unseenBeforeRoot, TIMEOUT);
-        await session.waitForText(unseenAfterRoot, TIMEOUT);
-        const pane = await session.capturePane();
-        expect(pane).not.toContain(targetRoot);
-        await session.sendText("/quit");
-        await session.waitForSessionEnd(TIMEOUT);
-        session = null;
-
-        expect(readFileSync(stderrPath, "utf8")).toBe("");
-      } finally {
-        rmSync(root, { recursive: true, force: true });
-      }
-    },
-    45_000,
-  );
-
-  serialTest(
-    "workspace removal prefers a concurrent canonical survivor before restart",
-    async () => {
-      const root = mkdtempSync(join(tmpdir(), "fx-workspace-survivor-moves-"));
-      try {
-        const home = join(root, "home");
-        const workspace = join(root, "workspace");
-        const removed = join(root, "removed");
-        const survivor = join(root, "survivor");
-        const retarget = join(root, "retarget");
-        const unseenBefore = join(root, "unseen-before");
-        const unseenAfter = join(root, "unseen-after");
-        const removedLink = join(root, "removed-link");
-        const survivorLinkA = join(root, "survivor-link-a");
-        const survivorLinkB = join(root, "survivor-link-b");
-        const stderrAPath = join(root, "stderr-a.log");
-        const stderrBPath = join(root, "stderr-b.log");
-        mkdirSync(join(home, ".fx"), { recursive: true, mode: 0o700 });
-        mkdirSync(workspace);
-        mkdirSync(removed);
-        mkdirSync(survivor);
-        mkdirSync(retarget);
-        mkdirSync(unseenBefore);
-        mkdirSync(unseenAfter);
-        symlinkSync(removed, removedLink, "dir");
-        symlinkSync(survivor, survivorLinkA, "dir");
-        symlinkSync(survivor, survivorLinkB, "dir");
-        const workspaceRoot = realpathSync(workspace);
-        const removedRoot = realpathSync(removed);
-        const survivorRoot = realpathSync(survivor);
-        const retargetRoot = realpathSync(retarget);
-        const unseenBeforeRoot = realpathSync(unseenBefore);
-        const unseenAfterRoot = realpathSync(unseenAfter);
-        const settingsPath = join(home, ".fx", "settings.json");
-        writeFileSync(
-          settingsPath,
-          JSON.stringify({
-            workspaces: {
-              [workspaceRoot]: {
-                additional_directories: [removedLink, survivorLinkA, survivorLinkB],
-              },
-            },
-          }) + "\n",
-          { mode: 0o600 },
-        );
-        const env = {
-          ...NO_AUTH,
-          HOME: home,
         };
+        const original = JSON.stringify({ ...legacy, max_agent_steps: 8 }) + "\n";
+        writeFileSync(projectPath, project);
+        writeFileSync(settingsPath, original, { mode: 0o600 });
 
-        session = await TmuxSession.create({
-          cwd: workspaceRoot,
-          env,
-          stderrPath: stderrAPath,
-        });
-        await session.waitForText("Run /help", TIMEOUT);
-        writeFileSync(
-          settingsPath,
-          JSON.stringify({
-            workspaces: {
-              [workspaceRoot]: {
-                additional_directories: [
-                  unseenBeforeRoot,
-                  removedLink,
-                  survivorLinkA,
-                  survivorRoot,
-                  survivorLinkB,
-                  unseenAfterRoot,
-                ],
-              },
-            },
-          }) + "\n",
-          { mode: 0o600 },
-        );
-        rmSync(survivorLinkA);
-        rmSync(survivorLinkB);
-        symlinkSync(retarget, survivorLinkA, "dir");
-        symlinkSync(retarget, survivorLinkB, "dir");
-        await session.sendText(`/workspace remove ${removedRoot}`);
-        await session.waitForText("runtime_changed=true", TIMEOUT);
-        await session.sendText("/quit");
-        await session.waitForSessionEnd(TIMEOUT);
-        session = null;
-
-        const stored = JSON.parse(readFileSync(settingsPath, "utf8"));
-        expect(stored.workspaces[workspaceRoot].additional_directories).toEqual([
-          unseenBeforeRoot,
-          survivorRoot,
-          unseenAfterRoot,
-        ]);
-        rmSync(survivorLinkA);
-        rmSync(survivorLinkB);
-
-        secondSession = await TmuxSession.create({
-          cwd: workspaceRoot,
-          env,
-          stderrPath: stderrBPath,
-        });
-        await secondSession.waitForText("Run /help", TIMEOUT);
-        await secondSession.sendText("/workspace list");
-        await secondSession.waitForText(unseenBeforeRoot, TIMEOUT);
-        await secondSession.waitForText(survivorRoot, TIMEOUT);
-        await secondSession.waitForText(unseenAfterRoot, TIMEOUT);
-        const pane = await secondSession.capturePane();
-        expect(pane).not.toContain(retargetRoot);
-        await secondSession.sendText("/quit");
-        await secondSession.waitForSessionEnd(TIMEOUT);
-        secondSession = null;
-
-        expect(readFileSync(stderrAPath, "utf8")).toBe("");
-        expect(readFileSync(stderrBPath, "utf8")).toBe("");
-      } finally {
-        rmSync(root, { recursive: true, force: true });
-      }
-    },
-    60_000,
-  );
-
-  serialTest(
-    "workspace removal uses observed identity and preserves an unseen source",
-    async () => {
-      const root = mkdtempSync(join(tmpdir(), "fx-workspace-source-retarget-"));
-      try {
-        const home = join(root, "home");
-        const workspace = join(root, "workspace");
-        const first = join(root, "first");
-        const second = join(root, "second");
-        const savedLink = join(root, "saved-link");
-        const unseenLink = join(root, "unseen-link");
-        const stderrPath = join(root, "stderr.log");
-        mkdirSync(join(home, ".fx"), { recursive: true, mode: 0o700 });
-        mkdirSync(workspace);
-        mkdirSync(first);
-        mkdirSync(second);
-        symlinkSync(first, savedLink, "dir");
-        const workspaceRoot = realpathSync(workspace);
-        const firstRoot = realpathSync(first);
-        const settingsPath = join(home, ".fx", "settings.json");
-        writeFileSync(
-          settingsPath,
-          JSON.stringify({
-            workspaces: {
-              [workspaceRoot]: { additional_directories: [savedLink] },
-            },
-          }) + "\n",
-          { mode: 0o600 },
-        );
-
-        session = await TmuxSession.create({
-          cwd: workspaceRoot,
-          env: {
-            ...NO_AUTH,
-            HOME: home,
-          },
-          stderrPath,
-        });
-        await session.waitForText("Run /help", TIMEOUT);
-
-        symlinkSync(first, unseenLink, "dir");
-        writeFileSync(
-          settingsPath,
-          JSON.stringify({
-            workspaces: {
-              [workspaceRoot]: {
-                additional_directories: [savedLink, unseenLink],
-              },
-            },
-          }) + "\n",
-          { mode: 0o600 },
-        );
-        rmSync(savedLink);
-        symlinkSync(second, savedLink, "dir");
-
-        await session.sendText(`/workspace remove ${savedLink}`);
-        await session.waitForText(firstRoot, TIMEOUT);
-        await session.sendText("/quit");
-        await session.waitForSessionEnd(TIMEOUT);
-        session = null;
-
-        const stored = JSON.parse(readFileSync(settingsPath, "utf8"));
-        expect(stored.workspaces[workspaceRoot].additional_directories).toEqual([
-          unseenLink,
-        ]);
-        expect(readFileSync(stderrPath, "utf8")).toBe("");
-      } finally {
-        rmSync(root, { recursive: true, force: true });
-      }
-    },
-    45_000,
-  );
-
-  serialTest(
-    "workspace add canonicalizes observed aliases before restart",
-    async () => {
-      const root = mkdtempSync(join(tmpdir(), "fx-workspace-source-restart-"));
-      try {
-        const home = join(root, "home");
-        const workspace = join(root, "workspace");
-        const first = join(root, "first");
-        const second = join(root, "second");
-        const added = join(root, "added");
-        const savedLink = join(root, "saved-link");
-        const stderrAPath = join(root, "stderr-a.log");
-        const stderrBPath = join(root, "stderr-b.log");
-        mkdirSync(join(home, ".fx"), { recursive: true, mode: 0o700 });
-        mkdirSync(workspace);
-        mkdirSync(first);
-        mkdirSync(second);
-        mkdirSync(added);
-        symlinkSync(first, savedLink, "dir");
-        const workspaceRoot = realpathSync(workspace);
-        const firstRoot = realpathSync(first);
-        const secondRoot = realpathSync(second);
-        const addedRoot = realpathSync(added);
-        const settingsPath = join(home, ".fx", "settings.json");
-        writeFileSync(
-          settingsPath,
-          JSON.stringify({
-            workspaces: {
-              [workspaceRoot]: {
-                additional_directories: [savedLink, firstRoot],
-              },
-            },
-          }) + "\n",
-          { mode: 0o600 },
-        );
-        const env = {
-          ...NO_AUTH,
-          HOME: home,
+        const checkSteps = async (expected: number) => {
+          const result = await runFx(["config", "get", "max_agent_steps"], { cwd, env });
+          expect([result.code, result.stdout, result.stderr]).toEqual([0, `${expected}\n`, ""]);
         };
+        await checkSteps(8);
+        expect(readFileSync(settingsPath, "utf8")).toBe(original);
+        rmSync(alias);
+        symlinkSync(cwd, alias, "dir");
+        const set = await runFx(["config", "set", "max_agent_steps", "9"], { cwd, env });
+        expect([set.code, set.stderr]).toEqual([0, ""]);
+        expect(JSON.parse(readFileSync(settingsPath, "utf8"))).toEqual({ ...legacy, max_agent_steps: 9 });
+        await checkSteps(9);
 
-        session = await TmuxSession.create({
-          cwd: workspaceRoot,
-          env,
-          stderrPath: stderrAPath,
-        });
-        await session.waitForText("Run /help", TIMEOUT);
-        rmSync(savedLink);
-        symlinkSync(second, savedLink, "dir");
-        await session.sendText(`/workspace add ${addedRoot}`);
-        await session.waitForText(addedRoot, TIMEOUT);
-        await session.sendText("/quit");
-        await session.waitForSessionEnd(TIMEOUT);
-        session = null;
-
-        const stored = JSON.parse(readFileSync(settingsPath, "utf8"));
-        expect(stored.workspaces[workspaceRoot].additional_directories).toEqual([
-          firstRoot,
-          addedRoot,
-        ]);
-        rmSync(savedLink);
-
-        secondSession = await TmuxSession.create({
-          cwd: workspaceRoot,
-          env,
-          stderrPath: stderrBPath,
-        });
-        await secondSession.waitForText("Run /help", TIMEOUT);
-        await secondSession.sendText("/workspace list");
-        await secondSession.waitForText(firstRoot, TIMEOUT);
-        await secondSession.waitForText(addedRoot, TIMEOUT);
-        const pane = await secondSession.capturePane();
-        expect(pane).not.toContain(secondRoot);
-        await secondSession.sendText("/quit");
-        await secondSession.waitForSessionEnd(TIMEOUT);
-        secondSession = null;
-
-        expect(readFileSync(stderrAPath, "utf8")).toBe("");
-        expect(readFileSync(stderrBPath, "utf8")).toBe("");
+        rmSync(alias);
+        const unset = await runFx(["config", "unset", "max_agent_steps"], { cwd, env });
+        expect([unset.code, unset.stderr]).toEqual([0, ""]);
+        await checkSteps(12);
+        expect(JSON.parse(readFileSync(settingsPath, "utf8"))).toEqual(legacy);
+        expect(readFileSync(projectPath, "utf8")).toBe(project);
       } finally {
         rmSync(root, { recursive: true, force: true });
       }
     },
-    60_000,
+    TIMEOUT,
   );
 
-  serialTest(
-    "workspace slash mutations persist across restart and remove cleanly",
+  test(
+    "removed directory and approval options fail without changing the profile",
     async () => {
-      const root = mkdtempSync(join(tmpdir(), "fx-workspace-slash-persistence-"));
+      const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-retired-options-")));
       try {
         const home = join(root, "home");
-        const workspace = join(root, "workspace");
-        const shared = join(root, "shared project");
-        const stderrAPath = join(root, "stderr-a.log");
-        const stderrBPath = join(root, "stderr-b.log");
-        mkdirSync(join(home, ".fx"), { recursive: true, mode: 0o700 });
-        mkdirSync(workspace);
-        mkdirSync(shared);
-        const workspaceRoot = realpathSync(workspace);
-        const sharedRoot = realpathSync(shared);
-        const env = {
-          ...NO_AUTH,
-          HOME: home,
-        };
-
-        session = await TmuxSession.create({
-          cwd: workspaceRoot,
-          env,
-          stderrPath: stderrAPath,
-        });
-        await session.waitForText("Run /help", TIMEOUT);
-        await session.sendText(`/workspace add ${sharedRoot}`);
-        await session.waitForPane(
-          (pane) =>
-            pane.replace(/\s+/g, "").includes(
-              "saved_changed=trueruntime_changed=true",
-            ),
-          TIMEOUT,
-        );
-        await session.sendText("/quit");
-        await session.waitForSessionEnd(TIMEOUT);
-        session = null;
-
-        const stored = JSON.parse(
-          readFileSync(join(home, ".fx", "settings.json"), "utf8"),
-        );
-        expect(stored.workspaces[workspaceRoot].additional_directories).toEqual([
-          sharedRoot,
-        ]);
-
-        secondSession = await TmuxSession.create({
-          cwd: workspaceRoot,
-          env,
-          stderrPath: stderrBPath,
-        });
-        await secondSession.waitForText("Run /help", TIMEOUT);
-        await secondSession.sendText("/workspace list");
-        await secondSession.waitForText(sharedRoot, TIMEOUT);
-        await secondSession.waitForPane(
-          (pane) => pane.replaceAll("\n", "").includes("active=true"),
-          TIMEOUT,
-        );
-        await secondSession.sendText(`/workspace remove ${sharedRoot}`);
-        await secondSession.waitForText("additional directories: (none)", TIMEOUT);
-        await secondSession.sendText("/quit");
-        await secondSession.waitForSessionEnd(TIMEOUT);
-        secondSession = null;
-
-        const cleared = JSON.parse(
-          readFileSync(join(home, ".fx", "settings.json"), "utf8"),
-        );
-        expect(cleared.workspaces?.[workspaceRoot]?.additional_directories).toBeUndefined();
-        expect(readFileSync(stderrAPath, "utf8")).toBe("");
-        expect(readFileSync(stderrBPath, "utf8")).toBe("");
-      } finally {
-        rmSync(root, { recursive: true, force: true });
-      }
-    },
-    60_000,
-  );
-
-  serialTest(
-    "workspace list marks a directory deleted during the session unavailable",
-    async () => {
-      const root = mkdtempSync(join(tmpdir(), "fx-workspace-live-availability-"));
-      try {
-        const home = join(root, "home");
-        const workspace = join(root, "workspace");
+        const cwd = join(root, "project");
         const shared = join(root, "shared");
-        const stderrPath = join(root, "stderr.log");
         mkdirSync(join(home, ".fx"), { recursive: true, mode: 0o700 });
-        mkdirSync(workspace);
+        mkdirSync(cwd);
         mkdirSync(shared);
-        const workspaceRoot = realpathSync(workspace);
-        const sharedRoot = realpathSync(shared);
-        const env = {
-          ...NO_AUTH,
-          HOME: home,
-        };
-
-        session = await TmuxSession.create({
-          cwd: workspaceRoot,
-          env,
-          stderrPath,
-        });
-        await session.waitForText("Run /help", TIMEOUT);
-        await session.sendText(`/workspace add ${sharedRoot}`);
-        await session.waitForPane(
-          (pane) =>
-            pane.replace(/\s+/g, "").includes(
-              `${sharedRoot}saved=truecommand_line=falseavailable=trueactive=true`,
-            ),
-          TIMEOUT,
-        );
-
-        rmSync(sharedRoot, { recursive: true });
-        await session.sendText("/workspace list");
-        await session.waitForPane(
-          (pane) =>
-            pane.replace(/\s+/g, "").includes(
-              `${sharedRoot}saved=truecommand_line=falseavailable=falseactive=false`,
-            ),
-          TIMEOUT,
-        );
-        const scrollback = await session.captureFullScrollback();
-        expect(scrollback.replace(/\s+/g, "")).toContain(
-          `${sharedRoot}saved=truecommand_line=falseavailable=falseactive=false`,
-        );
-
-        await session.sendText("/quit");
-        await session.waitForSessionEnd(TIMEOUT);
-        session = null;
-        expect(readFileSync(stderrPath, "utf8")).toBe("");
+        const settingsPath = join(home, ".fx", "settings.json");
+        const original = JSON.stringify({
+          effort: "high",
+          workspaces: { [cwd]: { additional_directories: [shared] } },
+        }) + "\n";
+        writeFileSync(settingsPath, original, { mode: 0o600 });
+        const env = { ...NO_AUTH, HOME: home, FX_DISABLE_KEYCHAIN: "1" };
+        for (const [args, diagnostic] of [
+          // Without the workspace command, these are unquoted multi-word prompts.
+          [["workspace", "add", home], "put the prompt in quotes"],
+          [["workspace", "remove", shared], "put the prompt in quotes"],
+          [["workspace", "clear"], "put the prompt in quotes"],
+          [["config", "unset", "workspaces"], "unknown setting workspaces"],
+          [["config", "unset", "additional_directories"], "unknown setting additional_directories"],
+          [["config", "set", "permission_mode", "auto"], "unknown setting permission_mode"],
+          [["--add-dir", shared, "status"], "unknown flag --add-dir"],
+          [["--no-additional-dirs", "status"], "unknown flag --no-additional-dirs"],
+          [["ask", "--permission-mode", "auto", "test"], "unknown flag --permission-mode"],
+        ] as const) {
+          const result = await runFx([...args], { cwd, env });
+          expect([result.code, result.stdout]).toEqual([2, ""]);
+          expect(result.stderr).toContain(diagnostic);
+          expect(readFileSync(settingsPath, "utf8")).toBe(original);
+        }
       } finally {
         rmSync(root, { recursive: true, force: true });
       }
     },
-    60_000,
+    TIMEOUT,
   );
 
   serialTest(
-    "workspace list restores canonical access through a new symlinked ancestor",
+    "read_file follows a new symlink outside the project without a saved directory or extra instructions",
     async () => {
       const root = mkdtempSync(join(tmpdir(), "fx-workspace-restored-canonical-"));
       try {
@@ -2977,18 +2232,11 @@ describe.skipIf(!tmuxAvailable())("config persistence", () => {
         writeFileSync(join(shared, "fixture.txt"), `${fixture}\n`);
         writeFileSync(join(shared, "AGENTS.md"), `${instructionSentinel}\n`);
         const workspaceRoot = realpathSync(workspace);
-        const sharedRoot = realpathSync(shared);
-        writeFileSync(
-          join(home, ".fx", "settings.json"),
-          JSON.stringify({
-            sandbox: "none",
-            permission_mode: "auto",
-            permission: {},
-            workspaces: {
-              [workspaceRoot]: { additional_directories: [source] },
-            },
-          }),
-        );
+        const settingsPath = join(home, ".fx", "settings.json");
+        const original = JSON.stringify({
+          workspaces: { [workspaceRoot]: { additional_directories: [join(root, "unrelated")] } },
+        }) + "\n";
+        writeFileSync(settingsPath, original, { mode: 0o600 });
 
         const gateway = startFakeGateway([
           fakeGatewayToolCall("restored-root-read", "read_file", {
@@ -3015,31 +2263,24 @@ describe.skipIf(!tmuxAvailable())("config persistence", () => {
           await session.waitForText("Run /help", TIMEOUT);
 
           symlinkSync(realParent, parentLink, "dir");
-          await session.sendText("/workspace list");
-          await session.waitForPane(
-            (pane) =>
-              pane.replace(/\s+/g, "").includes(
-                `${sharedRoot}saved=truecommand_line=falseavailable=trueactive=true`,
-              ),
-            TIMEOUT,
-          );
-
-          await session.sendText("Read the restored workspace fixture once.");
-          await session.waitForText("RESTORED_CANONICAL_ROOT_COMPLETE", TIMEOUT);
+          await session.sendText("Read the linked fixture once.");
+          await session.waitForReplyAndTurnEnd("RESTORED_CANONICAL_ROOT_COMPLETE", TIMEOUT);
           expect(gateway.requests).toHaveLength(2);
+          expect(gateway.requests[0]!.body).not.toContain(join(root, "unrelated"));
           for (const request of gateway.requests) {
             expect(request.body).not.toContain(instructionSentinel);
             expect(request.body).not.toContain("target outside workspace");
             expect(request.body).not.toContain("Not executed");
           }
           expect(gateway.requests[1]!.body).toContain(fixture);
-          expect(readFileSync(stderrPath, "utf8")).toBe("");
           expect(session.isAlive()).toBe(true);
           expect(session.isPaneAlive()).toBe(true);
 
           await session.sendText("/quit");
           await session.waitForSessionEnd(TIMEOUT);
           session = null;
+          expect(readFileSync(settingsPath, "utf8")).toBe(original);
+          expect(readFileSync(stderrPath, "utf8")).toBe("");
         } finally {
           gateway.stop();
         }
@@ -3048,80 +2289,5 @@ describe.skipIf(!tmuxAvailable())("config persistence", () => {
       }
     },
     60_000,
-  );
-
-  serialTest(
-    "workspace slash removal explains launch restoration and uses friendly errors",
-    async () => {
-      const root = mkdtempSync(join(tmpdir(), "fx-workspace-launch-removal-"));
-      try {
-        const home = join(root, "home");
-        const workspace = join(root, "workspace");
-        const shared = join(root, "shared");
-        const unknown = join(root, "unknown");
-        const stderrPath = join(root, "stderr.log");
-        mkdirSync(join(home, ".fx"), { recursive: true, mode: 0o700 });
-        mkdirSync(workspace);
-        mkdirSync(shared);
-        mkdirSync(unknown);
-        const workspaceRoot = realpathSync(workspace);
-        const sharedRoot = realpathSync(shared);
-        const unknownRoot = realpathSync(unknown);
-        const env = {
-          ...NO_AUTH,
-          HOME: home,
-        };
-
-        session = await TmuxSession.create({
-          cmd: `${shellQuote(FX_BIN)} --add-dir ${sharedRoot}`,
-          cwd: workspaceRoot,
-          env,
-          stderrPath,
-        });
-        await session.waitForText("Run /help", TIMEOUT);
-        await session.sendText(`/workspace remove ${unknownRoot}`);
-        await session.waitForText(
-          "Workspace update rejected: directory is not configured as an additional workspace",
-          TIMEOUT,
-        );
-        await session.sendText(`/workspace remove ${workspaceRoot}`);
-        await session.waitForText(
-          "the primary workspace cannot be added or removed",
-          TIMEOUT,
-        );
-        let pane = await session.capturePane();
-        expect(pane).not.toContain("PrimaryDirectory");
-
-        await session.sendText(`/workspace remove ${sharedRoot}`);
-        await session.waitForPane(
-          (pane) =>
-            pane.replaceAll("\n", "").includes("launch_flag_can_restore=true"),
-          TIMEOUT,
-        );
-        await session.waitForText(
-          "warning: repeating --add-dir can restore removed access on the next launch",
-          TIMEOUT,
-        );
-        await session.waitForText("additional directories: (none)", TIMEOUT);
-        pane = await session.capturePane();
-        expect(pane).not.toContain("PrimaryDirectory");
-
-        await session.sendText("/quit");
-        await session.waitForSessionEnd(TIMEOUT);
-        session = null;
-
-        const settingsPath = join(home, ".fx", "settings.json");
-        if (statSync(settingsPath, { throwIfNoEntry: false })) {
-          const stored = JSON.parse(readFileSync(settingsPath, "utf8"));
-          expect(
-            stored.workspaces?.[workspaceRoot]?.additional_directories,
-          ).toBeUndefined();
-        }
-        expect(readFileSync(stderrPath, "utf8")).toBe("");
-      } finally {
-        rmSync(root, { recursive: true, force: true });
-      }
-    },
-    45_000,
   );
 });

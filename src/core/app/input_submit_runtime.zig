@@ -1126,8 +1126,10 @@ pub fn SubmitRuntime(comptime App: type) type {
             }
 
             if (enteredCommand(app, agents.screenAgentOf(app), expanded.text)) |entered| {
-                if (try refuseSessionCommandOnSubagentScreen(app, agents.screenAgentOf(app), entered.command, entered.image_prefix)) return;
-                if (requiresPromptCredential(entered.command, entered.submission) and !try preflightQueuedPrompt(app, agents.screenAgentOf(app))) return;
+                if (entered.command) |command| {
+                    if (try refuseSessionCommandOnSubagentScreen(app, agents.screenAgentOf(app), command, entered.image_prefix)) return;
+                    if (requiresPromptCredential(command, entered.submission) and !try preflightQueuedPrompt(app, agents.screenAgentOf(app))) return;
+                }
                 try submitSlashCommand(app, agents.screenAgentOf(app), entered.text, entered.image_prefix, max_prompt_history);
                 return;
             }
@@ -1410,15 +1412,17 @@ pub fn SubmitRuntime(comptime App: type) type {
         /// composer that sends nothing is empty (`composerSendsNothing`).
         fn composerOnEnter(app: *App, agent: *AppAgent, expanded_text: []const u8) submission_state.Composer {
             if (enteredCommand(app, agent, expanded_text)) |entered| {
-                return if (requiresPromptCredential(entered.command, entered.submission)) .credential_command else .local_command;
+                const command = entered.command orelse return .local_command;
+                return if (requiresPromptCredential(command, entered.submission)) .credential_command else .local_command;
             }
             if (composerSendsNothing(app)) return .empty;
             return .prompt;
         }
 
-        /// A known slash command that Enter runs: at the start of the composer, or after its images.
+        /// Enter handles registered and removed commands locally, even after images.
         const EnteredCommand = struct {
-            command: *const command_specs.PackedSlashSpec,
+            /// Null for a removed name, which routes to the unknown command notice.
+            command: ?*const command_specs.PackedSlashSpec,
             /// What the credential check reads: the command the slash picker resolved.
             submission: []const u8,
             /// The command as typed, from its slash on.
@@ -1431,8 +1435,9 @@ pub fn SubmitRuntime(comptime App: type) type {
         fn enteredCommand(app: *App, agent: *AppAgent, expanded_text: []const u8) ?EnteredCommand {
             const left_trimmed = std.mem.trimStart(u8, expanded_text, " \t\r\n");
             const submission = resolvedSlashSubmission(app, agent, left_trimmed);
-            if (knownSlashCommand(app, submission)) |command| {
-                return .{ .command = command, .submission = submission, .text = left_trimmed, .image_prefix = null };
+            const first = knownSlashCommand(app, submission);
+            if (first != null or command_specs.removedSlashNotice(submission) != null) {
+                return .{ .command = first, .submission = submission, .text = left_trimmed, .image_prefix = null };
             }
             const command_start = pendingImagesPrefixEnd(
                 app.input_runtime.edit_state.input.items,
@@ -1442,7 +1447,8 @@ pub fn SubmitRuntime(comptime App: type) type {
                 agent.pending_images.items,
             ) orelse return null;
             const command_text = expanded_text[command_start..];
-            const command = knownSlashCommand(app, command_text) orelse return null;
+            const command = knownSlashCommand(app, command_text);
+            if (command == null and command_specs.removedSlashNotice(command_text) == null) return null;
             return .{ .command = command, .submission = command_text, .text = command_text, .image_prefix = expanded_text[0..command_start] };
         }
 

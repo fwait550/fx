@@ -206,7 +206,7 @@ async function waitForSettledChild(fixture: Fixture, id: string, children: numbe
 }
 
 function spawnAsk(fixture: Fixture, gateway: any, args: string[], cwd = fixture.workspace) {
-  const child = spawnFx(["ask", "--json", "--auto", ...args], {
+  const child = spawnFx(["ask", "--json", ...args], {
     cwd,
     env: fxChildEnv({ ...env(fixture, gateway), FX_SOUND: "0" }) as Record<string, string>,
     stdio: "ignore",
@@ -237,7 +237,7 @@ function askWithSizeLimit(fixture: Fixture, gateway: any, blocks: number, args: 
   return new Promise<{ code: number | null; stdout: string; stderr: string }>((resolve) => {
     const child = spawn(
       "/bin/sh",
-      ["-c", `trap '' XFSZ; ulimit -f ${blocks}; exec "$0" "$@"`, FX_BIN, "ask", "--json", "--auto", ...args],
+      ["-c", `trap '' XFSZ; ulimit -f ${blocks}; exec "$0" "$@"`, FX_BIN, "ask", "--json", ...args],
       { cwd: fixture.workspace, env: plainEnv(fxChildEnv({ ...env(fixture, gateway), ...extraEnv })) as Record<string, string> },
     );
     let stdout = "";
@@ -294,7 +294,7 @@ function command(fixture: Fixture, gateway: any, args: string[], cwd = fixture.w
 }
 
 async function ask(fixture: Fixture, gateway: any, args: string[], extraEnv: Record<string, string | undefined> = {}) {
-  const result = await runFx(["ask", "--json", "--auto", ...args], {
+  const result = await runFx(["ask", "--json", ...args], {
     cwd: fixture.workspace,
     env: { ...env(fixture, gateway), ...extraEnv },
     timeoutMs: TIMEOUT,
@@ -541,7 +541,7 @@ test("[dev-experiment:workspace_capture] fx ask sends the turn's request while i
     return fakeGatewayToolCall("beside-write", "write_file", { path: target, content: "made\n" });
   }, { classifierDecision: "clear" });
   try {
-    const result = await runFx(["ask", "--json", "--auto", "Write the file."], {
+    const result = await runFx(["ask", "--json", "Write the file."], {
       cwd: fixture.workspace,
       env: { ...env(fixture, gateway), FX_TEST_WORKSPACE_CAPTURE_START_HELD: held, FX_TEST_WORKSPACE_CAPTURE_START_RELEASE: release },
       timeoutMs: TIMEOUT,
@@ -584,7 +584,7 @@ test("[dev-experiment:workspace_capture] fx started by runFx or spawnAsk ignores
   process.env.FX_TEST_WORKSPACE_CAPTURE_START_HELD = held;
   process.env.FX_TEST_WORKSPACE_CAPTURE_START_RELEASE = release;
   try {
-    const run = await runFx(["ask", "--json", "--auto", "First."], { cwd: fixture.workspace, env: env(fixture, gateway), timeoutMs: TIMEOUT });
+    const run = await runFx(["ask", "--json", "First."], { cwd: fixture.workspace, env: env(fixture, gateway), timeoutMs: TIMEOUT });
     const runHeld = existsSync(held);
     rmSync(held, { force: true });
     const { exited } = spawnAsk(fixture, gateway, ["Second."]);
@@ -623,7 +623,7 @@ test("[dev-experiment:workspace_capture] fx ask killed while its start capture i
     return new Promise<Response>(() => {});
   });
   try {
-    const child = spawnFx(["ask", "--json", "--auto", "Before the kill."], {
+    const child = spawnFx(["ask", "--json", "Before the kill."], {
       cwd: fixture.workspace,
       env: fxChildEnv({ ...env(fixture, gateway), FX_TEST_WORKSPACE_CAPTURE_START_HELD: held, FX_TEST_WORKSPACE_CAPTURE_START_RELEASE: release }) as Record<string, string>,
       stdio: "ignore",
@@ -663,7 +663,7 @@ test("[dev-experiment:workspace_capture] fx ask finishes and leaves a FIFO alone
   try {
     const mkfifo = Bun.spawnSync(["mkfifo", held]);
     expect(mkfifo.exitCode).toBe(0);
-    const result = await runFx(["ask", "--json", "--auto", "Say done."], {
+    const result = await runFx(["ask", "--json", "Say done."], {
       cwd: fixture.workspace,
       env: { ...env(fixture, gateway), FX_TEST_WORKSPACE_CAPTURE_START_HELD: held, FX_TEST_WORKSPACE_CAPTURE_START_RELEASE: release },
       timeoutMs: TIMEOUT,
@@ -702,7 +702,7 @@ test("[dev-experiment:workspace_capture] fx ask never captures a repository at t
     return fakeGatewayToolCall("home-write", "write_file", { path: target, content: "private\n" });
   }, { classifierDecision: "clear" });
   try {
-    const result = await runFx(["ask", "--json", "--auto", "Write a note in my home folder."], {
+    const result = await runFx(["ask", "--json", "Write a note in my home folder."], {
       cwd: fixture.workspace,
       env: { ...env(fixture, gateway), FX_TRACE_LOG: trace, FX_TRACE_SCOPES: "workspace" },
       timeoutMs: TIMEOUT,
@@ -745,7 +745,7 @@ test("[dev-experiment:workspace_capture] fx ask never captures a home folder kep
   const trace = join(fixture.root, "private.trace.log");
   const gateway = startFakeGateway([fakeGatewayFinalText("PRIVATE_HOME")]);
   try {
-    const result = await runFx(["ask", "--json", "--auto", "Work in my notes."], {
+    const result = await runFx(["ask", "--json", "Work in my notes."], {
       cwd: notes,
       env: { ...env(fixture, gateway), FX_TRACE_LOG: trace, FX_TRACE_SCOPES: "workspace" },
       timeoutMs: TIMEOUT,
@@ -778,7 +778,7 @@ test("[dev-experiment:workspace_capture] fx ask leaves fx's profile folder out o
   writeFileSync(join(profile, "settings.json"), JSON.stringify({ experimental: { workspace_capture: true } }));
   const gateway = startFakeGateway([fakeGatewayFinalText("PROFILE_INSIDE")]);
   try {
-    const result = await runFx(["ask", "--json", "--auto", "Profile marker prompt."], {
+    const result = await runFx(["ask", "--json", "Profile marker prompt."], {
       cwd: fixture.workspace,
       env: { ...env(fixture, gateway), FX_HOME: profile },
       timeoutMs: TIMEOUT,
@@ -836,7 +836,7 @@ test("[dev-experiment:workspace_capture] fx ask records a budget refusal and wri
     ftruncateSync(ballast, 6 * 1024 ** 3);
     closeSync(ballast);
     const trace = join(fixture.root, "budget.trace.log");
-    const over = await runFx(["ask", "--json", "--auto", "Over the budget."], {
+    const over = await runFx(["ask", "--json", "Over the budget."], {
       cwd: fixture.workspace,
       env: { ...env(fixture, gateway), FX_TRACE_LOG: trace, FX_TRACE_SCOPES: "workspace" },
       timeoutMs: TIMEOUT,
@@ -1629,7 +1629,7 @@ test("fx ask killed in the middle of a turn resumes with that turn interrupted",
     expect(created.code).toBe(0);
     const id = JSON.parse(created.stdout).session_id;
 
-    const child = spawnFx(["ask", "--json", "--auto", "--resume", id, "This turn is killed."], {
+    const child = spawnFx(["ask", "--json", "--resume", id, "This turn is killed."], {
       cwd: fixture.workspace,
       env: fxChildEnv(env(fixture, gateway)) as Record<string, string>,
       stdio: "ignore",
@@ -3430,12 +3430,12 @@ test.skipIf(!tmuxAvailable())(forkLayoutTest, async () => {
     expect(body.at(-2)).toBe("");
     expect(wide.hint).toBe("↑↓ navigate     enter fork     esc close");
 
-    // Shift+Tab with the menu open must not switch the permission mode behind it.
+    // The menu holds Shift+Tab, so it cannot change the model effort.
     await app.session.sendKeys("BTab");
     await app.session.sendKeys("Escape");
     // Wait for the footer row too: a repaint can show an empty pane for a moment.
-    const closed = await app.session.waitForPane((pane) => !pane.includes("enter fork") && /^\S[^\n]* · /m.test(pane), TIMEOUT);
-    expect(closed).toMatch(/^auto · /m);
+    const closed = await app.session.waitForPane((pane) => !pane.includes("enter fork") && /^gpt-5 *$/m.test(pane), TIMEOUT);
+    expect(closed).toMatch(/^gpt-5 *$/m);
     expect(closed).not.toContain("Full access enabled");
 
     await app.session.resizeWindow(32, 18);
@@ -6292,7 +6292,7 @@ function writeRepositoryProfile(folder: string, name: string, profile: object, p
 
 /// `fx ask` run in `cwd`, such as another repository than the fixture's.
 function askIn(fixture: Fixture, gateway: any, cwd: string, args: string[]) {
-  return runFx(["ask", "--json", "--auto", ...args], { cwd, env: env(fixture, gateway), timeoutMs: TIMEOUT });
+  return runFx(["ask", "--json", ...args], { cwd, env: env(fixture, gateway), timeoutMs: TIMEOUT });
 }
 
 /// The tools a request offered the model, by name.
@@ -7018,7 +7018,7 @@ test("fx sessions and fx session show sessions by workspace and page them", asyn
   try {
     const a = JSON.parse((await ask(fixture, gateway, ["List question A."])).stdout).session_id;
     expect((await ask(fixture, gateway, ["--resume", a, "List question A two."])).code).toBe(0);
-    const inOther = await runFx(["ask", "--json", "--auto", "List question B."], { cwd: other, env: env(fixture, gateway), timeoutMs: TIMEOUT });
+    const inOther = await runFx(["ask", "--json", "List question B."], { cwd: other, env: env(fixture, gateway), timeoutMs: TIMEOUT });
     const b = JSON.parse(inOther.stdout).session_id;
     const c = JSON.parse((await ask(fixture, gateway, ["List question C."])).stdout).session_id;
     const ids = (listed: any) => listed.sessions.map((summary: any) => summary.id);

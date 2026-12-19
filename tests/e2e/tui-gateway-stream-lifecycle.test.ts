@@ -1915,7 +1915,6 @@ async function launchRouteRecoveryTui(
       AI_GATEWAY_API_KEY: "fake-route-recovery-key",
       VERCEL_OIDC_TOKEN: undefined,
       FX_AUTO_UPGRADE: "0",
-      FX_PERMISSION_MODE: "auto",
       FX_GATEWAY_BASE_URL: queuedGateway.baseUrl,
       FX_GATEWAY_CHAT_URL: queuedGateway.chatUrl,
       FX_TEST_GATEWAY_CHAT_URL: queuedGateway.chatUrl,
@@ -3930,6 +3929,46 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
   );
 
   test(
+    "/reload waits for a reply, reopens the same conversation and reads new settings",
+    async () => {
+      const hold: TokenProgressHoldState = { started: false, cancelled: false };
+      const { queuedGateway, stderrPath } = await launchRouteRecoveryTui(
+        "fx-reload-",
+        [() => stagedTokenProgressResponse(hold, "provider text", "DONE_BEFORE_RELOAD"), fakeGatewayFinalText("DONE_AFTER_RELOAD")],
+        { width: 110, height: 40 },
+      );
+      await session!.sendText("/reload shell");
+      await session!.waitForText("The next command reloads your shell startup files", TIMEOUT);
+      await session!.sendText("/reload invalid");
+      await session!.waitForText("usage: /reload [shell]", TIMEOUT);
+      await session!.sendText("Hold this reply open.");
+      await session!.waitForText("Thinking", TIMEOUT);
+      await session!.sendText("/reload");
+      await session!.waitForText("Reloading when idle", TIMEOUT);
+      await session!.sendText("/reload");
+      await session!.waitForText("Reload cancelled", TIMEOUT);
+      await session!.sendText("/reload");
+      await session!.waitForPane((pane) => pane.split("Reloading when idle").length === 3, TIMEOUT);
+      expect(hold.cancelled).toBe(false);
+      writeFileSync(join(root!, "home", ".fx", "settings.json"), JSON.stringify({ max_agent_steps: 37 }));
+      hold.sendContent!();
+      hold.sendMoreContent!();
+      hold.finish!();
+      await session!.waitForPane((pane) => pane.includes("session resumed") && pane.includes("DONE_BEFORE_RELOAD"), TIMEOUT);
+      await session!.sendText("/status");
+      await session!.waitForPane((pane) => /Step limit\s+37/.test(pane), TIMEOUT);
+      await session!.sendKeys("Escape");
+      await session!.waitForComposer(TIMEOUT);
+      await session!.sendText("Continue after the reload.");
+      await session!.waitForReplyAndTurnEnd("DONE_AFTER_RELOAD", TIMEOUT);
+      expect(queuedGateway.requests).toHaveLength(2);
+      expect(queuedGateway.requests[1]!.body).toContain("DONE_BEFORE_RELOAD");
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+    },
+    TIMEOUT * 3,
+  );
+
+  test(
     "Ctrl+T shows and folds provider thinking during and after a turn",
     async () => {
       const hold: TokenProgressHoldState = { started: false, cancelled: false };
@@ -3940,6 +3979,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
         [() => stagedTokenProgressResponse(hold, thought, answer)],
       );
       await session!.sendText("Answer this question.");
+      await waitForCondition(() => hold.started, "the gateway sent the thinking text");
       expect(await session!.waitForText("Thinking", TIMEOUT)).not.toContain(thought);
       await session!.sendKeys("C-t");
       await session!.waitForText(thought, TIMEOUT);
@@ -3954,6 +3994,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       await session!.sendKeys("C-t");
       await session!.waitForPane((pane) => pane.includes(answer) && !pane.includes(thought), TIMEOUT);
       expect(queuedGateway.requests).toHaveLength(1);
+      expect(queuedGateway.classifierRequests).toHaveLength(0);
       expect(readFileSync(stderrPath, "utf8")).toBe("");
     },
     TIMEOUT * 2,

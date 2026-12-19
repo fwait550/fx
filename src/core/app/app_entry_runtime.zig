@@ -86,8 +86,6 @@ pub const Config = struct {
     inspect_mcp_local_config: mcp_health.InspectLocalConfigFn =
         mcp_health.inspectLocalConfigUnavailable,
     load_mcp_host: ?mcp_host.LoadFn = null,
-    /// For the warnings `fx permissions` gives about rules that name MCP tools.
-    mcp_server_names: ?mcp_host.ServerNamesFn = null,
     acp_runner: acp_runner.Runner,
 };
 
@@ -271,7 +269,7 @@ fn initFailure(deps: RunDeps, launch: *cli_surface.InteractiveLaunch, alloc: All
             return .{ .exit = 1 };
         },
         error.NoSavedSessions => {
-            writeStderr(deps, "fx: no saved sessions for this workspace.\n");
+            writeStderr(deps, "fx: no saved sessions for this folder.\n");
             return .{ .exit = 1 };
         },
         error.NoReadableSessions => {
@@ -728,8 +726,8 @@ test "a relaunch keeps only the key pipe's read end across the exec" {
 /// Starts fx again as `fx <launch flags> --resume <id>` in the session's
 /// folder, which the picker's folder question chose (D112). The launch then
 /// reads that folder's settings, instructions, skills, hooks, and MCP
-/// servers, as any launch there does, but keeps this launch's flags and the
-/// permission mode in use (`FolderRelaunch.restartArgs`). Returns only when
+/// servers, as any launch there does, and keeps this launch's flags
+/// (`FolderRelaunch.restartArgs`). Returns only when
 /// the start failed, after it says how to resume by hand.
 fn relaunchInSessionFolder(comptime App: type, alloc: Allocator, deps: RunDeps, relaunch: *const app_session_runtime.FolderRelaunch) void {
     // First, so every way the restart can fail prints it too (R3.8).
@@ -897,7 +895,6 @@ fn cliSurfaceConfig(cfg: Config) cli_surface.Config {
         .inspect_mcp_profile_config = cfg.inspect_mcp_profile_config,
         .inspect_mcp_local_config = cfg.inspect_mcp_local_config,
         .load_mcp_host = cfg.load_mcp_host,
-        .mcp_server_names = cfg.mcp_server_names,
         .acp_runner = cfg.acp_runner,
     };
 }
@@ -2744,7 +2741,7 @@ test "app entry maps missing saved sessions to exit one" {
     const alloc = std.testing.allocator;
     const Case = struct { err: anyerror, stderr: []const u8 };
     for ([_]Case{
-        .{ .err = error.NoSavedSessions, .stderr = "fx: no saved sessions for this workspace.\n" },
+        .{ .err = error.NoSavedSessions, .stderr = "fx: no saved sessions for this folder.\n" },
         // Only an update's own relaunch opens a fresh session instead (D81).
         .{ .err = error.SessionNotFound, .stderr = "fx: saved session not found.\n" },
         .{

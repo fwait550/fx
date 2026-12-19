@@ -201,7 +201,6 @@ function fxEnv(
     FX_SOUND: "0",
     FX_AUTO_UPGRADE: "0",
     FX_DISABLE_KEYCHAIN: "1",
-    FX_PERMISSION_MODE: "yolo",
     ...extraEnv,
   };
 }
@@ -243,7 +242,7 @@ test.skipIf(!tmuxAvailable())(
     // `guard\ ` is the word `guard `, so /hook looks for that id and finds none.
     await current.session.pasteText("/hook show guard\\ ");
     await current.session.sendKeys("Enter");
-    await current.session.waitForText('No hook with id "guard " for this workspace.', TIMEOUT);
+    await current.session.waitForText('No hook with id "guard " for this folder.', TIMEOUT);
     await current.session.waitForComposer(TIMEOUT);
     expect(await current.session.captureFullScrollback()).not.toContain("unmatched quote");
   },
@@ -722,50 +721,62 @@ test.skipIf(!tmuxAvailable())(
   TEST_TIMEOUT,
 );
 
-// A trusted ConfigChange hook with one id. /permissions changes the permission mode through it.
+async function enableHook(fixture: Fixture, id: string): Promise<void> {
+  const result = await runFx(["hook", "enable", id], {
+    cwd: fixture.workspace,
+    env: { HOME: fixture.home, AI_AGENT: undefined },
+    timeoutMs: TIMEOUT,
+  });
+  expect(result.code).toBe(0);
+}
+
+// A ConfigChange hook with one id.
 function configChangeHooks(id: string, command: string) {
   return { hooks: { ConfigChange: [{ hooks: [{ type: "command", id, command, timeout: 60 }] }] } };
 }
 
 test.skipIf(!tmuxAvailable())(
-  "/permissions waits for a ConfigChange hook: the working line shows, typing still works, and the mode changes when the hook allows",
+  "/effort waits for a ConfigChange hook: the working line shows, typing still works, and the effort changes when the hook allows",
   async () => {
     const fixture = makeFixture();
     const gate = join(fixture.workspace, "gate-open");
     writeProjectHooks(fixture, configChangeHooks("waiter", `while [ ! -f '${gate}' ]; do sleep 0.05; done`));
-    await trust(fixture, "waiter");
+    await enableHook(fixture, "waiter");
     const { session } = await launch(fixture, [fakeGatewayFinalText("unused")]);
-    await session.waitForText("full access ·", TIMEOUT);
+    await session.waitForText("thinker", TIMEOUT);
 
-    await session.sendText("/permissions ask");
-    await session.waitForText("Checking hooks for the permission mode", 5_000);
+    await session.sendText("/effort high");
+    await session.waitForText("Checking hooks for the setting change", 5_000);
     // The UI thread keeps reading keys while the hook waits (R2.1).
     await session.sendLiteralText("typed while the check runs");
     await session.waitForText("typed while the check runs", 3_000);
-    expect(await session.capturePane()).toContain("full access ·");
+    expect(savedEffort(fixture)).toBeUndefined();
+    expect(await session.capturePane()).not.toContain("thinker · high");
 
     // The hook allows the change once its gate file exists.
     writeFileSync(gate, "");
-    await session.waitForText("ask ·", 10_000);
+    await session.waitForText("Reasoning effort set to high for acme/thinker", 10_000);
+    expect(savedEffort(fixture)).toBe("high");
+    expect(await session.capturePane()).toContain("typed while the check runs");
   },
   TEST_TIMEOUT,
 );
 
 test.skipIf(!tmuxAvailable())(
-  "Esc twice stops a /permissions check: its hook group ends, the mode keeps its value, and the notice says it was cancelled",
+  "Esc twice stops an /effort check and its hook group, preserves the effort, and reports cancellation",
   async () => {
     const fixture = makeFixture();
     const pidFile = join(fixture.workspace, "config-hook.pid");
     const fifo = join(fixture.workspace, "hook.fifo");
     makeFifo(fifo);
     writeProjectHooks(fixture, configChangeHooks("sleepy", `exec 3> '${fifo}'; echo $$ > '${pidFile}'; exec sleep 30`));
-    await trust(fixture, "sleepy");
+    await enableHook(fixture, "sleepy");
     const { session } = await launch(fixture, [fakeGatewayFinalText("unused")]);
-    await session.waitForText("full access ·", TIMEOUT);
+    await session.waitForText("thinker", TIMEOUT);
 
     // The reader must be open before the hook opens the FIFO's write end.
     const hookGone = untilWritersGone(fifo);
-    await session.sendText("/permissions ask");
+    await session.sendText("/effort high");
     await untilChange(fixture.workspace, () => pidWritten(pidFile));
     const pid = Number(readFileSync(pidFile, "utf8").trim());
     expect(processGroupAlive(pid)).toBe(true);
@@ -776,50 +787,57 @@ test.skipIf(!tmuxAvailable())(
     await session.sendKeys("Escape");
     // Each process the hook started holds the FIFO open, so end of file means all have exited (a group check races the exit).
     expect(await hookGone).toBe(true);
-    await session.waitForText("The permission mode change was cancelled", 5_000);
+    await session.waitForText("The setting change was cancelled. Its hooks were stopped.", 5_000);
     expect(await session.captureFullScrollback()).not.toMatch(/failed:\s+was\s+cancelled/);
-    expect(await session.capturePane()).toContain("full access ·");
+    expect(savedEffort(fixture)).toBeUndefined();
+    expect(await session.capturePane()).not.toContain("thinker · high");
   },
   TEST_TIMEOUT,
 );
 
 test.skipIf(!tmuxAvailable())(
-  "a ConfigChange hook that refuses keeps the permission mode and shows its refusal",
+  "a ConfigChange hook that refuses keeps the effort and shows its refusal",
   async () => {
     const fixture = makeFixture();
-    writeProjectHooks(fixture, configChangeHooks("refuser", "echo 'no mode change' >&2; exit 2"));
-    await trust(fixture, "refuser");
+    writeProjectHooks(fixture, configChangeHooks("refuser", "echo 'no effort change' >&2; exit 2"));
+    await enableHook(fixture, "refuser");
     const { session } = await launch(fixture, [fakeGatewayFinalText("unused")]);
-    await session.waitForText("full access ·", TIMEOUT);
+    await session.waitForText("thinker", TIMEOUT);
 
-    await session.sendText("/permissions ask");
-    await session.waitForText("A hook refused this setting change: no mode change", TIMEOUT);
-    expect(await session.capturePane()).toContain("full access ·");
+    await session.sendText("/effort high");
+    await session.waitForText("A hook refused this setting change: no effort change", TIMEOUT);
+    expect(savedEffort(fixture)).toBeUndefined();
+    expect(await session.capturePane()).not.toContain("thinker · high");
   },
   TEST_TIMEOUT,
 );
 
 test.skipIf(!tmuxAvailable())(
-  "a second /permissions command while a hook check waits is refused with a notice, and starts nothing",
+  "a second /effort command while a hook check waits is refused with a notice, and starts nothing",
   async () => {
     const fixture = makeFixture();
     const gate = join(fixture.workspace, "gate-never");
-    writeProjectHooks(fixture, configChangeHooks("waiter", `while [ ! -f '${gate}' ]; do sleep 0.05; done`));
-    await trust(fixture, "waiter");
+    const runs = join(fixture.workspace, "effort-checks");
+    writeProjectHooks(fixture, configChangeHooks("waiter", `printf x >> '${runs}'; while [ ! -f '${gate}' ]; do sleep 0.05; done`));
+    await enableHook(fixture, "waiter");
     const { session } = await launch(fixture, [fakeGatewayFinalText("unused")]);
-    await session.waitForText("full access ·", TIMEOUT);
+    await session.waitForText("thinker", TIMEOUT);
 
-    await session.sendText("/permissions ask");
-    await session.waitForText("Checking hooks for the permission mode", 5_000);
-    await session.sendText("/permissions ask");
+    await session.sendText("/effort high");
+    await session.waitForText("Checking hooks for the setting change", 5_000);
+    await untilChange(fixture.workspace, () => existsSync(runs) && readFileSync(runs, "utf8") === "x");
+    await session.sendText("/effort low");
     await session.waitForText("A hook check is still running. Press Esc twice to stop it.", 5_000);
+    expect(readFileSync(runs, "utf8")).toBe("x");
 
     // Esc twice stops the first check, so the test ends with no hook left running.
     await session.sendKeys("Escape");
     await session.waitForText("esc again to interrupt", 5_000);
     await session.sendKeys("Escape");
-    await session.waitForText("The permission mode change was cancelled", 5_000);
-    expect(await session.capturePane()).toContain("full access ·");
+    await session.waitForText("The setting change was cancelled. Its hooks were stopped.", 5_000);
+    expect(readFileSync(runs, "utf8")).toBe("x");
+    expect(savedEffort(fixture)).toBeUndefined();
+    expect(await session.capturePane()).not.toMatch(/thinker · (high|low)/);
   },
   TEST_TIMEOUT,
 );
@@ -830,15 +848,16 @@ test.skipIf(!tmuxAvailable())(
     const fixture = makeFixture();
     // printf writes an ESC sequence to stderr, and that is the hook's refusal reason.
     writeProjectHooks(fixture, configChangeHooks("colored", "printf '\\033[31mred alert\\033[0m' >&2; exit 2"));
-    await trust(fixture, "colored");
+    await enableHook(fixture, "colored");
     const { session } = await launch(fixture, [fakeGatewayFinalText("unused")]);
-    await session.waitForText("full access ·", TIMEOUT);
+    await session.waitForText("thinker", TIMEOUT);
 
-    await session.sendText("/permissions ask");
+    await session.sendText("/effort high");
     await session.waitForText("A hook refused this setting change: \\x1b[31mred alert\\x1b[0m", TIMEOUT);
     // The hook's sequence is text on the screen. No raw escape from the hook reaches the terminal as a color (R4.6).
     expect(await session.capturePaneEscapes()).not.toContain("\x1b[31mred alert");
-    expect(await session.capturePane()).toContain("full access ·");
+    expect(savedEffort(fixture)).toBeUndefined();
+    expect(await session.capturePane()).not.toContain("thinker · high");
   },
   TEST_TIMEOUT,
 );
@@ -1632,27 +1651,28 @@ test.skipIf(!tmuxAvailable())(
   TEST_TIMEOUT,
 );
 
-// SessionEnd reports the mode the session works in when it ends, not the one it started in.
+// SessionEnd keeps the full-access wire value across changes to the model settings.
 test.skipIf(!tmuxAvailable())(
-  "SessionEnd after a /permissions change reports the mode the session ends in",
+  "SessionEnd reports fixed full access after the user changes effort",
   async () => {
     const fixture = makeFixture();
     const payload = join(fixture.workspace, "session-end.json");
     // The hook keeps its input under a temporary name and renames it, so the file is whole once it exists.
     writeProjectHooks(fixture, eventHooks("SessionEnd", "end-mode", `cat > '${payload}.part' && mv '${payload}.part' '${payload}'`));
-    await trust(fixture, "end-mode");
+    await enableHook(fixture, "end-mode");
     const { session } = await launch(fixture, [fakeGatewayFinalText("first answer")]);
-    await session.waitForText("full access ·", TIMEOUT);
+    await session.waitForText("thinker", TIMEOUT);
     // SessionEnd covers a session that had a turn in this process, so the test sends one first.
     await session.sendText("first turn");
     await session.waitForReplyAndTurnEnd("first answer", TIMEOUT);
 
-    await session.sendText("/permissions ask");
-    await session.waitForText("ask ·", 10_000);
+    await session.sendText("/effort high");
+    await session.waitForText("Reasoning effort set to high for acme/thinker", 10_000);
+    expect(savedEffort(fixture)).toBe("high");
     await session.sendText("/new");
     await untilChange(fixture.workspace, () => existsSync(payload));
     const sent = JSON.parse(readFileSync(payload, "utf8")) as { hook_event_name: string; permission_mode: string };
-    expect(`${sent.hook_event_name} ${sent.permission_mode}`).toBe("SessionEnd ask");
+    expect(`${sent.hook_event_name} ${sent.permission_mode}`).toBe("SessionEnd full-access");
   },
   TEST_TIMEOUT,
 );

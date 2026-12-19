@@ -962,7 +962,7 @@ pub noinline fn composePickerOptionRowAnnotated(
     // brightness alone, like the question panel; other pickers keep the filled row.
     // Exhaustive over PickerKind; `.usage` draws through composeAndPushUsageMenuRows.
     const selected_style = switch (kind) {
-        .model_stage, .copy_stage, .provider_stage, .models, .effort, .usage => ui_render.selected_completion_style,
+        .model_stage, .provider_stage, .models, .effort, .usage => ui_render.selected_completion_style,
         .file, .slash, .skills, .help, .settings, .sessions, .fork, .agents, .mcp, .monitors, .auth => ui_render.approval_button_inactive_style,
     };
     const base_style = if (selected) selected_style else ui_render.dim_style;
@@ -1097,7 +1097,6 @@ pub fn composePickerStatusRowWithProvider(
             .effort => "no matching effort",
             .fast => "no matching mode",
         },
-        .copy_stage => if (failed) "copy targets changed or unavailable; edit to refresh" else "no matching copy targets",
         .provider_stage => switch (provider_stage) {
             .provider => "no matching providers",
             .method => "no matching sign-in methods",
@@ -1580,8 +1579,8 @@ const picker_test_slash_specs = [_]command_specs.SlashSpec{
     .{ .kind = .clear_screen, .command = "/clear", .help_entry = "/clear", .completion_description = "clear the terminal transcript", .presentation_category = .general },
     .{ .kind = .model, .command = "/model", .help_entry = "/model <id-or-query>", .completion_description = "choose what model and reasoning effort to use", .presentation_category = .model, .has_args = true },
     .{ .kind = .mcp, .command = "/mcp", .help_entry = "/mcp [list|resource|prompt|add|remove]", .completion_description = "manage MCP servers, resources, and prompts", .presentation_category = .extensions, .has_args = true },
-    .{ .kind = .permissions, .command = "/permissions", .help_entry = "/permissions [ask|auto|remember|revoke|full-access|reset]", .completion_description = "choose permission behavior", .presentation_category = .security, .has_args = true },
-    .{ .kind = .credits, .command = "/credits", .aliases = &.{"/balance"}, .help_entry = "/credits (/balance)", .completion_description = "show gateway credits balance", .presentation_category = .account },
+    .{ .kind = .notifications, .command = "/sound", .help_entry = "/sound [on|off|max]", .completion_description = "toggle sound", .presentation_category = .appearance, .has_args = true },
+    .{ .kind = .quit, .command = "/quit", .aliases = &.{"/exit"}, .help_entry = "/quit", .completion_description = "quit", .presentation_category = .general },
     .{ .kind = .settings, .command = "/settings", .help_entry = "/settings", .completion_description = "configure fx", .presentation_category = .general },
 };
 const picker_test_slash_registry = command_specs.SlashRegistry.fromSpecs(picker_test_slash_specs[0..]);
@@ -1706,7 +1705,7 @@ test "slash menu layout prioritizes selection at short heights and excludes argu
     try std.testing.expectEqual(@as(u16, 1), short.selectable_rows);
     try std.testing.expectEqual(@as(usize, 4), short.window.start);
     try std.testing.expectEqual(@as(usize, 5), short.window.end);
-    try std.testing.expect(slashMenuLayout(picker_test_slash_registry, "/permissions ", &.{}, 0, 0, 24, 0, 0) == null);
+    try std.testing.expect(slashMenuLayout(picker_test_slash_registry, "/sound ", &.{}, 0, 0, 24, 0, 0) == null);
 }
 
 fn testSlashMenuRow(source: *const SlashMenuFrame, layout: SlashMenuLayout, index: u16, width: u16) !std.ArrayList(u8) {
@@ -1823,12 +1822,12 @@ test "slash completion option row clips styled descriptions safely" {
 
 test "slash completion option row aligns argument labels without command prefix" {
     const alloc = std.testing.allocator;
-    var row = try composeSlashCompletionOptionRow(alloc, picker_test_slash_registry, "/permissions ", 0, false, 12, 8, 40);
+    var row = try composeSlashCompletionOptionRow(alloc, picker_test_slash_registry, "/sound ", 0, false, 12, 8, 40);
     defer row.deinit(alloc);
 
     try std.testing.expect(std.mem.startsWith(u8, row.items, "\x1b[12G"));
-    try std.testing.expect(std.mem.find(u8, row.items, "ask") != null);
-    try std.testing.expect(std.mem.find(u8, row.items, "/permissions") == null);
+    try std.testing.expect(std.mem.find(u8, row.items, "on") != null);
+    try std.testing.expect(std.mem.find(u8, row.items, "/sound") == null);
     try std.testing.expect(display_width.visibleWidthIgnoringAnsi(row.items) <= 40);
 }
 
@@ -1929,16 +1928,16 @@ test "prepared slash menu preserves command-first relevance order" {
 
 test "prepared slash menu keeps skills out of argument completions" {
     const skills = [_]skill_runtime.Skill{.{
-        .name = "permissions-helper",
-        .description = "permissions help",
-        .path = "/tmp/.agents/skills/permissions-helper",
+        .name = "sound-helper",
+        .description = "sound help",
+        .path = "/tmp/.agents/skills/sound-helper",
         .source = .global_agents,
     }};
 
-    var prepared = try prepareSlashMenu(std.testing.allocator, picker_test_slash_registry, "/permissions ", &skills);
+    var prepared = try prepareSlashMenu(std.testing.allocator, picker_test_slash_registry, "/sound ", &skills);
     defer prepared.deinit(std.testing.allocator);
 
-    const command_count = command_specs.slashCompletionCount(picker_test_slash_registry, "/permissions ");
+    const command_count = command_specs.slashCompletionCount(picker_test_slash_registry, "/sound ");
     try std.testing.expectEqual(command_count, prepared.commandCount());
     try std.testing.expectEqual(command_count, prepared.resultCount());
 }
@@ -1970,28 +1969,28 @@ test "registry-aware mixed slash completion maps skills after injected commands"
 test "registry-aware slash presentation preserves aliases" {
     try std.testing.expectEqual(
         @as(usize, 1),
-        mixedSlashCompletionCount(picker_test_slash_registry, "/bal", &.{}),
+        mixedSlashCompletionCount(picker_test_slash_registry, "/ex", &.{}),
     );
     try std.testing.expectEqualStrings(
-        "/balance",
-        nthMixedSlashCompletionText(picker_test_slash_registry, "/bal", &.{}, 0).?,
+        "/exit",
+        nthMixedSlashCompletionText(picker_test_slash_registry, "/ex", &.{}, 0).?,
     );
 }
 
 test "mixed slash completion keeps skills out of argument completions" {
     const skills = [_]skill_runtime.Skill{.{
-        .name = "permissions-helper",
-        .description = "permissions help",
-        .path = "/tmp/.agents/skills/permissions-helper",
+        .name = "sound-helper",
+        .description = "sound help",
+        .path = "/tmp/.agents/skills/sound-helper",
         .source = .global_agents,
     }};
 
-    const command_count = command_specs.slashCompletionCount(picker_test_slash_registry, "/permissions ");
+    const command_count = command_specs.slashCompletionCount(picker_test_slash_registry, "/sound ");
     try std.testing.expect(command_count > 0);
-    try std.testing.expectEqual(command_count, mixedSlashCompletionCount(picker_test_slash_registry, "/permissions ", &skills));
-    try std.testing.expect(!mixedSlashCompletionIsSkill(picker_test_slash_registry, "/permissions ", &skills, command_count));
-    try std.testing.expect(nthMixedSlashCompletionSkill(picker_test_slash_registry, "/permissions ", &skills, command_count) == null);
-    try std.testing.expectEqualStrings("/permissions ask", nthMixedSlashCompletionText(picker_test_slash_registry, "/permissions ", &skills, 0).?);
+    try std.testing.expectEqual(command_count, mixedSlashCompletionCount(picker_test_slash_registry, "/sound ", &skills));
+    try std.testing.expect(!mixedSlashCompletionIsSkill(picker_test_slash_registry, "/sound ", &skills, command_count));
+    try std.testing.expect(nthMixedSlashCompletionSkill(picker_test_slash_registry, "/sound ", &skills, command_count) == null);
+    try std.testing.expectEqualStrings("/sound on", nthMixedSlashCompletionText(picker_test_slash_registry, "/sound ", &skills, 0).?);
 }
 
 test "edge-scroll picker window lets selection reach bottom before scrolling" {
@@ -3353,7 +3352,7 @@ test "Google sign-in renders browser and manual callback URL entry modes" {
 fn composePickerRowsAndFree(alloc: Allocator, item: file_index.SearchResult, skills: []const skill_runtime.Skill) !void {
     var file_row = try composeFilePickerOptionRow(alloc, 3, item, true, 300);
     file_row.deinit(alloc);
-    var status_row = try composePickerStatusRowWithProvider(alloc, .copy_stage, .model, .provider, false, true, 3, 300);
+    var status_row = try composePickerStatusRowWithProvider(alloc, .model_stage, .model, .provider, false, true, 3, 300);
     status_row.deinit(alloc);
     var slash_row = try composeSlashCompletionOptionRow(alloc, picker_test_slash_registry, "/mo", 0, true, 3, 120, 300);
     slash_row.deinit(alloc);

@@ -48,7 +48,7 @@ pub const Options = struct {
     project: bool = false,
 };
 
-const ConfigFlag = enum { global, workspace, show_origin, json, project };
+const ConfigFlag = enum { global, show_origin, json, project };
 const config_flag_ids = cli_flags.idTable(ConfigFlag, builtin_commands.config_parse_options);
 
 /// Parses `fx config [list|get <key>|set <key> <value>|unset <key>]` and its
@@ -60,7 +60,7 @@ pub fn parseArgs(
     args: []const [:0]const u8,
     unknown_key: *?settings_keys.UnknownPart,
     problem: *?[]const u8,
-) error{ InvalidConfigArgs, UnknownConfigSetting, WorkspaceConfigWrite }!Options {
+) error{ InvalidConfigArgs, UnknownConfigSetting }!Options {
     var options: Options = .{};
     var words: [3][]const u8 = undefined;
     var word_count: usize = 0;
@@ -73,7 +73,6 @@ pub fn parseArgs(
         },
         .option => |match| switch (config_flag_ids[match.index].?) {
             .global => options.scope = .global,
-            .workspace => options.scope = .workspace,
             .show_origin => options.show_origin = true,
             .json => options.format = .json,
             .project => options.project = true,
@@ -115,10 +114,7 @@ pub fn parseArgs(
     options.key = key;
     if (options.action == .get) return options;
 
-    // Writes go to the profile's top level only: fx treats preferences in a
-    // workspace override as legacy and removes them when it saves.
     if (options.show_origin) return wordsProblem(problem, "--show-origin goes with list and get");
-    if (options.scope == .workspace) return error.WorkspaceConfigWrite;
     if (options.action == .set) options.value = words[2];
     return options;
 }
@@ -156,7 +152,7 @@ const Writable = enum {
     @"sound.turn_end",
     @"status_line.context",
     @"status_line.session",
-    @"status_line.workspace",
+    @"status_line.folder",
     theme,
     ultrafast_mode,
     update_channel,
@@ -307,7 +303,7 @@ pub fn change(options: Options, problem: *WriteProblem) error{ RefusedConfigSett
         .@"sound.turn_end" => patch.notification_turn_end = enabled,
         .@"status_line.context" => patch.statusline_item = .{ .item = .context, .enabled = enabled },
         .@"status_line.session" => patch.statusline_item = .{ .item = .session, .enabled = enabled },
-        .@"status_line.workspace" => patch.statusline_item = .{ .item = .workspace, .enabled = enabled },
+        .@"status_line.folder" => patch.statusline_item = .{ .item = .folder, .enabled = enabled },
         .ultrafast_mode => patch.ultrafast_mode = enabled,
         .effort, .update_channel, .theme, .max_agent_steps, .max_tool_result_bytes, .auto_compact_percent, .sandbox_team, .sandbox_project => unreachable,
     }
@@ -477,16 +473,11 @@ fn ownerHint(key: []const u8) []const u8 {
     const hints = [_]struct { keys: []const []const u8, hint: []const u8 }{
         .{ .keys = &.{ "model", "models", "codex_model", "grok_model" }, .hint = "use /model in a session" },
         .{ .keys = &.{"provider"}, .hint = "use fx provider <name>" },
-        .{ .keys = &.{"permission_mode"}, .hint = "use /permissions in a session, or --permission-mode for one run" },
-        .{ .keys = &.{"permission"}, .hint = "use /permissions in a session" },
         .{ .keys = &.{"credential_source"}, .hint = "use fx login" },
-        .{ .keys = &.{"review_model"}, .hint = profile_paths.displayText("edit ~/.fx/settings.json, or set FX_REVIEW_MODEL for one run") },
-        .{ .keys = &.{ "workspaces", "additional_directories" }, .hint = "use fx workspace" },
         .{ .keys = &.{ "enabledMcpjsonServers", "disabledMcpjsonServers" }, .hint = "use fx mcp approve or reject" },
-        .{ .keys = &.{"enableAllProjectMcpServers"}, .hint = "use /trust in a session" },
         .{ .keys = &.{"context_limits"}, .hint = profile_paths.displayText("use --context-limit for one run, or edit ~/.fx/settings.json") },
         .{ .keys = &.{"provider_order"}, .hint = profile_paths.displayText("use --provider-order for one run, or edit ~/.fx/settings.json") },
-        .{ .keys = &.{ "yolo_acknowledged", "fast_mode_model_bound", "skill_match_fuzzy" }, .hint = "fx manages it" },
+        .{ .keys = &.{ "fast_mode_model_bound", "skill_match_fuzzy" }, .hint = "fx manages it" },
         .{ .keys = &.{"status_line"}, .hint = groupHint("status_line") },
         .{ .keys = &.{"sound"}, .hint = groupHint("sound") },
         .{ .keys = &.{"prompt_history"}, .hint = groupHint("prompt_history") },
@@ -501,7 +492,7 @@ fn ownerHint(key: []const u8) []const u8 {
     return profile_paths.displayText("edit ~/.fx/settings.json");
 }
 
-/// `can't change permission_mode with fx config; use /permissions ...` or
+/// `can't change model with fx config; use /model ...` or
 /// `invalid value for fast_mode: maybe (use true or false)`, where `via` names
 /// the surface, such as `fx config` or `--config`. Caller owns the result.
 /// Why `fx config set theme` must not save `patch`'s theme, or null when it
@@ -674,7 +665,6 @@ pub const Loaded = struct {
 pub fn load(
     alloc: Allocator,
     paths: config_runtime.Paths,
-    workspace_root: []const u8,
     scope: settings_entries.Scope,
     failed_file: *?[]const u8,
 ) !Loaded {
@@ -695,7 +685,6 @@ pub fn load(
     var entries = try settings_entries.collect(alloc, .{
         .profile = if (profile) |parsed| parsed.value else null,
         .project = if (project) |parsed| parsed.value else null,
-        .workspace_root = workspace_root,
     }, scope);
     errdefer entries.deinit(alloc);
 
@@ -711,13 +700,7 @@ pub fn load(
     if (profile) |parsed| {
         const found = try settings_keys.findUnknown(alloc, parsed.value, .profile);
         defer alloc.free(found);
-        for (found) |key| {
-            const shown = if (key.workspace) |workspace|
-                scope != .global and std.mem.eql(u8, workspace, workspace_root)
-            else
-                scope != .workspace;
-            if (shown) try unknown.append(alloc, unknownSetting(key, profileDisplay()));
-        }
+        for (found) |key| try unknown.append(alloc, unknownSetting(key, profileDisplay()));
     }
     if (project) |parsed| {
         const found = try settings_keys.findUnknown(alloc, parsed.value, .project);
@@ -763,27 +746,27 @@ const resolved_keys = includedKeys(&.{
     "experimental.hooks",               "experimental.intercom",          "experimental.monitor",
     "experimental.respond_style_short", "experimental.sandbox_execution", "experimental.workspace_capture",
     "fast_mode",                        "first_call_tool_choice",         "max_agent_steps",
-    "max_tool_result_bytes",            "message_background",             "permission_mode",
-    "prompt_history.enabled",           "provider",                       "provider_order",
-    "provider_strict",                  "review_model",                   "rex_resume_rule",
-    "rex_session_rename",               "sandbox_project",                "sandbox_team",
-    "session_titles",                   "slash_menu_categories",          "sound.attention_required",
-    "sound.max",                        "sound.turn_end",                 "status_line.context",
-    "status_line.session",              "status_line.workspace",          "theme",
-    "ultrafast_mode",                   "update_channel",
+    "max_tool_result_bytes",            "message_background",             "prompt_history.enabled",
+    "provider",                         "provider_order",                 "provider_strict",
+    "rex_resume_rule",                  "rex_session_rename",             "sandbox_project",
+    "sandbox_team",                     "session_titles",                 "slash_menu_categories",
+    "sound.attention_required",         "sound.max",                      "sound.turn_end",
+    "status_line.context",              "status_line.session",            "status_line.folder",
+    "theme",                            "ultrafast_mode",                 "update_channel",
 });
 
 /// Keys `fx config` shows as the files set them: objects fx checks with its
 /// own rules, model choices, editor hints, and values fx manages itself.
 const files_only_keys = includedKeys(&.{
-    "$schema",                    "additional_directories", "codex_model",
-    "context_limits",             "credential_source",      "disabledMcpjsonServers",
-    "enableAllProjectMcpServers", "enabledMcpjsonServers",  "env_allow",
-    "fast_mode_model_bound",      "fast_talker",            "gateway_endpoint",
-    "grok_model",                 "model",                  "models",
-    "permission",                 "providers",              "shortcuts",
-    "skill_symlink_authorities",  "tool_placement",         "workspaces",
-    "yolo_acknowledged",
+    "$schema",                "codex_model",
+    "context_limits",         "credential_source",
+    "disabledMcpjsonServers", "enabledMcpjsonServers",
+    "env_allow",              "fast_mode_model_bound",
+    "fast_talker",            "gateway_endpoint",
+    "grok_model",             "model",
+    "models",                 "providers",
+    "shortcuts",              "skill_symlink_authorities",
+    "tool_placement",
 });
 
 /// The value a run uses for `key`, read from a state that
@@ -812,7 +795,6 @@ fn effectiveValue(
     if (eql(u8, key, "first_call_tool_choice")) return string(state.first_call_tool_choice.label());
     if (eql(u8, key, "max_agent_steps")) return integer(arena, state.agent_step_limit);
     if (eql(u8, key, "max_tool_result_bytes")) return integer(arena, state.max_tool_result_bytes);
-    if (eql(u8, key, "permission_mode")) return string(state.permission_mode.label());
     if (comptime experiment_build.included) {
         if (eql(u8, key, "experimental.hooks")) return boolean(state.experimental_hooks);
     }
@@ -825,7 +807,6 @@ fn effectiveValue(
         return .{ .value = .{ .array = array } };
     }
     if (eql(u8, key, "provider_strict")) return boolean(state.provider_strict);
-    if (eql(u8, key, "review_model")) return if (state.review_model.len == 0) .none else string(state.review_model);
     if (eql(u8, key, "rex_resume_rule")) return boolean(state.rex_resume_rule);
     if (comptime experiment_build.included) {
         if (eql(u8, key, settings_keys.sandbox_project_key)) return if (state.sandbox_project.len == 0) .none else string(state.sandbox_project);
@@ -841,7 +822,7 @@ fn effectiveValue(
     if (eql(u8, key, "sound.turn_end")) return boolean(state.notification_turn_end);
     if (eql(u8, key, "status_line.context")) return boolean(state.statusline_context);
     if (eql(u8, key, "status_line.session")) return boolean(state.statusline_session);
-    if (eql(u8, key, "status_line.workspace")) return boolean(state.statusline_workspace);
+    if (eql(u8, key, "status_line.folder")) return boolean(state.statusline_folder);
     if (eql(u8, key, "theme")) {
         if (themes.envOverride()) |value| return string(value);
         return if (state.theme) |value| string(value) else .none;
@@ -949,7 +930,6 @@ pub const Applied = struct {
     fn sets(self: Applied, origin: settings_entries.Origin, key: []const u8) bool {
         return switch (origin) {
             .global => self.layers.sets(.user_global, key),
-            .workspace => self.layers.sets(.user_workspace, key),
             .project => self.layers.sets(.project, key),
             .env, .default => true,
         };
@@ -1099,7 +1079,7 @@ test "settings failures name the cause in words" {
     try std.testing.expectEqualStrings("Unexpected", saveFailureReason(error.Unexpected));
 }
 
-fn parseForTest(args: []const [:0]const u8) error{ InvalidConfigArgs, UnknownConfigSetting, WorkspaceConfigWrite }!Options {
+fn parseForTest(args: []const [:0]const u8) error{ InvalidConfigArgs, UnknownConfigSetting }!Options {
     var unknown: ?settings_keys.UnknownPart = null;
     var problem: ?[]const u8 = null;
     return parseArgs(args, &unknown, &problem);
@@ -1109,8 +1089,8 @@ test "config args default to list and take scope, origin, and json flags" {
     const bare = try parseForTest(&.{});
     try std.testing.expect(bare.key == null and bare.scope == .all and !bare.show_origin);
 
-    const listed = try parseForTest(&.{ "list", "--global", "--workspace", "--show-origin", "--json" });
-    try std.testing.expectEqual(settings_entries.Scope.workspace, listed.scope);
+    const listed = try parseForTest(&.{ "list", "--global", "--show-origin", "--json" });
+    try std.testing.expectEqual(settings_entries.Scope.global, listed.scope);
     try std.testing.expect(listed.show_origin);
     try std.testing.expectEqual(output_contracts.OutputFormat.json, listed.format);
 
@@ -1128,6 +1108,8 @@ test "config args reject extra words, missing keys, and unknown flags" {
         &.{ "get", "" },
         &.{ "get", "model", "extra" },
         &.{"--globl"},
+        &.{ "list", "--workspace" },
+        &.{ "get", "theme", "--workspace" },
     };
     for (bad) |args| try std.testing.expectError(error.InvalidConfigArgs, parseForTest(args));
 }
@@ -1145,8 +1127,8 @@ test "config set and unset take a key, and set takes a value" {
     for ([_][]const [:0]const u8{ &.{ "set", "fast_mode" }, &.{ "unset", "fast_mode", "x" }, &.{ "set", "fast_mode", "on", "--show-origin" } }) |args| {
         try std.testing.expectError(error.InvalidConfigArgs, parseForTest(args));
     }
-    try std.testing.expectError(error.WorkspaceConfigWrite, parseForTest(&.{ "set", "fast_mode", "on", "--workspace" }));
-    try std.testing.expectError(error.WorkspaceConfigWrite, parseForTest(&.{ "unset", "fast_mode", "--workspace" }));
+    try std.testing.expectError(error.InvalidConfigArgs, parseForTest(&.{ "set", "fast_mode", "on", "--workspace" }));
+    try std.testing.expectError(error.InvalidConfigArgs, parseForTest(&.{ "unset", "fast_mode", "--workspace" }));
 }
 
 fn changeForTest(args: []const [:0]const u8, problem: *WriteProblem) !Change {
@@ -1174,8 +1156,8 @@ test "config set turns each value into the patch the save path writes" {
     const sandbox_off = try changeForTest(&.{ "set", "experimental.sandbox_execution", "false" }, &problem);
     try std.testing.expectEqual(false, sandbox_off.patch.experimental_sandbox_execution.?);
 
-    const status = try changeForTest(&.{ "set", "status_line.workspace", "true" }, &problem);
-    try std.testing.expectEqual(settings_store.StatuslineItem.workspace, status.patch.statusline_item.?.item);
+    const status = try changeForTest(&.{ "set", "status_line.folder", "true" }, &problem);
+    try std.testing.expectEqual(settings_store.StatuslineItem.folder, status.patch.statusline_item.?.item);
 
     const steps = try changeForTest(&.{ "set", "max_agent_steps", "0" }, &problem);
     try std.testing.expectEqual(@as(u32, 0), steps.patch.max_agent_steps.?);
@@ -1298,7 +1280,7 @@ test "experimental.sandbox_execution resolves from settings.json as the boolean 
         };
         defer paths.deinit(alloc);
         var failed: ?[]const u8 = null;
-        var global = try load(alloc, paths, "/w", .global, &failed);
+        var global = try load(alloc, paths, .global, &failed);
         defer global.deinit(alloc);
         var found = false;
         for (global.entries.items) |entry| {
@@ -1312,7 +1294,7 @@ test "experimental.sandbox_execution resolves from settings.json as the boolean 
 
 test "a group's hint names every key fx config sets in it" {
     try std.testing.expectEqualStrings("set experimental.hooks, experimental.intercom, experimental.monitor, experimental.respond_style_short, or experimental.sandbox_execution", ownerHint("experimental"));
-    try std.testing.expectEqualStrings("set status_line.context, status_line.session, or status_line.workspace", ownerHint("status_line"));
+    try std.testing.expectEqualStrings("set status_line.context, status_line.session, or status_line.folder", ownerHint("status_line"));
     try std.testing.expectEqualStrings("set sound.attention_required, sound.max, or sound.turn_end", ownerHint("sound"));
     try std.testing.expectEqualStrings("set prompt_history.enabled", ownerHint("prompt_history"));
     // A key under a group that fx config doesn't set keeps the general hint.
@@ -1327,11 +1309,8 @@ test "config set explains a bad value or a key it doesn't change" {
         .{ .args = &.{ "set", "experimental.workspace_capture", "true" }, .err = error.RefusedConfigSetting, .message = "can't change experimental.workspace_capture with fx config; edit ~/.fx/settings.json" },
         .{ .args = &.{ "set", "experimental", "true" }, .err = error.RefusedConfigSetting, .message = "can't change experimental with fx config; set experimental.hooks, experimental.intercom, experimental.monitor, experimental.respond_style_short, or experimental.sandbox_execution" },
         .{ .args = &.{ "set", "max_tool_result_bytes", "12" }, .err = error.InvalidConfigValue, .message = "invalid value for max_tool_result_bytes: 12 (use a whole number of bytes, at least 1024)" },
-        .{ .args = &.{ "set", "permission_mode", "full-access" }, .err = error.RefusedConfigSetting, .message = "can't change permission_mode with fx config; use /permissions in a session, or --permission-mode for one run" },
-        .{ .args = &.{ "unset", "review_model" }, .err = error.RefusedConfigSetting, .message = "can't change review_model with fx config; edit ~/.fx/settings.json, or set FX_REVIEW_MODEL for one run" },
         .{ .args = &.{ "set", "models.codex", "gpt" }, .err = error.RefusedConfigSetting, .message = "can't change models.codex with fx config; use /model in a session" },
-        .{ .args = &.{ "set", "yolo_acknowledged", "true" }, .err = error.RefusedConfigSetting, .message = "can't change yolo_acknowledged with fx config; fx manages it" },
-        .{ .args = &.{ "set", "enableAllProjectMcpServers", "true" }, .err = error.RefusedConfigSetting, .message = "can't change enableAllProjectMcpServers with fx config; use /trust in a session" },
+        .{ .args = &.{ "set", "enabledMcpjsonServers", "[]" }, .err = error.RefusedConfigSetting, .message = "can't change enabledMcpjsonServers with fx config; use fx mcp approve or reject" },
         .{ .args = &.{ "unset", "disabledMcpjsonServers" }, .err = error.RefusedConfigSetting, .message = "can't change disabledMcpjsonServers with fx config; use fx mcp approve or reject" },
         .{ .args = &.{ "set", "tool_placement.shell", "hidden" }, .err = error.InvalidConfigValue, .message = "invalid value for tool_placement.shell: hidden (use always or on_demand)" },
         .{ .args = &.{ "set", "tool_placement", "always" }, .err = error.RefusedConfigSetting, .message = "can't change tool_placement with fx config; set tool_placement.<tool> to always or on_demand, for one of " ++ config_runtime.tool_placement.movable_list },
@@ -1393,7 +1372,7 @@ test "--config takes key=value with the keys and checks of config set" {
         .{ .text = "=on", .message = "--config needs key=value, such as --config fast_mode=on" },
         .{ .text = "fast_mdoe=on", .message = "unknown setting fast_mdoe (did you mean fast_mode?)" },
         .{ .text = "fast_mode=maybe", .message = "invalid value for fast_mode: maybe (use true or false)" },
-        .{ .text = "permission_mode=full-access", .message = "can't change permission_mode with --config; use /permissions in a session, or --permission-mode for one run" },
+        .{ .text = "permission_mode=full-access", .message = "unknown setting permission_mode" },
     };
     for (cases) |case| {
         problem = .none;
@@ -1441,16 +1420,15 @@ test "load reads both files and keeps unknown keys for the scope" {
     defer paths.deinit(alloc);
 
     var failed: ?[]const u8 = null;
-    var all = try load(alloc, paths, "/w", .all, &failed);
+    var all = try load(alloc, paths, .all, &failed);
     defer all.deinit(alloc);
-    try std.testing.expectEqual(@as(usize, 3), all.entries.items.len);
-    try std.testing.expectEqual(@as(usize, 3), all.unknown.len);
+    try std.testing.expectEqual(@as(usize, 2), all.entries.items.len);
+    try std.testing.expectEqual(@as(usize, 2), all.unknown.len);
     try std.testing.expectEqualStrings("fast_mdoe", all.unknown[0].key.name);
     try std.testing.expectEqualStrings("fast_mode", all.unknown[0].suggestion.?);
-    try std.testing.expectEqualStrings("efort", all.unknown[1].key.name);
-    try std.testing.expectEqualStrings(".fx.json", all.unknown[2].file);
+    try std.testing.expectEqualStrings(".fx.json", all.unknown[1].file);
 
-    var global = try load(alloc, paths, "/w", .global, &failed);
+    var global = try load(alloc, paths, .global, &failed);
     defer global.deinit(alloc);
     try std.testing.expectEqual(@as(usize, 1), global.unknown.len);
     try std.testing.expectEqualStrings("fast_mdoe", global.unknown[0].key.name);
@@ -1480,7 +1458,7 @@ test "load ends with the FX_* overrides fx applies, only without a scope" {
     defer io_mod.setEnvironMap(restore);
 
     var failed: ?[]const u8 = null;
-    var all = try load(alloc, paths, "/w", .all, &failed);
+    var all = try load(alloc, paths, .all, &failed);
     defer all.deinit(alloc);
     const steps = try settings_entries.lookup(alloc, all.entries.items, "max_agent_steps");
     defer alloc.free(steps);
@@ -1492,7 +1470,7 @@ test "load ends with the FX_* overrides fx applies, only without a scope" {
     defer alloc.free(models);
     try std.testing.expectEqualStrings("gpt-env", models[0].value.string);
 
-    var global = try load(alloc, paths, "/w", .global, &failed);
+    var global = try load(alloc, paths, .global, &failed);
     defer global.deinit(alloc);
     for (global.entries.items) |entry| try std.testing.expect(entry.origin != .env);
 }
@@ -1510,7 +1488,7 @@ test "load names the file it can't parse" {
     defer paths.deinit(alloc);
 
     var failed: ?[]const u8 = null;
-    if (load(alloc, paths, "/w", .all, &failed)) |loaded| {
+    if (load(alloc, paths, .all, &failed)) |loaded| {
         var unexpected = loaded;
         unexpected.deinit(alloc);
         return error.TestExpectedError;
@@ -1588,7 +1566,7 @@ fn saveForTest(alloc: Allocator, store: *settings_store.Store, planned: Change) 
 
 fn loadGlobalForTest(alloc: Allocator, paths: config_runtime.Paths) !Loaded {
     var failed: ?[]const u8 = null;
-    return load(alloc, paths, "/w", .global, &failed);
+    return load(alloc, paths, .global, &failed);
 }
 
 test "sandbox names round trip through settings.json: set, list, get, unset" {
@@ -1694,13 +1672,10 @@ test "effective entries show the value in use and the layer that set it" {
     const arena = arena_state.allocator();
 
     var state = startup_state.StartupState{ .agent_step_limit = 25 };
-    state.permission_mode = .yolo;
     state.agent_step_limit = 25;
     const set = [_]settings_entries.Entry{
         // A rejected file value: the run uses the default.
         .{ .key = "max_agent_steps", .value = .{ .integer = -3 }, .origin = .global },
-        // An older spelling of the value in use.
-        .{ .key = "permission_mode", .value = .{ .string = "yolo" }, .origin = .global },
         .{ .key = "models.codex", .value = .{ .string = "m" }, .origin = .global },
         .{ .key = "tool_placement.web_search", .value = .{ .string = "Toolbox" }, .origin = .global },
     };
@@ -1710,12 +1685,11 @@ test "effective entries show the value in use and the layer that set it" {
     try std.testing.expectEqualStrings("max_agent_steps", all[0].key);
     try std.testing.expectEqual(@as(i64, 25), all[0].value.integer);
     try std.testing.expectEqual(settings_entries.Origin.default, all[0].origin);
-    try std.testing.expectEqualStrings("full-access", all[1].value.string);
+    try std.testing.expectEqualStrings("m", all[1].value.string);
     try std.testing.expectEqual(settings_entries.Origin.global, all[1].origin);
-    try std.testing.expectEqualStrings("m", all[2].value.string);
-    try std.testing.expectEqualStrings("tool_placement.web_search", all[3].key);
-    try std.testing.expectEqualStrings("on_demand", all[3].value.string);
-    try std.testing.expectEqual(settings_entries.Origin.global, all[3].origin);
+    try std.testing.expectEqualStrings("tool_placement.web_search", all[2].key);
+    try std.testing.expectEqualStrings("on_demand", all[2].value.string);
+    try std.testing.expectEqual(settings_entries.Origin.global, all[2].origin);
     var fast_mode: ?settings_entries.Entry = null;
     for (all) |entry| if (std.mem.eql(u8, entry.key, "fast_mode")) {
         fast_mode = entry;
@@ -1729,17 +1703,14 @@ test "a file value the reader reads in another case, with spaces, or as null is 
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    var review_model = "openai/gpt-5".*;
     var state = startup_state.StartupState{ .agent_step_limit = 25 };
     state.first_call_tool_choice = .none;
     state.update_channel = .dev;
-    state.review_model = &review_model;
     state.effort = .auto;
     const set = [_]settings_entries.Entry{
         .{ .key = "provider", .value = .{ .string = "Codex" }, .origin = .global },
         .{ .key = "first_call_tool_choice", .value = .{ .string = " None " }, .origin = .global },
         .{ .key = "update_channel", .value = .{ .string = "DEV" }, .origin = .global },
-        .{ .key = "review_model", .value = .{ .string = " openai/gpt-5 " }, .origin = .global },
         .{ .key = "effort", .value = .null, .origin = .global },
     };
     const all = try effectiveEntries(arena, &state, .codex, &set, .{});
@@ -1747,7 +1718,6 @@ test "a file value the reader reads in another case, with spaces, or as null is 
         .{ .key = "provider", .shown = "codex" },
         .{ .key = "first_call_tool_choice", .shown = "none" },
         .{ .key = "update_channel", .shown = "dev" },
-        .{ .key = "review_model", .shown = "openai/gpt-5" },
         .{ .key = "effort", .shown = "auto" },
     }) |case| {
         const entry = for (all) |entry| {
@@ -1758,7 +1728,7 @@ test "a file value the reader reads in another case, with spaces, or as null is 
     }
 }
 
-test "a value from a settings file fx ignored, or a key a workspace entry does not set, is the default's, however it is written" {
+test "a value from a settings file fx ignored has the default origin" {
     var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -1766,46 +1736,22 @@ test "a value from a settings file fx ignored, or a key a workspace entry does n
     var state = startup_state.StartupState{ .agent_step_limit = 25 };
     state.effort = .auto;
     const Case = struct { set: []const settings_entries.Entry, applied: Applied, key: []const u8, origin: settings_entries.Origin };
-    // A profile fx could not read at all: neither its top level nor its workspace entry was merged.
-    const ignored_profile: Applied = .{ .layers = .{ .user_global = .none, .user_workspace = .none, .project = .merged } };
-    // A refused top level whose provider routing the loader salvaged, beside a merged workspace entry.
-    const salvaged_top: Applied = .{ .layers = .{ .user_global = .routing_only, .user_workspace = .merged, .project = .merged } };
-    // A refused workspace entry, nothing salvaged, beside a merged top level.
-    const refused_entry: Applied = .{ .layers = .{ .user_global = .merged, .user_workspace = .none, .project = .merged } };
+    const ignored_profile: Applied = .{ .layers = .{ .user_global = .none, .project = .merged } };
+    const salvaged_top: Applied = .{ .layers = .{ .user_global = .routing_only, .project = .merged } };
     for ([_]Case{
-        // A file fx ignored whole: loose and exact spellings, top level and workspace entry.
         .{ .set = &.{.{ .key = "provider", .value = .{ .string = "GATEWAY" }, .origin = .global }}, .applied = ignored_profile, .key = "provider", .origin = .default },
         .{ .set = &.{.{ .key = "provider", .value = .{ .string = "gateway" }, .origin = .global }}, .applied = ignored_profile, .key = "provider", .origin = .default },
         .{ .set = &.{.{ .key = "effort", .value = .null, .origin = .global }}, .applied = ignored_profile, .key = "effort", .origin = .default },
         .{ .set = &.{.{ .key = "first_call_tool_choice", .value = .{ .string = " Auto " }, .origin = .global }}, .applied = ignored_profile, .key = "first_call_tool_choice", .origin = .default },
         .{ .set = &.{.{ .key = "update_channel", .value = .{ .string = "STABLE" }, .origin = .global }}, .applied = ignored_profile, .key = "update_channel", .origin = .default },
-        .{ .set = &.{.{ .key = "provider", .value = .{ .string = "GATEWAY" }, .origin = .workspace }}, .applied = ignored_profile, .key = "provider", .origin = .default },
-        .{ .set = &.{.{ .key = "max_agent_steps", .value = .{ .integer = 25 }, .origin = .project }}, .applied = .{ .layers = .{ .user_global = .merged, .user_workspace = .merged, .project = .none } }, .key = "max_agent_steps", .origin = .default },
-        // A refused top level gives only its salvaged provider routing, and its merged workspace entry stays applied.
+        .{ .set = &.{.{ .key = "max_agent_steps", .value = .{ .integer = 25 }, .origin = .project }}, .applied = .{ .layers = .{ .user_global = .merged, .project = .none } }, .key = "max_agent_steps", .origin = .default },
         .{ .set = &.{.{ .key = "provider", .value = .{ .string = "GATEWAY" }, .origin = .global }}, .applied = salvaged_top, .key = "provider", .origin = .global },
         .{ .set = &.{.{ .key = "effort", .value = .null, .origin = .global }}, .applied = salvaged_top, .key = "effort", .origin = .default },
-        .{ .set = &.{.{ .key = "max_agent_steps", .value = .{ .integer = 25 }, .origin = .workspace }}, .applied = salvaged_top, .key = "max_agent_steps", .origin = .workspace },
-        // A refused workspace entry gives nothing, and the merged top level stays applied.
-        .{ .set = &.{
-            .{ .key = "max_agent_steps", .value = .{ .integer = 25 }, .origin = .global },
-            .{ .key = "max_agent_steps", .value = .{ .integer = 25 }, .origin = .workspace },
-        }, .applied = refused_entry, .key = "max_agent_steps", .origin = .global },
-        // A key a workspace entry does not set, in any spelling.
-        .{ .set = &.{.{ .key = "update_channel", .value = .{ .string = "STABLE" }, .origin = .workspace }}, .applied = .{}, .key = "update_channel", .origin = .default },
-        .{ .set = &.{.{ .key = "update_channel", .value = .{ .string = "stable" }, .origin = .workspace }}, .applied = .{}, .key = "update_channel", .origin = .default },
-        .{ .set = &.{.{ .key = "status_line.workspace", .value = .{ .bool = true }, .origin = .workspace }}, .applied = .{}, .key = "status_line.workspace", .origin = .default },
         // The same values from layers the run applied keep their origin.
         .{ .set = &.{.{ .key = "provider", .value = .{ .string = "GATEWAY" }, .origin = .global }}, .applied = .{}, .key = "provider", .origin = .global },
         .{ .set = &.{.{ .key = "update_channel", .value = .{ .string = "STABLE" }, .origin = .global }}, .applied = .{}, .key = "update_channel", .origin = .global },
-        .{ .set = &.{.{ .key = "provider", .value = .{ .string = "GATEWAY" }, .origin = .workspace }}, .applied = .{}, .key = "provider", .origin = .workspace },
         .{ .set = &.{.{ .key = "max_agent_steps", .value = .{ .integer = 25 }, .origin = .project }}, .applied = .{}, .key = "max_agent_steps", .origin = .project },
-        // An FX_* variable applies even when the file is ignored, and a lower
-        // applied layer is found under an ignored workspace key.
         .{ .set = &.{.{ .key = "provider", .value = .{ .string = "gateway" }, .origin = .env, .variable = "FX_PROVIDER" }}, .applied = ignored_profile, .key = "provider", .origin = .env },
-        .{ .set = &.{
-            .{ .key = "update_channel", .value = .{ .string = "stable" }, .origin = .global },
-            .{ .key = "update_channel", .value = .{ .string = "STABLE" }, .origin = .workspace },
-        }, .applied = .{}, .key = "update_channel", .origin = .global },
     }) |case| {
         const all = try effectiveEntries(arena, &state, .gateway, case.set, case.applied);
         const entry = for (all) |entry| {
@@ -1850,7 +1796,7 @@ test "effectiveValue and effectiveEntries drop rejected sandbox_team and sandbox
 
     const valid_set = [_]settings_entries.Entry{
         .{ .key = settings_keys.sandbox_team_key, .value = .{ .string = "acme" }, .origin = .global },
-        .{ .key = settings_keys.sandbox_project_key, .value = .{ .string = "fx-sandbox" }, .origin = .workspace },
+        .{ .key = settings_keys.sandbox_project_key, .value = .{ .string = "fx-sandbox" }, .origin = .global },
     };
     const valid_entries = try effectiveEntries(arena, &resolved, .gateway, &valid_set, .{});
     try std.testing.expectEqualStrings(settings_keys.sandbox_team_key, valid_entries[0].key);
@@ -1858,7 +1804,7 @@ test "effectiveValue and effectiveEntries drop rejected sandbox_team and sandbox
     try std.testing.expectEqual(settings_entries.Origin.global, valid_entries[0].origin);
     try std.testing.expectEqualStrings(settings_keys.sandbox_project_key, valid_entries[1].key);
     try std.testing.expectEqualStrings("fx-sandbox", valid_entries[1].value.string);
-    try std.testing.expectEqual(settings_entries.Origin.workspace, valid_entries[1].origin);
+    try std.testing.expectEqual(settings_entries.Origin.global, valid_entries[1].origin);
 }
 
 test "a step count past a JSON integer is shown, not cast" {
@@ -1994,7 +1940,7 @@ test "config set and unset change the secret experiments without naming them any
 }
 
 test "the retired experimental.google is an unknown setting, as any retired key is" {
-    for ([_][]const [:0]const u8{ &.{ "set", "experimental.google", "true" }, &.{ "get", "experimental.google" }, &.{ "set", "maxxing_mode", "true" } }) |args| {
+    for ([_][]const [:0]const u8{ &.{ "set", "experimental.google", "true" }, &.{ "get", "experimental.google" }, &.{ "set", "maxxing_mode", "true" }, &.{ "set", "enableAllProjectMcpServers", "true" }, &.{ "get", "permission_mode" }, &.{ "unset", "review_model" }, &.{ "set", "yolo_acknowledged", "true" }, &.{ "get", "workspaces" }, &.{ "get", "additional_directories" } }) |args| {
         var unknown: ?settings_keys.UnknownPart = null;
         var problem: ?[]const u8 = null;
         try std.testing.expectError(error.UnknownConfigSetting, parseArgs(args, &unknown, &problem));

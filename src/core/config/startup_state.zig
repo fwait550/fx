@@ -122,13 +122,12 @@ pub const StartupState = struct {
     /// to the gateway.
     provider_order: [][]const u8 = &.{},
     provider_strict: bool = false,
-    /// Resolved review-model override for automatic permission review. Owned;
-    /// empty keeps the reviewer's compiled default.
+    /// Retained for hosts that consume this field. Startup leaves it empty.
     review_model: []u8 = &.{},
     first_call_tool_choice: types.ToolChoice = .auto,
     statusline_context: bool = false,
     statusline_session: bool = false,
-    statusline_workspace: bool = false,
+    statusline_folder: bool = false,
     session_title_generation: bool = true,
     /// Resolved `cache_warming` preference.
     cache_warming: bool = true,
@@ -160,8 +159,7 @@ pub const StartupState = struct {
     experimental_hooks: bool = false,
     theme_monitor_enabled: bool = false,
     theme: ?[]const u8 = null,
-    /// Where the settings set `theme`: `user_global`, `user_workspace`, or
-    /// `compiled_default` when none does.
+    /// `user_global` when the profile sets `theme`, otherwise `compiled_default`.
     theme_setting_source: config_runtime.ConfigSource = .compiled_default,
     /// `shortcuts` from the profile, read by the same settings load as the rest.
     /// Heap-allocated only when the profile defines shortcuts so `StartupState`
@@ -553,7 +551,7 @@ pub fn loadLibfxStartupState(
         .seed_provider = .gateway,
         .seed_model = seed_model,
         .default_model = default_model,
-        .permission_mode = .auto,
+        .permission_mode = default_permission_mode,
         .agent_step_limit = default_agent_step_limit,
         .context_enabled = false,
         .auto_upgrade = false,
@@ -663,7 +661,7 @@ pub fn loadStartupStatusWithAuthMode(
         .effort = settings.effort orelse .auto,
         .ultrafast_mode = detailed.ultrafast_mode_env_override orelse (settings.ultrafast_mode orelse false),
         .auth = auth_status,
-        .permission_mode = loadPermissionMode(settings.permission_mode),
+        .permission_mode = default_permission_mode,
         .agent_step_limit = loadAgentStepLimit(default_agent_step_limit, settings.max_agent_steps),
         .update_channel = settings.update_channel orelse .stable,
         .config_diagnostics = detailed.diagnostics,
@@ -672,20 +670,6 @@ pub fn loadStartupStatusWithAuthMode(
     auth_status.owned_team = null;
     detailed.diagnostics = &.{};
     return result;
-}
-
-pub fn applyWorkspaceLaunch(
-    self: *StartupState,
-    alloc: Allocator,
-    command_line_directories: []const []const u8,
-    saved_suppressed: bool,
-) !void {
-    try self.workspace_access.applyLaunch(
-        alloc,
-        self.workspace_root,
-        command_line_directories,
-        saved_suppressed,
-    );
 }
 
 fn loadStartupStateForWorkspace(alloc: Allocator, workspace_root: []const u8, default_model: []const u8, default_agent_step_limit: usize) !StartupState {
@@ -862,13 +846,6 @@ fn loadStartupStateWithKeychainRead(
         }
     };
 
-    state.workspace_access = try workspace_access.WorkspaceAccess.init(
-        alloc,
-        state.workspace_root,
-        detailed.additional_directory_sources orelse &.{},
-        &.{},
-        false,
-    );
     // Skill authority checks run across discovery, refresh, and the skill tool,
     // so the profile setting is installed process-wide like the env var.
     try skill_runtime.setConfiguredSymlinkAuthorities(settings.skill_symlink_authorities orelse &.{});
@@ -965,9 +942,10 @@ const SeedSpeeds = struct {
 pub fn resolveSettings(alloc: Allocator, state: *StartupState, detailed: *const config_runtime.DetailedSettings) !void {
     const settings = &detailed.settings;
     state.prompt_history_enabled = settings.prompt_history_enabled orelse true;
-    state.permission_mode = loadPermissionMode(settings.permission_mode);
-    state.yolo_acknowledged = settings.yolo_acknowledged orelse false;
-    state.permission_rules = try types.dupePermissionRuleSet(alloc, settings.permission_rules);
+    state.permission_mode = default_permission_mode;
+    state.yolo_acknowledged = false;
+    // Legacy approval rules do not hide or restrict tools in a new run.
+    state.permission_rules = .{};
     state.agent_step_limit = loadAgentStepLimit(state.agent_step_limit, settings.max_agent_steps);
     state.max_tool_result_bytes = tool_result_limits.resolveMaxToolResultBytes(settings.max_tool_result_bytes, tool_result_limits.default_max_tool_result_bytes);
     state.auto_compact_percent = config_runtime.resolveAutoCompactPercent(settings.auto_compact_percent);
@@ -996,7 +974,6 @@ pub fn resolveSettings(alloc: Allocator, state: *StartupState, detailed: *const 
     state.theme = if (settings.theme) |value| try alloc.dupe(u8, value) else null;
     state.theme_setting_source = detailed.sources.theme;
     state.effort = settings.effort orelse .auto;
-    state.review_model = try alloc.dupe(u8, settings.review_model orelse "");
     state.first_call_tool_choice = settings.first_call_tool_choice orelse .auto;
     state.provider_strict = settings.provider_strict orelse false;
     if (settings.provider_order) |order| {
@@ -1014,7 +991,7 @@ pub fn resolveSettings(alloc: Allocator, state: *StartupState, detailed: *const 
     }
     state.statusline_context = settings.statusline_context orelse false;
     state.statusline_session = settings.statusline_session orelse false;
-    state.statusline_workspace = settings.statusline_workspace orelse false;
+    state.statusline_folder = settings.statusline_folder orelse false;
     state.session_title_generation = settings.session_titles orelse true;
     state.cache_warming = settings.cache_warming orelse true;
     state.rex_session_rename = settings.rex_session_rename orelse true;
@@ -1080,18 +1057,9 @@ fn resolveStartupFastMode(
 
 const loadPermissionMode = config_runtime.resolvePermissionMode;
 
-/// The permission mode startup would load now, including `FX_PERMISSION_MODE`.
-/// Long-running hosts read it when a session starts, so a mode saved by
-/// another fx process since startup applies. `home_dir` defaults to `HOME`.
-pub fn loadSavedPermissionMode(alloc: Allocator, home_dir: ?[]const u8, workspace_root: []const u8) !PermissionMode {
-    var paths = if (home_dir) |home|
-        try config_runtime.discoverPathsFromHome(alloc, home, workspace_root)
-    else
-        try config_runtime.discoverPaths(alloc, workspace_root);
-    defer paths.deinit(alloc);
-    var settings = try config_runtime.loadStartupStatusSettingsFromPaths(alloc, paths);
-    defer settings.deinit(alloc);
-    return loadPermissionMode(settings.permission_mode);
+/// Long-running hosts use the same fixed mode without reopening legacy settings.
+pub fn loadSavedPermissionMode(_: Allocator, _: ?[]const u8, _: []const u8) !PermissionMode {
+    return default_permission_mode;
 }
 
 test "a libfx startup gives a session that saved no model fx's own AI Gateway model" {
@@ -1102,7 +1070,7 @@ test "a libfx startup gives a session that saved no model fx's own AI Gateway mo
     try std.testing.expectError(error.CodexModelNotSelected, state.settingsModelFor(.codex));
 }
 
-test "loadSavedPermissionMode reads the mode saved after startup" {
+test "loadSavedPermissionMode ignores a mode saved after startup" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -1118,13 +1086,13 @@ test "loadSavedPermissionMode reads the mode saved after startup" {
     try std.testing.expectEqual(default_permission_mode, try loadSavedPermissionMode(alloc, null, workspace_root));
 
     try writeFixtureFile(tmp.dir, "home/.fx/settings.json", "{\"permission_mode\":\"ask\"}\n");
-    try std.testing.expectEqual(PermissionMode.ask, try loadSavedPermissionMode(alloc, null, workspace_root));
+    try std.testing.expectEqual(PermissionMode.yolo, try loadSavedPermissionMode(alloc, null, workspace_root));
 
     try writeFixtureFile(tmp.dir, "home/.fx/settings.json", "{\"permission_mode\":\"yolo\"}\n");
     try std.testing.expectEqual(PermissionMode.yolo, try loadSavedPermissionMode(alloc, home_root, workspace_root));
 }
 
-test "loadSavedPermissionMode keeps the FX_PERMISSION_MODE override" {
+test "loadSavedPermissionMode ignores an FX_PERMISSION_MODE override" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -1138,7 +1106,7 @@ test "loadSavedPermissionMode keeps the FX_PERMISSION_MODE override" {
         .{ .key = "FX_PERMISSION_MODE", .value = "ask" },
     });
     defer env.deinit();
-    try std.testing.expectEqual(PermissionMode.ask, try loadSavedPermissionMode(alloc, null, home_root));
+    try std.testing.expectEqual(PermissionMode.yolo, try loadSavedPermissionMode(alloc, null, home_root));
 }
 
 fn loadAgentStepLimit(fallback: usize, configured: ?usize) usize {
@@ -1333,21 +1301,36 @@ test "permission mode parser accepts known modes" {
     try std.testing.expect(config_runtime.parsePermissionMode("weird") == null);
 }
 
-test "permission mode loader defaults to auto" {
+test "permission mode loader ignores legacy modes" {
     var env = try TestEnv.install(std.testing.allocator, &.{});
     defer env.deinit();
 
-    try std.testing.expectEqual(PermissionMode.auto, loadPermissionMode(null));
-    try std.testing.expectEqual(PermissionMode.ask, loadPermissionMode(.ask));
+    try std.testing.expectEqual(PermissionMode.yolo, loadPermissionMode(null));
+    try std.testing.expectEqual(PermissionMode.yolo, loadPermissionMode(.ask));
+    try std.testing.expectEqual(PermissionMode.yolo, loadPermissionMode(.auto));
 }
 
-test "permission mode environment accepts yolo without changing fallback" {
-    var env = try TestEnv.install(std.testing.allocator, &.{
-        .{ .key = "FX_PERMISSION_MODE", .value = "yolo" },
+test "invalid permission_mode and FX_PERMISSION_MODE do not block startup" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
+    const home_root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home_root);
+    try writeFixtureFile(tmp.dir, "home/.fx/settings.json", "{\"permission_mode\":false,\"review_model\":false,\"yolo_acknowledged\":{},\"max_agent_steps\":37}\n");
+    var env = try TestEnv.install(alloc, &.{
+        .{ .key = "HOME", .value = home_root },
+        .{ .key = "FX_PERMISSION_MODE", .value = "ful-access" },
+        .{ .key = "FX_REVIEW_MODEL", .value = "bad\x07model" },
     });
     defer env.deinit();
 
-    try std.testing.expectEqual(PermissionMode.yolo, loadPermissionMode(.ask));
+    var state = try loadStartupState(alloc, oauth_transport.unavailable_provider, host.unavailable_secret_store, "default-model", 12);
+    defer state.deinit(alloc);
+    try std.testing.expectEqual(PermissionMode.yolo, state.permission_mode);
+    try std.testing.expect(!state.yolo_acknowledged);
+    try std.testing.expectEqualStrings("", state.review_model);
+    try std.testing.expectEqual(@as(usize, 37), state.agent_step_limit);
 }
 
 test "agent step limit loader distinguishes missing and explicit zero" {
@@ -1391,7 +1374,7 @@ test "loadStartupState applies core env overrides" {
     try std.testing.expect(!state.fast_mode);
     try std.testing.expectEqualStrings("gateway-key", state.apiKey().?);
     try std.testing.expectEqual(credentials.Source.ai_gateway_api_key, state.credential.?.source);
-    try std.testing.expectEqual(PermissionMode.auto, state.permission_mode);
+    try std.testing.expectEqual(PermissionMode.yolo, state.permission_mode);
     try std.testing.expectEqual(@as(usize, 37), state.agent_step_limit);
 }
 
@@ -1408,12 +1391,7 @@ test "ultrafast startup separates profile preferences from process overrides" {
     defer alloc.free(profile_off_root);
     const profile_on_root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "profile-on");
     defer alloc.free(profile_on_root);
-    const settings = try alloc.print(
-        "{{\"workspaces\":{{\"{s}\":{{\"ultrafast_mode\":false}},\"{s}\":{{\"ultrafast_mode\":true}}}}}}\n",
-        .{ profile_off_root, profile_on_root },
-    );
-    defer alloc.free(settings);
-    try writeFixtureFile(tmp.dir, "home/.fx/settings.json", settings);
+    try writeFixtureFile(tmp.dir, "home/.fx/settings.json", "{\"ultrafast_mode\":false}");
 
     const env = try TestEnv.install(alloc, &.{
         .{ .key = "HOME", .value = home_root },
@@ -1426,6 +1404,7 @@ test "ultrafast startup separates profile preferences from process overrides" {
     try std.testing.expect(profile_off_env_on.ultrafast_mode);
     try std.testing.expectEqual(@as(?bool, true), profile_off_env_on.ultrafast_process_override);
 
+    try writeFixtureFile(tmp.dir, "home/.fx/settings.json", "{\"ultrafast_mode\":true}");
     try env.map.put("FX_ULTRAFAST", "0");
     var profile_on_env_off = try loadStartupStateForWorkspace(alloc, profile_on_root, "default/model", 25);
     defer profile_on_env_off.deinit(alloc);
@@ -1440,7 +1419,7 @@ test "ultrafast startup separates profile preferences from process overrides" {
     );
 }
 
-test "startup refuses an FX_PROVIDER_ORDER, FX_PROVIDER_STRICT, FX_REVIEW_MODEL, FX_PERMISSION_MODE, FX_MAX_AGENT_STEPS or FX_AUTO_COMPACT_PERCENT value fx cannot use" {
+test "startup refuses an FX_PROVIDER_ORDER, FX_PROVIDER_STRICT, FX_MAX_AGENT_STEPS or FX_AUTO_COMPACT_PERCENT value fx cannot use" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -1461,8 +1440,6 @@ test "startup refuses an FX_PROVIDER_ORDER, FX_PROVIDER_STRICT, FX_REVIEW_MODEL,
         // Commas with no slug name no list, which provider_strict would send unrestricted.
         .{ .key = "FX_PROVIDER_ORDER", .value = ",", .err = error.InvalidProviderOrderOverride },
         .{ .key = "FX_PROVIDER_ORDER", .value = " , , ", .err = error.InvalidProviderOrderOverride },
-        .{ .key = "FX_REVIEW_MODEL", .value = "bad\x07model", .err = error.InvalidReviewModelOverride },
-        .{ .key = "FX_PERMISSION_MODE", .value = "ful-access", .err = error.InvalidPermissionModeOverride },
         // A step limit or compaction percent fx cannot read never falls back
         // to the saved one or the default without a word.
         .{ .key = "FX_MAX_AGENT_STEPS", .value = "many", .err = error.InvalidMaxAgentStepsOverride },
@@ -1597,13 +1574,6 @@ test "loadStartupState defaults fast mode off and requires bound explicit prefer
     const codex_root = try io_mod.dirRealpathAlloc(std.testing.allocator, tmp.dir, "codex");
     defer std.testing.allocator.free(codex_root);
 
-    const fixture = try std.testing.allocator.print(
-        "{{\"workspaces\":{{\"{s}\":{{\"model\":\"openai/gpt-5\"}},\"{s}\":{{\"fast_mode\":false}},\"{s}\":{{\"model\":\"zai/glm-5.3\",\"fast_mode\":true}},\"{s}\":{{\"model\":\"provider/fast-toggle\",\"fast_mode\":true,\"fast_mode_model_bound\":true}},\"{s}\":{{\"provider\":\"codex\",\"codex_model\":\"gpt-5.4-mini\"}}}}}}\n",
-        .{ configured_root, disabled_root, legacy_fast_root, bound_fast_root, codex_root },
-    );
-    defer std.testing.allocator.free(fixture);
-    try writeFixtureFile(tmp.dir, "home/.fx/settings.json", fixture);
-
     var env = try TestEnv.install(std.testing.allocator, &.{.{ .key = "HOME", .value = home_root }});
     defer env.deinit();
 
@@ -1614,6 +1584,7 @@ test "loadStartupState defaults fast mode off and requires bound explicit prefer
     try std.testing.expect(!absent.fast_mode);
     try std.testing.expect(!absent.fast_mode_model_bound);
 
+    try writeFixtureFile(tmp.dir, "home/.fx/settings.json", "{\"model\":\"openai/gpt-5\"}");
     var configured = try loadStartupStateForWorkspace(std.testing.allocator, configured_root, "zai/glm-5.2", 25);
     defer configured.deinit(std.testing.allocator);
     try std.testing.expectEqualStrings("openai/gpt-5", configured.selected_model);
@@ -1621,23 +1592,27 @@ test "loadStartupState defaults fast mode off and requires bound explicit prefer
     try std.testing.expect(!configured.fast_mode);
     try std.testing.expect(!configured.fast_mode_model_bound);
 
+    try writeFixtureFile(tmp.dir, "home/.fx/settings.json", "{\"fast_mode\":false}");
     var disabled = try loadStartupStateForWorkspace(std.testing.allocator, disabled_root, "zai/glm-5.2", 25);
     defer disabled.deinit(std.testing.allocator);
     try std.testing.expect(!disabled.fast_mode);
     try std.testing.expect(!disabled.fast_mode_model_bound);
 
+    try writeFixtureFile(tmp.dir, "home/.fx/settings.json", "{\"model\":\"zai/glm-5.3\",\"fast_mode\":true}");
     var legacy_fast = try loadStartupStateForWorkspace(std.testing.allocator, legacy_fast_root, "zai/glm-5.2", 25);
     defer legacy_fast.deinit(std.testing.allocator);
     try std.testing.expectEqualStrings("zai/glm-5.3", legacy_fast.selected_model);
     try std.testing.expect(legacy_fast.fast_mode);
     try std.testing.expect(!legacy_fast.fast_mode_model_bound);
 
+    try writeFixtureFile(tmp.dir, "home/.fx/settings.json", "{\"model\":\"provider/fast-toggle\",\"fast_mode\":true,\"fast_mode_model_bound\":true}");
     var bound_fast = try loadStartupStateForWorkspace(std.testing.allocator, bound_fast_root, "zai/glm-5.2", 25);
     defer bound_fast.deinit(std.testing.allocator);
     try std.testing.expectEqualStrings("provider/fast-toggle", bound_fast.selected_model);
     try std.testing.expect(bound_fast.fast_mode);
     try std.testing.expect(bound_fast.fast_mode_model_bound);
 
+    try writeFixtureFile(tmp.dir, "home/.fx/settings.json", "{\"provider\":\"codex\",\"codex_model\":\"gpt-5.4-mini\"}");
     var codex = try loadStartupStateForWorkspace(std.testing.allocator, codex_root, "zai/glm-5.2", 25);
     defer codex.deinit(std.testing.allocator);
     try std.testing.expectEqual(model_provider.ProviderId.codex, codex.provider);

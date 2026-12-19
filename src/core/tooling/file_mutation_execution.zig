@@ -24,6 +24,7 @@ const FileMutationApplyError = @typeInfo(
 ).error_union.error_set;
 
 pub const Input = struct {
+    workspace_root: []const u8,
     call_allocator: Allocator,
     result_allocator: Allocator,
     call: ToolCall,
@@ -67,6 +68,7 @@ pub fn execute(input: Input) Error!ToolExecutionResult {
         }
         authorization.prepared = switch (file_mutation.prepare(
             input.call_allocator,
+            input.workspace_root,
             input.call,
             authorization.input,
             authorization.policy_targets,
@@ -387,6 +389,7 @@ test "canonical file executor rejects aliased call and result owners before muta
 
     var cancel_flag = std.atomic.Value(bool).init(false);
     const result = try execute(.{
+        .workspace_root = workspace,
         .call_allocator = arena,
         .result_allocator = arena,
         .call = call,
@@ -456,6 +459,7 @@ test "file executor retains full review input after committing an interactive wr
     };
 
     const result = try execute(.{
+        .workspace_root = workspace,
         .call_allocator = call_alloc,
         .result_allocator = result_alloc,
         .call = call,
@@ -519,6 +523,7 @@ test "post-commit full view capture failure preserves the committed file" {
     };
     const prepared = switch (try file_mutation.prepare(
         call_alloc,
+        workspace,
         call,
         mutation_input,
         policy_targets,
@@ -618,6 +623,7 @@ test "file executor kinds semantic failures preflight and missing authority deni
     try std.testing.expect(!policy_targets.prompt_required);
 
     const result = try execute(.{
+        .workspace_root = workspace,
         .call_allocator = call_alloc,
         .result_allocator = result_alloc,
         .call = call,
@@ -639,6 +645,7 @@ test "file executor kinds semantic failures preflight and missing authority deni
 
     // A call without execution authority is denial-class.
     const no_authority = try execute(.{
+        .workspace_root = workspace,
         .call_allocator = call_alloc,
         .result_allocator = result_alloc,
         .call = call,
@@ -713,6 +720,7 @@ test "lazy file mutation execution verifies edit_range on commit and rejects sta
             .target_resolution_failure, .policy_denied => return error.TestExpectedAllowed,
         };
         const result = try execute(.{
+            .workspace_root = workspace,
             .call_allocator = call_alloc,
             .result_allocator = result_alloc,
             .call = .{ .id = case.id, .name = "edit_file", .arguments_json = args },
@@ -780,6 +788,7 @@ test "1998_U3: prepared no-op rejects stale file bytes changed on disk after pre
     };
     const prepared = switch (try file_mutation.prepare(
         call_alloc,
+        workspace,
         call,
         mutation_input,
         policy_targets,
@@ -797,6 +806,7 @@ test "1998_U3: prepared no-op rejects stale file bytes changed on disk after pre
     });
 
     const result = try execute(.{
+        .workspace_root = workspace,
         .call_allocator = call_alloc,
         .result_allocator = result_alloc,
         .call = call,
@@ -856,6 +866,7 @@ fn prepareNoopFixture(
     };
     const prepared = switch (try file_mutation.prepare(
         call_alloc,
+        workspace,
         call,
         mutation_input,
         policy_targets,
@@ -947,6 +958,7 @@ test "2090_U2: prepared no-op target replaced with FIFO returns stale without ha
     defer done_event.set(io_mod.getIo());
 
     const result = try execute(.{
+        .workspace_root = workspace,
         .call_allocator = call_alloc,
         .result_allocator = result_alloc,
         .call = call,
@@ -1007,6 +1019,7 @@ test "2090_U3: unchanged 0444 file no-op write after reveal-once succeeds with N
     try std.testing.expect(file_mutation_contract.preparedMutationIsNoop(prepared));
 
     const result = try execute(.{
+        .workspace_root = external,
         .call_allocator = call_alloc,
         .result_allocator = result_alloc,
         .call = call,
@@ -1057,6 +1070,7 @@ test "2090_U6: prepared no-op target deleted or replaced with symlink rejects as
 
         try tmp.dir.deleteFile(io_mod.getIo(), "workspace/target.txt");
         const result = try execute(.{
+            .workspace_root = workspace,
             .call_allocator = call_alloc,
             .result_allocator = result_alloc,
             .call = call,
@@ -1106,6 +1120,7 @@ test "2090_U6: prepared no-op target deleted or replaced with symlink rejects as
         try tmp.dir.deleteFile(io_mod.getIo(), "workspace/target.txt");
         try tmp.dir.symLink(io_mod.getIo(), "other.txt", "workspace/target.txt", .{});
         const result = try execute(.{
+            .workspace_root = workspace,
             .call_allocator = call_alloc,
             .result_allocator = result_alloc,
             .call = call,

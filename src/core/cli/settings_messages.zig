@@ -27,7 +27,6 @@ pub fn formatUnknownSetting(alloc: Allocator, key: settings_keys.UnknownKey, dis
     try writer.writeAll("unknown setting ");
     try writeDotted(writer, key.parent, key.name);
     try fmt_rt.print(writer, " in {s}", .{display_path});
-    try writeWorkspace(writer, key.workspace);
     try writeSuggestion(writer, key.parent, closest(key.name, key.known));
     return out.toOwnedSlice();
 }
@@ -39,9 +38,7 @@ pub fn formatOlderName(alloc: Allocator, older: settings_keys.OlderName, display
     var out: std.Io.Writer.Allocating = .init(alloc);
     errdefer out.deinit();
     const writer = &out.writer;
-    try fmt_rt.print(writer, "fx reads {s} in {s}", .{ older.older, display_path });
-    try writeWorkspace(writer, older.workspace);
-    try fmt_rt.print(writer, " as {s} and renames it at its next save", .{older.current});
+    try fmt_rt.print(writer, "fx reads {s} in {s} as {s} and renames it at its next save", .{ older.older, display_path, older.current });
     if (older.both()) try fmt_rt.print(writer, "; {s} wins where both set a value", .{older.current});
     return out.toOwnedSlice();
 }
@@ -54,9 +51,7 @@ pub fn formatBadOlderSwitch(alloc: Allocator, older: settings_keys.OlderName, ch
     errdefer out.deinit();
     const writer = &out.writer;
     try writeDotted(writer, older.older, child);
-    try fmt_rt.print(writer, " in {s}", .{display_path});
-    try writeWorkspace(writer, older.workspace);
-    try fmt_rt.print(writer, " is {s}, not true or false; fx ignores it and drops it at its next save", .{jsonKindText(value)});
+    try fmt_rt.print(writer, " in {s} is {s}, not true or false; fx ignores it and drops it at its next save", .{ display_path, jsonKindText(value) });
     return out.toOwnedSlice();
 }
 
@@ -71,17 +66,6 @@ fn jsonKindText(value: std.json.Value) []const u8 {
     };
 }
 
-/// `permission_mode yolo in ~/.fx/settings.json is an older name for
-/// full-access; set permission_mode to full-access`. Caller owns the result.
-pub fn formatOldYolo(alloc: Allocator, workspace: ?[]const u8, display_path: []const u8) ![]u8 {
-    var out: std.Io.Writer.Allocating = .init(alloc);
-    errdefer out.deinit();
-    try fmt_rt.print(&out.writer, "permission_mode yolo in {s}", .{display_path});
-    try writeWorkspace(&out.writer, workspace);
-    try out.writer.writeAll(" is an older name for full-access; set permission_mode to full-access");
-    return out.toOwnedSlice();
-}
-
 /// `unknown setting fast_mdoe (did you mean fast_mode?)`, for a key typed on
 /// the command line. Caller owns the result.
 pub fn formatUnknownPath(alloc: Allocator, part: settings_keys.UnknownPart) ![]u8 {
@@ -93,15 +77,10 @@ pub fn formatUnknownPath(alloc: Allocator, part: settings_keys.UnknownPart) ![]u
     return out.toOwnedSlice();
 }
 
-/// Keys and workspace paths come from the command line or a settings file, so
-/// they are written terminal-safe.
+/// Keys can contain untrusted text from the command line or a settings file.
 fn writeDotted(writer: *std.Io.Writer, parent: ?[]const u8, name: []const u8) !void {
     if (parent) |value| try writer.print("{f}.", .{text_utils.terminalSafe(value)});
     try writer.print("{f}", .{text_utils.terminalSafe(name)});
-}
-
-fn writeWorkspace(writer: *std.Io.Writer, workspace: ?[]const u8) !void {
-    if (workspace) |path| try writer.print(" for workspace {f}", .{text_utils.terminalSafe(path)});
 }
 
 fn writeSuggestion(writer: *std.Io.Writer, parent: ?[]const u8, suggestion: ?[]const u8) !void {
@@ -111,7 +90,7 @@ fn writeSuggestion(writer: *std.Io.Writer, parent: ?[]const u8, suggestion: ?[]c
     try writer.writeAll("?)");
 }
 
-test "unknown settings name the file, the workspace, and the closest key" {
+test "unknown settings name the file and the closest key" {
     const alloc = std.testing.allocator;
     const cases = [_]struct { key: settings_keys.UnknownKey, file: []const u8, expected: []const u8 }{
         .{
@@ -120,9 +99,9 @@ test "unknown settings name the file, the workspace, and the closest key" {
             .expected = "unknown setting fast_mdoe in ~/.fx/settings.json (did you mean fast_mode?)",
         },
         .{
-            .key = .{ .name = "contxt", .parent = "status_line", .workspace = "/w", .known = &.{ "context", "session" } },
+            .key = .{ .name = "contxt", .parent = "status_line", .known = &.{ "context", "session" } },
             .file = "~/.fx/settings.json",
-            .expected = "unknown setting status_line.contxt in ~/.fx/settings.json for workspace /w (did you mean status_line.context?)",
+            .expected = "unknown setting status_line.contxt in ~/.fx/settings.json (did you mean status_line.context?)",
         },
         .{
             .key = .{ .name = "colour", .known = &.{ "model", "theme" } },
@@ -137,21 +116,14 @@ test "unknown settings name the file, the workspace, and the closest key" {
     }
 }
 
-test "a saved yolo names full-access as its current name, with no release" {
-    const alloc = std.testing.allocator;
-    const yolo = try formatOldYolo(alloc, "/w", "~/.fx/settings.json");
-    defer alloc.free(yolo);
-    try std.testing.expectEqualStrings("permission_mode yolo in ~/.fx/settings.json for workspace /w is an older name for full-access; set permission_mode to full-access", yolo);
-}
-
 test "a setting under its older name says fx reads it as the current one and renames it" {
     const alloc = std.testing.allocator;
     const alone = try formatOlderName(alloc, .{ .older = "statusLine", .current = "status_line" }, "~/.fx/settings.json");
     defer alloc.free(alone);
     try std.testing.expectEqualStrings("fx reads statusLine in ~/.fx/settings.json as status_line and renames it at its next save", alone);
-    const both = try formatOlderName(alloc, .{ .older = "notifications", .current = "sound", .shadow = .empty, .workspace = "/w" }, "~/.fx/settings.json");
+    const both = try formatOlderName(alloc, .{ .older = "notifications", .current = "sound", .shadow = .empty }, "~/.fx/settings.json");
     defer alloc.free(both);
-    try std.testing.expectEqualStrings("fx reads notifications in ~/.fx/settings.json for workspace /w as sound and renames it at its next save; sound wins where both set a value", both);
+    try std.testing.expectEqualStrings("fx reads notifications in ~/.fx/settings.json as sound and renames it at its next save; sound wins where both set a value", both);
 }
 
 test "a bad switch under an older name names its path, its type, and what fx does" {
@@ -159,9 +131,9 @@ test "a bad switch under an older name names its path, its type, and what fx doe
     const top = try formatBadOlderSwitch(alloc, .{ .older = "statusLine", .current = "status_line" }, "context", .{ .integer = 1 }, "~/.fx/settings.json");
     defer alloc.free(top);
     try std.testing.expectEqualStrings("statusLine.context in ~/.fx/settings.json is a number, not true or false; fx ignores it and drops it at its next save", top);
-    const workspace = try formatBadOlderSwitch(alloc, .{ .older = "notifications", .current = "sound", .workspace = "/w" }, "max", .{ .string = "yes" }, "~/.fx/settings.json");
-    defer alloc.free(workspace);
-    try std.testing.expectEqualStrings("notifications.max in ~/.fx/settings.json for workspace /w is text, not true or false; fx ignores it and drops it at its next save", workspace);
+    const notification = try formatBadOlderSwitch(alloc, .{ .older = "notifications", .current = "sound" }, "max", .{ .string = "yes" }, "~/.fx/settings.json");
+    defer alloc.free(notification);
+    try std.testing.expectEqualStrings("notifications.max in ~/.fx/settings.json is text, not true or false; fx ignores it and drops it at its next save", notification);
 }
 
 test "a mistyped key on the command line gets the closest known key" {

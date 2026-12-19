@@ -139,7 +139,6 @@ async function launch(options: {
       FX_SOUND: "0",
       FX_AUTO_UPGRADE: "0",
       FX_DISABLE_KEYCHAIN: "1",
-      FX_PERMISSION_MODE: "auto",
       FX_RECORD: tape,
       FX_RECORD_INPUT: "1",
       FX_TRACE_LOG: trace,
@@ -1304,7 +1303,7 @@ test.skipIf(!tmuxAvailable())("Space after a model name in the /effort query swi
   await session.waitForPane((pane) => !pane.includes("Effort "), 5_000);
   const pane = await session.capturePane();
   expect(pane).not.toContain("Switched to");
-  expect(pane).toMatch(/^auto · thinker/m);
+  expect(pane).toMatch(/^thinker/m);
   expect(readFileSync(current.stderrPath, "utf8")).toBe("");
   await quit(current);
 }, TIMEOUT);
@@ -1420,7 +1419,7 @@ test.skipIf(!tmuxAvailable())("Tab opens /effort's running column, as Tab opens 
   await session.waitForText("xhigh", 5_000);
   await press(session, "Down");
   await press(session, "Down");
-  await session.waitForText("auto · thinker · medium", 5_000);
+  await session.waitForText("thinker · medium", 5_000);
   await session.sendKeys("Enter");
   await session.waitForText("Reasoning effort set to medium for acme/thinker", 5_000);
   expect(savedEffort(current)).toBe("medium");
@@ -1457,7 +1456,7 @@ test.skipIf(!tmuxAvailable())("Tab opens /effort's running column, as Tab opens 
   const views = columnViews(current, "column");
   expect(views[0]).toMatchObject({ composer: "┃ /effort", levels: LEVELS });
   // ↓ moved the preview in the status line with the highlight.
-  expect(views.some((view) => view.status === "auto · thinker · medium" && view.levels.length === LEVELS.length)).toBe(true);
+  expect(views.some((view) => view.status === "thinker · medium" && view.levels.length === LEVELS.length)).toBe(true);
   expect(views.some((view) => view.composer === "┃ /effort x" && view.levels.join() === "xhigh")).toBe(true);
   expect(views.some((view) => view.composer === "┃ /effort xhigh" && view.levels.join() === "xhigh")).toBe(true);
   expect(highlightsAfter(current, ARROW).slice(0, 2)).toEqual(["low", "medium"]);
@@ -1493,10 +1492,10 @@ test.skipIf(!tmuxAvailable())("Shift+Tab steps from default through the model's 
   await session.sendKeys("BTab");
   await press(session, "Down");
   await session.sendKeys("Escape");
-  await session.waitForPane((pane) => !pane.includes("Effort 5") && /^auto · thinker *$/m.test(pane), 5_000);
+  await session.waitForPane((pane) => !pane.includes("Effort 5") && /^thinker *$/m.test(pane), 5_000);
   expect(savedEffort(current)).toBeUndefined();
   await session.sendKeys("BTab");
-  await session.waitForText("auto · thinker · low", 5_000);
+  await session.waitForText("thinker · low", 5_000);
   expect(savedEffort(current)).toBe("low");
 
   // The status line names each level, and the draft stays as typed. After
@@ -1505,10 +1504,10 @@ test.skipIf(!tmuxAvailable())("Shift+Tab steps from default through the model's 
   for (const level of ["medium", "high", "xhigh", "default", "low", "medium"]) {
     await session.sendKeys("BTab");
     if (level === "default") {
-      await session.waitForPane((pane) => /^auto · thinker *$/m.test(pane), 5_000);
+      await session.waitForPane((pane) => /^thinker *$/m.test(pane), 5_000);
       expect(savedEffort(current)).toBe("auto");
     } else {
-      await session.waitForText(`auto · thinker · ${level}`, 5_000);
+      await session.waitForText(`thinker · ${level}`, 5_000);
       expect(savedEffort(current)).toBe(level);
     }
   }
@@ -1527,6 +1526,9 @@ test.skipIf(!tmuxAvailable())("Shift+Tab steps from default through the model's 
     .filter((request) => request.body.includes("keep this draft"))
     .map((request) => JSON.parse(request.body) as { reasoning?: string })[0];
   expect(sent?.reasoning).toBe("medium");
+  expect(gateway.requests).toHaveLength(1);
+  expect(gateway.classifierRequests).toHaveLength(0);
+  expect(JSON.parse(readFileSync(join(current.home, ".fx", "settings.json"), "utf8"))).not.toHaveProperty("permission_mode");
   // Only the /effort command opened the menu, before any level was chosen.
   const views = menuViews(current, "cycle");
   expect(views.length).toBeGreaterThan(0);
@@ -1541,6 +1543,8 @@ test.skipIf(!tmuxAvailable())("Shift+Tab on a model without levels says why and 
   await session.waitForText("acme/plain has no levels to choose from", 5_000);
   expect(await session.capturePane()).toMatch(/^┃ keep this draft$/m);
   expect(savedEffort(current)).toBeUndefined();
+  expect(current.gateway.requests).toHaveLength(0);
+  expect(current.gateway.classifierRequests).toHaveLength(0);
   await session.sendKeys("C-u");
   expect(readFileSync(current.stderrPath, "utf8")).toBe("");
   await quit(current);
@@ -1607,7 +1611,7 @@ test.skipIf(!tmuxAvailable())("on a custom connection, /effort lists the levels 
 test.skipIf(!tmuxAvailable())("/settings selects the level the model runs at for a saved effort it does not list, and Right steps on from it", async () => {
   const current = await launch({ settings: { effort: "max" } });
   const { session } = current;
-  await session.waitForPane((pane) => /^auto · thinker · xhigh *$/m.test(pane), 5_000);
+  await session.waitForPane((pane) => /^thinker · xhigh *$/m.test(pane), 5_000);
   await session.sendText("/settings");
   await session.waitForText("←→ change", 5_000);
   await session.sendLiteral("reason");
@@ -1629,7 +1633,7 @@ test.skipIf(!tmuxAvailable())("a typed /model <id> <effort> saves the typed leve
   for (const typed of [{ line: "/model acme/narrow high", fast: undefined }, { line: "/model acme/quick high fast", fast: true }]) {
     const current = await launch({ settings: { effort: "xhigh" }, catalog: [...catalog, narrow, quick] });
     const { session } = current;
-    await session.waitForPane((pane) => /^auto · thinker · xhigh/m.test(pane), 5_000);
+    await session.waitForPane((pane) => /^thinker · xhigh/m.test(pane), 5_000);
     await session.sendLiteral(typed.line);
     await session.waitForText(typed.line, 5_000);
     await session.sendKeys("Enter");
@@ -1683,7 +1687,7 @@ function savedFastMode(current: Shell): boolean | undefined {
 async function pickQuick(typed: string, opened: (pane: string) => boolean, steps: PickStep[], footerLevel: string): Promise<{ effort?: string; fast?: boolean }> {
   const current = await launch({ settings: { effort: "xhigh" }, catalog: [...catalog, quickFast] });
   const { session } = current;
-  await session.waitForPane((pane) => /^auto · thinker · xhigh/m.test(pane), 5_000);
+  await session.waitForPane((pane) => /^thinker · xhigh/m.test(pane), 5_000);
   await session.sendLiteral(typed);
   await session.waitForPane(opened, 5_000);
   for (const step of steps) {
@@ -1691,7 +1695,7 @@ async function pickQuick(typed: string, opened: (pane: string) => boolean, steps
     await session.waitForPane(step.until, 5_000);
   }
   await session.sendKeys("Enter");
-  await session.waitForPane((pane) => new RegExp(`^auto · quick · ${footerLevel}`, "m").test(pane), 5_000);
+  await session.waitForPane((pane) => new RegExp(`^quick · ${footerLevel}`, "m").test(pane), 5_000);
   await session.waitForComposer(5_000);
   const deadline = Date.now() + 5_000;
   while (savedFastMode(current) !== true && Date.now() < deadline) await Bun.sleep(25);
@@ -1792,14 +1796,14 @@ test.skipIf(!tmuxAvailable())("picking a model with /model starts its effort ste
   const narrow = { ...catalog[0]!, id: "acme/narrow", released: 150, reasoning_options: [{ type: "effort", values: ["low", "high"] }] };
   const current = await launch({ settings: { effort: "xhigh" }, catalog: [...catalog, narrow] });
   const { session, gateway } = current;
-  await session.waitForPane((pane) => /^auto · thinker · xhigh *$/m.test(pane), 5_000);
+  await session.waitForPane((pane) => /^thinker · xhigh *$/m.test(pane), 5_000);
   await session.sendLiteral("/model acme/narrow");
   await session.waitForText("acme/narrow", 5_000);
   await session.sendKeys("Enter");
   // The effort step shows the levels and starts on high, not default.
   await session.waitForPane((pane) => pane.includes("default") && pane.includes("low") && pane.includes("high"), 5_000);
   await session.sendKeys("Enter");
-  await session.waitForPane((pane) => /^auto · narrow · high *$/m.test(pane), 5_000);
+  await session.waitForPane((pane) => /^narrow · high *$/m.test(pane), 5_000);
   await session.waitForComposer(5_000);
   // The saved wish stays xhigh, for the models that offer it.
   expect(savedEffort(current)).toBe("xhigh");
@@ -1816,7 +1820,7 @@ test.skipIf(!tmuxAvailable())("a saved effort the model does not list shows the 
   // saved effort is max, as for a model that offers it.
   const current = await launch({ settings: { effort: "max" } });
   const { session, gateway } = current;
-  await session.waitForPane((pane) => /^auto · thinker · xhigh *$/m.test(pane), 5_000);
+  await session.waitForPane((pane) => /^thinker · xhigh *$/m.test(pane), 5_000);
   for (const prompt of ["first question", "second question"]) {
     await session.sendText(prompt);
     await session.waitForPane(() => gateway.requests.some((request) => request.body.includes(prompt)), 10_000);
@@ -1904,7 +1908,7 @@ test.skipIf(!tmuxAvailable())("in the /help menu, Space after a model name switc
   await session.waitForPane((pane) => !pane.includes("Commands "), 5_000);
   const pane = await session.capturePane();
   expect(pane).not.toContain("Switched to");
-  expect(pane).toMatch(/^auto · thinker/m);
+  expect(pane).toMatch(/^thinker/m);
   expect(readFileSync(current.stderrPath, "utf8")).toBe("");
   await quit(current);
 }, TIMEOUT);
@@ -2032,7 +2036,7 @@ test.skipIf(!tmuxAvailable())("in the agent list, Space after a model name switc
   await session.waitForPane((pane) => !pane.includes("Agents "), 5_000);
   const pane = await session.capturePane();
   expect(pane).not.toContain("Switched to");
-  expect(pane).toMatch(/^auto · thinker/m);
+  expect(pane).toMatch(/^thinker/m);
   expect(readFileSync(current.stderrPath, "utf8")).toBe("");
   await quit(current);
 }, TIMEOUT);

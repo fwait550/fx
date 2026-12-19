@@ -729,6 +729,14 @@ pub fn Runtime(comptime App: type) type {
             return app_render_runtime.Runtime(App).anyMenuOrPickerActive(app, agent);
         }
 
+        /// Reuse the restart checks without requiring an available upgrade.
+        pub fn readyForReload(app: *App, agent: *AppAgent) bool {
+            return !app.should_exit and app.upgrader.restart == .none and
+                !app.anyTurnRunning() and !agent.stream.active and !app.pacer.hasPending() and
+                nothingWaitsOnPerson(app, agent) and !hasRunningShellOrTtySession(app) and
+                !terminalInputWaiting(app);
+        }
+
         fn isIdleForAutoRestart(
             app: *App,
             agent: *AppAgent,

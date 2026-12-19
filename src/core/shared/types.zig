@@ -711,18 +711,14 @@ test "parseEnvBool reads every word env_bool_words lists, in any case, and nothi
 pub const RefusedEnvOverride = enum {
     provider_order,
     provider_strict,
-    review_model,
     ultrafast_mode,
-    permission_mode,
     max_agent_steps,
     auto_compact_percent,
 
     pub const Error = error{
         InvalidProviderOrderOverride,
         InvalidProviderStrictOverride,
-        InvalidReviewModelOverride,
         InvalidUltrafastOverride,
-        InvalidPermissionModeOverride,
         InvalidMaxAgentStepsOverride,
         InvalidAutoCompactPercentOverride,
     };
@@ -731,29 +727,24 @@ pub const RefusedEnvOverride = enum {
         return switch (self) {
             .provider_order => "FX_PROVIDER_ORDER",
             .provider_strict => "FX_PROVIDER_STRICT",
-            .review_model => "FX_REVIEW_MODEL",
             .ultrafast_mode => "FX_ULTRAFAST",
-            .permission_mode => "FX_PERMISSION_MODE",
             .max_agent_steps => "FX_MAX_AGENT_STEPS",
             .auto_compact_percent => "FX_AUTO_COMPACT_PERCENT",
         };
     }
 
-    /// What the variable accepts, such as "FX_PERMISSION_MODE accepts ask,
-    /// auto, or full-access".
+    /// Describes the accepted values for a process override.
     pub fn rule(self: RefusedEnvOverride) []const u8 {
         return switch (self) {
             inline else => |override| comptime override.variable() ++ " accepts " ++ override.accepts(),
         };
     }
 
-    /// The values the variable takes, such as "ask, auto, or full-access".
+    /// The values the variable takes.
     pub fn accepts(self: RefusedEnvOverride) []const u8 {
         return switch (self) {
             .provider_order => provider_order.text_rule,
             .provider_strict, .ultrafast_mode => env_bool_words,
-            .review_model => std.fmt.comptimePrint("a model id: UTF-8 text of at most {d} bytes with no control characters", .{durable_model.max_bytes}),
-            .permission_mode => PermissionMode.names,
             .max_agent_steps => agent_steps.rule,
             .auto_compact_percent => auto_compact_percent.rule,
         };
@@ -764,9 +755,7 @@ pub const RefusedEnvOverride = enum {
         return switch (self) {
             .provider_order => error.InvalidProviderOrderOverride,
             .provider_strict => error.InvalidProviderStrictOverride,
-            .review_model => error.InvalidReviewModelOverride,
             .ultrafast_mode => error.InvalidUltrafastOverride,
-            .permission_mode => error.InvalidPermissionModeOverride,
             .max_agent_steps => error.InvalidMaxAgentStepsOverride,
             .auto_compact_percent => error.InvalidAutoCompactPercentOverride,
         };
@@ -793,7 +782,6 @@ test "each refused FX_ override's startup error reads as its rule, which names i
         "FX_PROVIDER_ORDER accepts comma-separated provider slugs (letters, digits, '-'), at most 8, with no repeats",
         RefusedEnvOverride.provider_order.rule(),
     );
-    try std.testing.expectEqualStrings("FX_PERMISSION_MODE accepts ask, auto, or full-access", RefusedEnvOverride.permission_mode.rule());
     try std.testing.expectEqualStrings("FX_ULTRAFAST accepts 1, true, on, yes, 0, false, off, or no", RefusedEnvOverride.ultrafast_mode.rule());
     try std.testing.expectEqualStrings("FX_MAX_AGENT_STEPS accepts a whole number, or 0 for no limit", RefusedEnvOverride.max_agent_steps.rule());
     try std.testing.expectEqualStrings("FX_AUTO_COMPACT_PERCENT accepts a whole number from 10 to 80", RefusedEnvOverride.auto_compact_percent.rule());
@@ -4165,6 +4153,10 @@ pub const PermissionMode = enum {
     ask,
     auto,
     yolo,
+
+    /// Existing session and host protocols carry a mode. Native tools always
+    /// run with the current OS user's access, independent of that metadata.
+    pub const runtime: PermissionMode = .yolo;
 
     /// The modes `parse` reads, as fx lists them. It also reads "full access"
     /// and the older "yolo".

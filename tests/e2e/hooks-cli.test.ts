@@ -192,7 +192,7 @@ describe("fx hook", () => {
 
     const missingText = await hook(root, ["hook", "show", "nope"]);
     expect(missingText.code).toBe(1);
-    expect(missingText.stdout + missingText.stderr).toContain('No hook with id "nope" for this workspace.');
+    expect(missingText.stdout + missingText.stderr).toContain('No hook with id "nope" for this folder.');
   });
 
   test("trust trusts the folder and prints each hook it turned on, and the trust file is private", async () => {

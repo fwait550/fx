@@ -2895,7 +2895,7 @@ pub fn Runtime(comptime App: type) type {
                         return;
                     };
                     const launch_args: []const []const u8 = if (comptime @hasField(App, "launch_args")) app.launch_args else &.{};
-                    relaunch.args = session_persistence.FolderRelaunch.restartArgs(app.alloc, launch_args, chosenPermissionMode(app, agent)) catch |err| {
+                    relaunch.args = session_persistence.FolderRelaunch.restartArgs(app.alloc, launch_args) catch |err| {
                         debug_trace.logf("session", "event=picker_folder_restart_failed err={s}", .{@errorName(err)});
                         question.refused = true;
                         return;
@@ -2917,15 +2917,6 @@ pub fn Runtime(comptime App: type) type {
                     if (comptime @hasField(App, "should_exit")) app.should_exit = true;
                 },
             }
-        }
-
-        /// The mode the person chose for `agent` in this run, which the
-        /// folder restart keeps; null when only startup or a profile set it.
-        fn chosenPermissionMode(app: *App, agent: *AppAgent) ?types.PermissionMode {
-            if (comptime !agents.hasAgentField(App, "permission_mode_chosen")) return null;
-            const Permission = app_permission_runtime.Runtime(App);
-            if (!Permission.chosenMode(app, agent)) return null;
-            return Permission.modeOf(app, agent);
         }
 
         fn folderRestartStopsWork(app: *App) bool {
@@ -8808,6 +8799,7 @@ pub fn Runtime(comptime App: type) type {
             app_lifecycle.CloseTrace.begin("detach_hooks");
             // A bare `/rename` belongs to the session it names: it ends with
             // it, so the next session can ask for its own.
+            agent.session_persistence.reload_pending = false;
             agent.session_persistence.title_generation.dropRename("session_closed");
             // Clear worker hooks before taking write_mutex to keep lock order worker_mutex -> write_mutex.
             clearAcceptedInputHooks(agent);
@@ -8917,33 +8909,8 @@ pub fn Runtime(comptime App: type) type {
             return .{
                 .context = app,
                 .resolve_fn = resolveSubagentAuthority,
-                .child_permission_mode_fn = subagentOwnPermissionMode,
-                .parent_permission_mode_fn = subagentParentPermissionMode,
                 .base_fn = resolveSubagentBase,
             };
-        }
-
-        /// The permission mode agent `parent_id` works in now, which its
-        /// subagents follow unless their own screen sets one or their profile
-        /// sets a stricter one: an
-        /// instance's own, or a subagent's as the host that started it
-        /// resolves it. A subagent parent whose mode can't be resolved gives
-        /// ask, so no child runs looser than its parent. Null for an id that
-        /// is neither, whose children's authority doesn't resolve anyway.
-        fn subagentParentPermissionMode(raw: ?*anyopaque, alloc: Allocator, parent_id: []const u8) ?types.PermissionMode {
-            const app: *App = @ptrCast(@alignCast(raw.?));
-            if (parentResolverOf(app, parent_id)) |parent| return parent.currentMode(alloc, parent_id) catch |err| {
-                debug_trace.logf("subagent", "parent permission mode unavailable parent={s} err={s}; using ask", .{ parent_id, @errorName(err) });
-                return .ask;
-            };
-            if (comptime @hasField(@TypeOf(app.permission_state), "authority_mutex")) {
-                app.permission_state.authority_mutex.lockUncancelable(io_mod.getIo());
-            }
-            defer if (comptime @hasField(@TypeOf(app.permission_state), "authority_mutex")) {
-                app.permission_state.authority_mutex.unlock(io_mod.getIo());
-            };
-            const instance = instanceWithSession(app, parent_id) orelse return null;
-            return app_permission_runtime.Runtime(App).modeOf(app, instance);
         }
 
         /// fx's own tools, MCP integrations, and MCP view, before any
@@ -8989,21 +8956,6 @@ pub fn Runtime(comptime App: type) type {
             );
         }
 
-        /// The permission mode the user chose on subagent `child_id`'s own
-        /// screen, if any. Main's authority lock guards it and the list
-        /// of subagents, for the slot and worker threads that resolve here.
-        fn subagentOwnPermissionMode(raw: ?*anyopaque, child_id: []const u8) ?types.PermissionMode {
-            if (comptime !@hasField(App, "child_agents")) return null;
-            const app: *App = @ptrCast(@alignCast(raw.?));
-            app.permission_state.authority_mutex.lockUncancelable(io_mod.getIo());
-            defer app.permission_state.authority_mutex.unlock(io_mod.getIo());
-            for (app.child_agents.items) |child| {
-                if (child.agent.role != .subagent) continue;
-                if (std.mem.eql(u8, child.id, child_id)) return child.agent.permission_mode;
-            }
-            return null;
-        }
-
         /// The resolver of the host that started subagent `root_id`, when
         /// `root_id` is a subagent rather than an instance.
         fn parentResolverOf(app: *App, root_id: []const u8) ?*subagent_authority.Resolver {
@@ -9035,9 +8987,7 @@ pub fn Runtime(comptime App: type) type {
 
         /// A subagent's authority as the parent of its own subagents:
         /// its own, as the host that started it resolves it, so a nested
-        /// subagent never holds what its parent lacks. The mode is not part of
-        /// it: each of its subagents reads the parent's current mode through
-        /// `subagentParentPermissionMode`.
+        /// subagent never holds what its parent lacks.
         fn subagentRootAuthority(
             alloc: Allocator,
             parent: *subagent_authority.Resolver,
@@ -11428,7 +11378,7 @@ fn configureTestPreferences(app: anytype) !void {
         app.agent(),
         .gateway,
         "configured/model",
-        .user_workspace,
+        .user_global,
         "configured/model",
         types.ReasoningEffort.literal("high"),
         true,

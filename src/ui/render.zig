@@ -424,14 +424,6 @@ fn statusModelLabel(model: []const u8, routed: ?[]const u8, compact_buf: []u8, r
     return out[0 .. requested.len + arrow.len + served.len];
 }
 
-fn permissionModeStatusLabel(mode: types.PermissionMode, out: []u8) []const u8 {
-    return switch (mode) {
-        .ask => "ask",
-        .auto => std.mem.print(out, "{s}auto{s}", .{ permission_auto_style, statusline_style }) catch "auto",
-        .yolo => std.mem.print(out, "{s}full access{s}", .{ permission_auto_style, statusline_style }) catch "full access",
-    };
-}
-
 fn appendStatusSegment(out: []u8, end: *usize, segment: []const u8) void {
     if (segment.len == 0) return;
     const sep = " · ";
@@ -447,17 +439,6 @@ fn appendStatusSegment(out: []u8, end: *usize, segment: []const u8) void {
 }
 
 const statusline_separator = " · ";
-
-fn leadingPermissionModeFits(
-    limit: usize,
-    permission_label: []const u8,
-    model_label: []const u8,
-) bool {
-    if (limit == 0) return false;
-    return display_width.visibleWidthIgnoringAnsi(permission_label) +
-        display_width.visibleWidth(statusline_separator) +
-        display_width.visibleWidth(model_label) <= limit;
-}
 
 const ClippedSegment = struct {
     bytes: []const u8,
@@ -648,7 +629,6 @@ pub fn buildHintLine(
     awaiting_permission: bool,
     has_api_key: bool,
     model: []const u8,
-    permission_mode: types.PermissionMode,
     fast_indicator_active: bool,
     effort: types.ReasoningEffort,
     model_supports_effort: bool,
@@ -656,21 +636,11 @@ pub fn buildHintLine(
     width: u16,
     out: []u8,
 ) []const u8 {
-    var model_buf: [96]u8 = undefined;
-    var routed_model_buf: [96]u8 = undefined;
-    var safe_model_buf: [256]u8 = undefined;
-    const model_label = statusModelLabel(model, statusline.routed_model, &model_buf, &routed_model_buf, &safe_model_buf);
-    var permission_buf: [64]u8 = undefined;
-    const permission_label = permissionModeStatusLabel(permission_mode, &permission_buf);
-
     var end: usize = 0;
     if (!awaiting_permission and !has_api_key) {
         appendStatusSegment(out, &end, "run /login");
     }
     const status_limit = @min(@as(usize, width), out.len);
-    if (leadingPermissionModeFits(status_limit, permission_label, model_label)) {
-        appendStatusSegment(out, &end, permission_label);
-    }
     appendSessionStatusSegments(out, &end, status_limit, model, effort, model_supports_effort, fast_indicator_active, statusline);
     return out[0..end];
 }
@@ -1262,29 +1232,29 @@ test "askHeaderMessage sanitizes escape sequences in model and effort" {
 
 test "buildHintLine does not advertise queue or alternate steering shortcuts" {
     var buf: [128]u8 = undefined;
-    const line = buildHintLine(false, true, "openai/gpt-5", .ask, false, .auto, false, .{}, 120, &buf);
+    const line = buildHintLine(false, true, "openai/gpt-5", false, .auto, false, .{}, 120, &buf);
     try std.testing.expect(std.mem.find(u8, line, "enter queue") == null);
     try std.testing.expect(std.mem.find(u8, line, "ctrl+enter steer") == null);
 }
 
 test "buildHintLine hides effort when it is auto" {
     var buf: [128]u8 = undefined;
-    const line = buildHintLine(false, true, "anthropic/claude-opus-4.7", .ask, false, .auto, true, .{}, 80, &buf);
-    try std.testing.expectEqualStrings("ask · opus 4.7", line);
+    const line = buildHintLine(false, true, "anthropic/claude-opus-4.7", false, .auto, true, .{}, 80, &buf);
+    try std.testing.expectEqualStrings("opus 4.7", line);
 }
 
 test "buildHintLine hides effort for models without effort support" {
     var buf: [128]u8 = undefined;
-    const line = buildHintLine(false, true, "openai/gpt-4o", .ask, false, .auto, false, .{}, 80, &buf);
-    try std.testing.expectEqualStrings("ask · gpt-4o", line);
+    const line = buildHintLine(false, true, "openai/gpt-4o", false, .auto, false, .{}, 80, &buf);
+    try std.testing.expectEqualStrings("gpt-4o", line);
 }
 
 test "the hint and status lines draw escapes in the model id as text" {
     const model = "acme/\x1b[31mred\x1b]0;owned\x07";
     var hint_buf: [256]u8 = undefined;
     try std.testing.expectEqualStrings(
-        "ask · \\x1b[31mred\\x1b]0;owned\\x07",
-        buildHintLine(false, true, model, .ask, false, .auto, false, .{}, 120, &hint_buf),
+        "\\x1b[31mred\\x1b]0;owned\\x07",
+        buildHintLine(false, true, model, false, .auto, false, .{}, 120, &hint_buf),
     );
     var status_buf: [256]u8 = undefined;
     try std.testing.expectEqualStrings(
@@ -1298,9 +1268,9 @@ test "buildHintLine uses a monochrome lightning marker for fast mode" {
     defer initTheme(false, null);
 
     var buf: [128]u8 = undefined;
-    const line = buildHintLine(false, true, "anthropic/claude-opus-4.8", .ask, true, types.ReasoningEffort.literal("low"), true, .{}, 80, &buf);
-    try std.testing.expectEqualStrings("ask · opus 4.8 · low · ⚡︎", line);
-    try std.testing.expectEqual(@as(usize, 25), display_width.visibleWidthIgnoringAnsi(line));
+    const line = buildHintLine(false, true, "anthropic/claude-opus-4.8", true, types.ReasoningEffort.literal("low"), true, .{}, 80, &buf);
+    try std.testing.expectEqualStrings("opus 4.8 · low · ⚡︎", line);
+    try std.testing.expectEqual(@as(usize, 19), display_width.visibleWidthIgnoringAnsi(line));
 }
 
 test "buildHintLine uses one vivid yellow lightning marker for Ultrafast in both themes" {
@@ -1312,13 +1282,13 @@ test "buildHintLine uses one vivid yellow lightning marker for Ultrafast in both
         for ([_]bool{ true, false }) |truecolor| {
             setTruecolorSupport(truecolor);
             var buf: [128]u8 = undefined;
-            const line = buildHintLine(false, true, "openai/gpt-6-astra", .auto, true, types.ReasoningEffort.literal("xhigh"), true, .{ .ultrafast_indicator_active = true }, 80, &buf);
+            const line = buildHintLine(false, true, "openai/gpt-6-astra", true, types.ReasoningEffort.literal("xhigh"), true, .{ .ultrafast_indicator_active = true }, 80, &buf);
             var expected_buf: [128]u8 = undefined;
             const yellow = if (truecolor) "\x1b[38;2;255;204;0m" else "\x1b[38;5;220m";
-            const expected = try std.mem.print(&expected_buf, "{s}auto{s} · gpt-6-astra · xhigh · {s}⚡︎{s}", .{ permission_auto_style, statusline_style, yellow, statusline_style });
+            const expected = try std.mem.print(&expected_buf, "gpt-6-astra · xhigh · {s}⚡︎{s}", .{ yellow, statusline_style });
             try std.testing.expectEqualStrings(expected, line);
             try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, line, "⚡︎"));
-            try std.testing.expectEqual(@as(usize, 31), display_width.visibleWidthIgnoringAnsi(line));
+            try std.testing.expectEqual(@as(usize, 24), display_width.visibleWidthIgnoringAnsi(line));
             var grid = try terminal_engine.Grid.init(std.testing.allocator, 80, 1);
             defer grid.deinit();
             try grid.feed(line);
@@ -1338,85 +1308,85 @@ test "buildHintLine uses one vivid yellow lightning marker for Ultrafast in both
 
 test "buildHintLine shows effort when active" {
     var buf: [128]u8 = undefined;
-    const line = buildHintLine(false, true, "openai/gpt-5", .ask, false, types.ReasoningEffort.literal("high"), true, .{}, 80, &buf);
-    try std.testing.expectEqualStrings("ask · gpt-5 · high", line);
+    const line = buildHintLine(false, true, "openai/gpt-5", false, types.ReasoningEffort.literal("high"), true, .{}, 80, &buf);
+    try std.testing.expectEqualStrings("gpt-5 · high", line);
 }
 
 test "buildHintLine shows full context usage" {
     var buf: [128]u8 = undefined;
-    const line = buildHintLine(false, true, "anthropic/claude-opus-4.8", .ask, false, .auto, true, .{
+    const line = buildHintLine(false, true, "anthropic/claude-opus-4.8", false, .auto, true, .{
         .context_used = 43_000,
         .context_total = 1_000_000,
     }, 80, &buf);
-    try std.testing.expectEqualStrings("ask · opus 4.8 · 43k/1000k 4%", line);
+    try std.testing.expectEqualStrings("opus 4.8 · 43k/1000k 4%", line);
 }
 
 test "buildHintLine shows context usage without a known total" {
     var buf: [128]u8 = undefined;
-    const line = buildHintLine(false, true, "openai/gpt-5", .ask, false, .auto, false, .{
+    const line = buildHintLine(false, true, "openai/gpt-5", false, .auto, false, .{
         .context_used = 163_000,
     }, 80, &buf);
-    try std.testing.expectEqualStrings("ask · gpt-5 · 163k", line);
+    try std.testing.expectEqualStrings("gpt-5 · 163k", line);
 }
 
 test "buildHintLine shows the session title" {
     var buf: [256]u8 = undefined;
-    const line = buildHintLine(false, true, "openai/gpt-5", .ask, false, .auto, false, .{
+    const line = buildHintLine(false, true, "openai/gpt-5", false, .auto, false, .{
         .session_title = "add a session name display",
     }, 200, &buf);
     try std.testing.expectEqualStrings(
-        "ask · gpt-5 · add a session name display",
+        "gpt-5 · add a session name display",
         line,
     );
 }
 
 test "buildHintLine clips an overlong session title on a character boundary" {
     var buf: [256]u8 = undefined;
-    const line = buildHintLine(false, true, "openai/gpt-5", .ask, false, .auto, false, .{
+    const line = buildHintLine(false, true, "openai/gpt-5", false, .auto, false, .{
         .session_title = "ααααααααααααααααααααααααααααααααααααααααα",
     }, 200, &buf);
-    try std.testing.expect(std.mem.startsWith(u8, line, "ask · gpt-5 · "));
-    const title = line["ask · gpt-5 · ".len..];
+    try std.testing.expect(std.mem.startsWith(u8, line, "gpt-5 · "));
+    const title = line["gpt-5 · ".len..];
     try std.testing.expect(std.unicode.utf8ValidateSlice(title));
     try std.testing.expectEqual(@as(usize, 32), display_width.visibleWidth(title));
 }
 
 test "buildHintLine omits the session segment when no title is cached" {
     var buf: [128]u8 = undefined;
-    const line = buildHintLine(false, true, "openai/gpt-5", .ask, false, .auto, false, .{
+    const line = buildHintLine(false, true, "openai/gpt-5", false, .auto, false, .{
         .session_title = null,
     }, 80, &buf);
-    try std.testing.expectEqualStrings("ask · gpt-5", line);
+    try std.testing.expectEqualStrings("gpt-5", line);
 }
 
-test "buildHintLine shows the workspace and Git branch" {
+test "buildHintLine shows the folder and Git branch" {
     var buf: [256]u8 = undefined;
-    const line = buildHintLine(false, true, "openai/gpt-5", .ask, false, .auto, false, .{
+    const line = buildHintLine(false, true, "openai/gpt-5", false, .auto, false, .{
         .workspace_label = "/workspace/code/fx",
         .git_branch = "feature/statusline",
     }, 100, &buf);
     try std.testing.expectEqualStrings(
-        "ask · gpt-5 · /workspace/code/fx (feature/statusline)",
+        "gpt-5 · /workspace/code/fx (feature/statusline)",
         line,
     );
 }
 
-test "buildHintLine keeps workspace and branch readable at narrow widths" {
+test "buildHintLine keeps folder and branch readable at narrow widths" {
     var buf: [256]u8 = undefined;
-    const line = buildHintLine(false, true, "openai/gpt-5", .ask, false, .auto, false, .{
+    const line = buildHintLine(false, true, "openai/gpt-5", false, .auto, false, .{
         .workspace_label = "/a/very/long/path/to/fx-repo",
         .git_branch = "feature/statusline",
-    }, 36, &buf);
-    try std.testing.expectEqual(@as(usize, 36), display_width.visibleWidthIgnoringAnsi(line));
-    try std.testing.expect(std.mem.startsWith(u8, line, "ask · gpt-5 · "));
+    }, 30, &buf);
+    try std.testing.expectEqual(@as(usize, 30), display_width.visibleWidthIgnoringAnsi(line));
+    try std.testing.expect(std.mem.startsWith(u8, line, "gpt-5 · "));
     try std.testing.expect(std.mem.find(u8, line, "fx-repo") != null);
     try std.testing.expect(std.mem.find(u8, line, "feature/") != null);
     try std.testing.expect(std.mem.endsWith(u8, line, "…)"));
 }
 
-test "buildHintLine workspace identity does not displace existing status segments" {
+test "buildHintLine folder identity does not displace existing status segments" {
     var buf: [256]u8 = undefined;
-    const line = buildHintLine(false, true, "anthropic/claude-opus-4.8", .auto, true, types.ReasoningEffort.literal("xhigh"), true, .{
+    const line = buildHintLine(false, true, "anthropic/claude-opus-4.8", true, types.ReasoningEffort.literal("xhigh"), true, .{
         .workspace_label = "/a/very/long/path/to/the/active/workspace",
         .git_branch = "feature/statusline",
         .context_used = 1_000,
@@ -1427,114 +1397,72 @@ test "buildHintLine workspace identity does not displace existing status segment
     try std.testing.expect(std.mem.find(u8, line, "1k/100k 1%") != null);
 }
 
-test "buildHintLine shows a non-Git workspace without branch punctuation" {
+test "buildHintLine shows a non-Git folder without branch punctuation" {
     var buf: [128]u8 = undefined;
-    const line = buildHintLine(false, true, "openai/gpt-5", .ask, false, .auto, false, .{
+    const line = buildHintLine(false, true, "openai/gpt-5", false, .auto, false, .{
         .workspace_label = "/tmp/plain-workspace",
     }, 80, &buf);
     try std.testing.expectEqualStrings(
-        "ask · gpt-5 · /tmp/plain-workspace",
+        "gpt-5 · /tmp/plain-workspace",
         line,
     );
 }
 
 test "buildHintLine labels detached HEAD" {
     var buf: [128]u8 = undefined;
-    const line = buildHintLine(false, true, "openai/gpt-5", .ask, false, .auto, false, .{
+    const line = buildHintLine(false, true, "openai/gpt-5", false, .auto, false, .{
         .workspace_label = "/tmp/fx",
         .git_branch = "detached:0123456789ab",
     }, 80, &buf);
     try std.testing.expectEqualStrings(
-        "ask · gpt-5 · /tmp/fx (detached:0123456789ab)",
+        "gpt-5 · /tmp/fx (detached:0123456789ab)",
         line,
     );
 }
 
 test "buildHintLine keeps system labels and dot separators" {
     var buf: [256]u8 = undefined;
-    const line = buildHintLine(false, false, "anthropic/claude-opus-4.8", .auto, true, types.ReasoningEffort.literal("low"), true, .{
+    const line = buildHintLine(false, false, "anthropic/claude-opus-4.8", true, types.ReasoningEffort.literal("low"), true, .{
         .context_used = 43_000,
         .context_total = 1_000_000,
     }, 256, &buf);
-    const expected = try std.testing.allocator.print(
-        "run /login · {s}auto{s} · opus 4.8 · low · ⚡︎ · 43k/1000k 4%",
-        .{ permission_auto_style, statusline_style },
-    );
-    defer std.testing.allocator.free(expected);
-    try std.testing.expectEqualStrings(
-        expected,
-        line,
-    );
+    try std.testing.expectEqualStrings("run /login · opus 4.8 · low · ⚡︎ · 43k/1000k 4%", line);
 }
 
 test "buildHintLine skips an over-capacity segment without a dangling dot" {
-    var buf: [16]u8 = undefined;
-    const line = buildHintLine(false, true, "anthropic/claude-opus-4.7", .ask, true, .auto, true, .{}, 80, &buf);
-    try std.testing.expectEqualStrings("ask · opus 4.7", line);
+    var buf: [10]u8 = undefined;
+    const line = buildHintLine(false, true, "anthropic/claude-opus-4.7", true, .auto, true, .{}, 80, &buf);
+    try std.testing.expectEqualStrings("opus 4.7", line);
 }
 
-test "buildHintLine colors auto mode with theme accent" {
-    initTheme(false, null);
-    const dark_accent = permission_auto_style;
-    const dark_status = statusline_style;
-    var dark_buf: [128]u8 = undefined;
-    const dark_line = buildHintLine(false, true, "openai/gpt-4o", .auto, false, .auto, false, .{}, 80, &dark_buf);
-    const dark_expected = try std.testing.allocator.print("{s}auto{s} · gpt-4o", .{ dark_accent, dark_status });
-    defer std.testing.allocator.free(dark_expected);
-    try std.testing.expectEqualStrings(dark_expected, dark_line);
-
-    initTheme(true, null);
+test "buildHintLine starts with the model in both themes" {
     defer initTheme(false, null);
-    try std.testing.expect(!std.mem.eql(u8, permission_auto_style, dark_accent));
-    var light_buf: [128]u8 = undefined;
-    const light_line = buildHintLine(false, true, "openai/gpt-4o", .auto, false, .auto, false, .{}, 80, &light_buf);
-    const light_expected = try std.testing.allocator.print("{s}auto{s} · gpt-4o", .{ permission_auto_style, statusline_style });
-    defer std.testing.allocator.free(light_expected);
-    try std.testing.expectEqualStrings(light_expected, light_line);
+    for ([_]bool{ false, true }) |light| {
+        initTheme(light, null);
+        for ([_]u16{ 6, 13, 80 }) |width| {
+            var buf: [128]u8 = undefined;
+            const line = buildHintLine(false, true, "openai/gpt-4o", false, .auto, false, .{}, width, &buf);
+            try std.testing.expectEqualStrings("gpt-4o", line);
+            try std.testing.expectEqual(@as(usize, 6), display_width.visibleWidthIgnoringAnsi(line));
+        }
+    }
 }
 
-test "buildHintLine renders full access with subdued permission styling" {
-    initTheme(false, null);
-    var buf: [128]u8 = undefined;
-    const line = buildHintLine(false, true, "openai/gpt-4o", .yolo, false, .auto, false, .{}, 80, &buf);
-    const expected = try std.testing.allocator.print(
-        "{s}full access{s} · gpt-4o",
-        .{ permission_auto_style, statusline_style },
-    );
-    defer std.testing.allocator.free(expected);
-
-    try std.testing.expectEqualStrings(expected, line);
-}
-
-test "buildHintLine fits styled auto mode by visible width" {
-    initTheme(false, null);
-    defer initTheme(false, null);
-
-    var buf: [128]u8 = undefined;
-    const line = buildHintLine(false, true, "openai/gpt-4o", .auto, false, .auto, false, .{}, 13, &buf);
-    const expected = try std.testing.allocator.print("{s}auto{s} · gpt-4o", .{ permission_auto_style, statusline_style });
-    defer std.testing.allocator.free(expected);
-
-    try std.testing.expectEqualStrings(expected, line);
-    try std.testing.expectEqual(@as(usize, 13), display_width.visibleWidthIgnoringAnsi(line));
-    try std.testing.expect(std.mem.endsWith(u8, line, "gpt-4o"));
-}
-
-test "the hint line cuts a workspace name without the marks of the character it leaves out" {
+test "the hint line cuts a folder name without the marks of the character it leaves out" {
     var buf: [256]u8 = undefined;
-    const line = buildHintLine(false, true, "m", .ask, false, .auto, false, .{ .workspace_label = "\u{6f22}\u{0301}Z" }, 12, &buf);
-    try std.testing.expectEqualStrings("ask · m · …Z", line);
+    const line = buildHintLine(false, true, "m", false, .auto, false, .{ .workspace_label = "\u{6f22}\u{0301}Z" }, 6, &buf);
+    try std.testing.expectEqualStrings("m · …Z", line);
 }
 
 test "the hint and status lines name the model an alias was routed to after the model" {
     var buf: [256]u8 = undefined;
     const routed: StatuslineItems = .{ .routed_model = "anthropic/claude-sonnet-4.5" };
-    try std.testing.expectEqualStrings("ask · team-alias → sonnet 4.5", buildHintLine(false, true, "vmc/team-alias", .ask, false, .auto, false, routed, 80, &buf));
+    try std.testing.expectEqualStrings("team-alias → sonnet 4.5", buildHintLine(false, true, "vmc/team-alias", false, .auto, false, routed, 80, &buf));
     try std.testing.expectEqualStrings("team-alias → sonnet 4.5", buildSessionStatusLine("vmc/team-alias", .auto, false, routed, 80, &buf));
     try std.testing.expectEqualStrings("team-alias", buildSessionStatusLine("vmc/team-alias", .auto, false, .{}, 80, &buf));
     try std.testing.expectEqualStrings("gpt-5", buildSessionStatusLine("vmc/gpt-5", .auto, false, .{ .routed_model = "openai/gpt-5" }, 80, &buf));
     try std.testing.expectEqualStrings("team-alias → gpt-5\\x1b[2J", buildSessionStatusLine("vmc/team-alias", .auto, false, .{ .routed_model = "openai/gpt-5\x1b[2J" }, 80, &buf));
-    try std.testing.expectEqualStrings("team-alias → sonnet 4.5", buildHintLine(false, true, "vmc/team-alias", .ask, false, .auto, false, routed, 24, &buf));
+    try std.testing.expectEqualStrings("team-alias → sonnet 4.5", buildHintLine(false, true, "vmc/team-alias", false, .auto, false, routed, 24, &buf));
 }
 
 test "buildSessionStatusLine reuses model effort and context formatting" {

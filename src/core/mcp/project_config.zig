@@ -23,10 +23,8 @@ const McpTransport = mcp_contract.McpTransport;
 
 pub const enabled_servers_key = "enabledMcpjsonServers";
 pub const disabled_servers_key = "disabledMcpjsonServers";
-pub const enable_all_key = "enableAllProjectMcpServers";
 
 pub const ProjectMcpChoices = struct {
-    enable_all: bool = false,
     approved: [][]u8 = &.{},
     rejected: [][]u8 = &.{},
 
@@ -40,10 +38,6 @@ pub const ProjectMcpChoices = struct {
 pub const ProjectMcpAction = union(enum) {
     approve: []const u8,
     reject: []const u8,
-    approve_all,
-    /// Takes back `approve_all` (`fx hook untrust`): every server waits for approval again, except one the person
-    /// approved or rejected by itself, which keeps that choice.
-    revoke_all,
     reset,
 };
 
@@ -1178,10 +1172,6 @@ pub fn parseChoices(
         @constCast(&.{});
     var rejected_owned = true;
     errdefer if (rejected_owned) freeOwnedStrings(alloc, rejected);
-    const enable_all = if (object.get(enable_all_key)) |field| blk: {
-        if (field != .bool) return error.InvalidProjectMcpChoices;
-        break :blk field.bool;
-    } else false;
 
     var normalized_approved: std.ArrayList([]u8) = .empty;
     errdefer freeOwnedList(alloc, &normalized_approved);
@@ -1204,7 +1194,6 @@ pub fn parseChoices(
     errdefer freeOwnedStrings(alloc, normalized);
     rejected_owned = false;
     return .{
-        .enable_all = enable_all,
         .approved = normalized,
         .rejected = rejected,
     };
@@ -1231,29 +1220,19 @@ pub fn applyAction(
             try appendNamesExcept(alloc, &rejected, current.rejected, null);
             if (!containsName(rejected.items, name)) try appendOwnedName(alloc, &rejected, name);
         },
-        .approve_all, .revoke_all => {
-            try appendNamesExcept(alloc, &approved, current.approved, null);
-            try appendNamesExcept(alloc, &rejected, current.rejected, null);
-        },
         .reset => {},
     }
 
     const authority_reduced = switch (action) {
-        .approve, .approve_all => false,
-        .reject => |name| current.enable_all or containsName(current.approved, name),
-        .revoke_all => current.enable_all,
-        .reset => current.enable_all or current.approved.len > 0,
+        .approve => false,
+        .reject => |name| containsName(current.approved, name),
+        .reset => current.approved.len > 0,
     };
     const approved_slice = try approved.toOwnedSlice(alloc);
     errdefer freeOwnedStrings(alloc, approved_slice);
     const rejected_slice = try rejected.toOwnedSlice(alloc);
     return .{
         .choices = .{
-            .enable_all = switch (action) {
-                .approve_all => true,
-                .revoke_all, .reset => false,
-                else => current.enable_all,
-            },
             .approved = approved_slice,
             .rejected = rejected_slice,
         },
@@ -1266,7 +1245,7 @@ fn resolveAdmission(
     choices: ProjectMcpChoices,
 ) mcp_contract.WorkspaceAdmission {
     if (containsName(choices.rejected, name)) return .rejected;
-    if (choices.enable_all or containsName(choices.approved, name)) return .approved;
+    if (containsName(choices.approved, name)) return .approved;
     return .pending;
 }
 
@@ -2470,12 +2449,10 @@ test "streamable-http reads as http in both files" {
 
 test "choice transitions are normalized and reject precedence is stable" {
     const alloc = std.testing.allocator;
-    var current = ProjectMcpChoices{
-        .enable_all = true,
-        .approved = try cloneStrings(alloc, &.{ "alpha", "beta" }),
-        .rejected = try cloneStrings(alloc, &.{"gamma"}),
-    };
+    var current = ProjectMcpChoices{};
     defer current.deinit(alloc);
+    current.approved = try cloneStrings(alloc, &.{ "alpha", "beta" });
+    current.rejected = try cloneStrings(alloc, &.{"gamma"});
     var rejected = try applyAction(alloc, current, .{ .reject = "alpha" });
     defer rejected.choices.deinit(alloc);
     try std.testing.expect(rejected.authority_reduced);
@@ -2607,12 +2584,10 @@ test "choice parsing and mutation release every partial allocation failure" {
     }
     try std.testing.expect(fail_index < 128);
 
-    var current = ProjectMcpChoices{
-        .enable_all = true,
-        .approved = try cloneStrings(alloc, &.{ "alpha", "beta" }),
-        .rejected = try cloneStrings(alloc, &.{ "gamma", "delta" }),
-    };
+    var current = ProjectMcpChoices{};
     defer current.deinit(alloc);
+    current.approved = try cloneStrings(alloc, &.{ "alpha", "beta" });
+    current.rejected = try cloneStrings(alloc, &.{ "gamma", "delta" });
     fail_index = 0;
     while (fail_index < 128) : (fail_index += 1) {
         var failing = std.testing.FailingAllocator.init(
@@ -2758,21 +2733,28 @@ test "parseProfileServerMap with mod policy and renderWorkspaceDiagnostic name t
     try std.testing.expect(std.mem.startsWith(u8, rendered, "~/.fx/mods/alpha/mod.json server 'web' was skipped:"));
 }
 
-test "revoke_all takes back approve_all and keeps each server's own choice" {
+test "legacy project MCP approval never admits an unnamed server or overrides a rejection" {
     const alloc = std.testing.allocator;
-    var approved = [_][]u8{@constCast("docs")};
-    var rejected = [_][]u8{@constCast("other")};
-    const current: ProjectMcpChoices = .{ .enable_all = true, .approved = &approved, .rejected = &rejected };
-    var transition = try applyAction(alloc, current, .revoke_all);
-    defer transition.choices.deinit(alloc);
-    try std.testing.expect(!transition.choices.enable_all);
-    try std.testing.expect(transition.authority_reduced);
-    try std.testing.expectEqual(@as(usize, 1), transition.choices.approved.len);
-    try std.testing.expectEqualStrings("docs", transition.choices.approved[0]);
-    try std.testing.expectEqual(@as(usize, 1), transition.choices.rejected.len);
-    try std.testing.expectEqualStrings("other", transition.choices.rejected[0]);
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc,
+        \\{"enableAllProjectMcpServers":true,"enabledMcpjsonServers":["docs","blocked"],"disabledMcpjsonServers":["blocked"]}
+    , .{});
+    defer parsed.deinit();
+    var diagnostics: std.ArrayList(WorkspaceDiagnostic) = .empty;
+    defer {
+        for (diagnostics.items) |*diagnostic| diagnostic.deinit(alloc);
+        diagnostics.deinit(alloc);
+    }
+    var current = try parseChoices(alloc, parsed.value, &diagnostics);
+    defer current.deinit(alloc);
+    try std.testing.expectEqual(mcp_contract.WorkspaceAdmission.approved, resolveAdmission("docs", current));
+    try std.testing.expectEqual(mcp_contract.WorkspaceAdmission.rejected, resolveAdmission("blocked", current));
+    try std.testing.expectEqual(mcp_contract.WorkspaceAdmission.pending, resolveAdmission("later", current));
 
-    var unchanged = try applyAction(alloc, .{}, .revoke_all);
-    defer unchanged.choices.deinit(alloc);
-    try std.testing.expect(!unchanged.authority_reduced);
+    var rejected = try applyAction(alloc, current, .{ .reject = "later" });
+    defer rejected.choices.deinit(alloc);
+    try std.testing.expect(!rejected.authority_reduced);
+    var reset = try applyAction(alloc, current, .reset);
+    defer reset.choices.deinit(alloc);
+    try std.testing.expect(reset.authority_reduced);
+    try std.testing.expectEqual(mcp_contract.WorkspaceAdmission.pending, resolveAdmission("docs", reset.choices));
 }

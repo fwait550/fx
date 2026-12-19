@@ -391,9 +391,9 @@ describe("ultrafast fake Gateway", () => {
           args: ["--no-ultrafast", "--ultrafast"],
           ultrafast: true,
         },
-        { name: "workspace on", settings: { ultrafast_mode: false }, workspace: true, extraEnv: {}, args: [], ultrafast: true },
-        { name: "workspace off", settings: { ultrafast_mode: true }, workspace: false, extraEnv: {}, args: [], ultrafast: false },
-        { name: "environment overrides workspace", settings: { ultrafast_mode: false }, workspace: true, extraEnv: { FX_ULTRAFAST: "0" }, args: [], ultrafast: false },
+        { name: "legacy entry cannot turn on Ultrafast", settings: { ultrafast_mode: false }, workspace: true, extraEnv: {}, args: [], ultrafast: false },
+        { name: "legacy entry cannot turn off Ultrafast", settings: { ultrafast_mode: true }, workspace: false, extraEnv: {}, args: [], ultrafast: true },
+        { name: "environment applies with a legacy entry", settings: { ultrafast_mode: false }, workspace: true, extraEnv: { FX_ULTRAFAST: "0" }, args: [], ultrafast: false },
       ];
 
       for (const scenario of cases) {
@@ -412,7 +412,7 @@ describe("ultrafast fake Gateway", () => {
         );
         try {
           const result = await runFx(
-            ["ask", "--auto", "--json", "--no-save", ...scenario.args, `Test ${scenario.name}.`],
+            ["ask", "--json", "--no-save", ...scenario.args, `Test ${scenario.name}.`],
             {
               cwd: root.workspace,
               env: fakeGatewayEnv(root, gateway, scenario.extraEnv),
@@ -420,7 +420,7 @@ describe("ultrafast fake Gateway", () => {
             },
           );
           expect(result.code, `${scenario.name}: ${result.stderr}`).toBe(0);
-          if (!("workspace" in scenario)) expect(result.stderr).toBe("");
+          expect(result.stderr).toBe("");
           expect(JSON.parse(result.stdout).output).toBe(`response for ${scenario.name}`);
           expect(gateway.requests).toHaveLength(1);
           if (scenario.ultrafast) expectUltrafastRequest(gateway.requests[0]!.body);
@@ -445,7 +445,7 @@ describe("ultrafast fake Gateway", () => {
       );
       try {
         const result = await runFx(
-          ["ask", "--auto", "--json", "--no-save", "Return the downgrade sentinel."],
+          ["ask", "--json", "--no-save", "Return the downgrade sentinel."],
           {
             cwd: root.workspace,
             env: fakeGatewayEnv(root, gateway, { FX_ULTRAFAST: "1" }),
@@ -473,7 +473,7 @@ describe("ultrafast fake Gateway", () => {
       const gateway = startFakeGateway([], { models: [ultrafastCatalogModel()] });
       try {
         const result = await runFx(
-          ["ask", "--auto", "--json", "--no-save", "Invalid overrides must not spend."],
+          ["ask", "--json", "--no-save", "Invalid overrides must not spend."],
           {
             cwd: root.workspace,
             env: fakeGatewayEnv(root, gateway, { FX_ULTRAFAST: "paid" }),
@@ -506,7 +506,7 @@ describe("ultrafast fake Gateway", () => {
       try {
         const env = fakeGatewayEnv(root, gateway);
         const defaultResult = await runFx(
-          ["ask", "--auto", "--json", "--no-save", "Project defaults must not enable Ultra."],
+          ["ask", "--json", "--no-save", "Project defaults must not enable Ultra."],
           { cwd: root.workspace, env, timeoutMs: TIMEOUT },
         );
         expect(defaultResult.code, defaultResult.stderr).toBe(0);
@@ -514,7 +514,7 @@ describe("ultrafast fake Gateway", () => {
         expectStandardRequest(gateway.requests[0]!.body);
 
         const fastResult = await runFx(
-          ["ask", "--auto", "--json", "--no-save", "--fast", "Fast remains independent."],
+          ["ask", "--json", "--no-save", "--fast", "Fast remains independent."],
           { cwd: root.workspace, env, timeoutMs: TIMEOUT },
         );
         expect(fastResult.code, fastResult.stderr).toBe(0);
@@ -548,7 +548,7 @@ describe("ultrafast fake Gateway", () => {
       try {
         const env = fakeGatewayEnv(root, gateway, { FX_MODEL: undefined });
         const saved = await runFx(
-          ["ask", "--auto", "--json", "Save the paid-tier preference."],
+          ["ask", "--json", "Save the paid-tier preference."],
           { cwd: root.workspace, env, timeoutMs: TIMEOUT },
         );
         expect(saved.code, saved.stderr).toBe(0);
@@ -563,7 +563,7 @@ describe("ultrafast fake Gateway", () => {
           models: { gateway: ULTRA_MODEL },
         });
         const durableResume = await runFx(
-          ["ask", "--auto", "--json", "--resume", sessionId, "Resume the saved paid preference."],
+          ["ask", "--json", "--resume", sessionId, "Resume the saved paid preference."],
           { cwd: root.workspace, env, timeoutMs: TIMEOUT },
         );
         expect(durableResume.code, durableResume.stderr).toBe(0);
@@ -572,7 +572,7 @@ describe("ultrafast fake Gateway", () => {
         expectUltrafastRequest(gateway.requests[1]!.body);
 
         const disabledResume = await runFx(
-          ["ask", "--auto", "--json", "--resume", sessionId, "--no-ultrafast", "Resume without the paid tier."],
+          ["ask", "--json", "--resume", sessionId, "--no-ultrafast", "Resume without the paid tier."],
           { cwd: root.workspace, env, timeoutMs: TIMEOUT },
         );
         expect(disabledResume.code, disabledResume.stderr).toBe(0);
@@ -613,7 +613,7 @@ describe("ultrafast fake Gateway", () => {
         );
         try {
           const initial = await runFx(
-            ["ask", "--auto", "--json", ...scenario.args, "Use a process-only Ultra override."],
+            ["ask", "--json", ...scenario.args, "Use a process-only Ultra override."],
             {
               cwd: root.workspace,
               env: fakeGatewayEnv(root, gateway, { FX_MODEL: undefined, ...scenario.env }),
@@ -627,7 +627,7 @@ describe("ultrafast fake Gateway", () => {
           expectUltrafastRequest(gateway.requests[0]!.body);
 
           const resumed = await runFx(
-            ["ask", "--auto", "--json", "--resume", sessionId, "Resume without process overrides."],
+            ["ask", "--json", "--resume", sessionId, "Resume without process overrides."],
             {
               cwd: root.workspace,
               env: fakeGatewayEnv(root, gateway, { FX_MODEL: undefined }),
@@ -661,7 +661,7 @@ describe("ultrafast fake Gateway", () => {
       );
       try {
         const result = await runFx(
-          ["ask", "--auto", "--json", "--no-save", "--ultrafast", "Use eligible Sol."],
+          ["ask", "--json", "--no-save", "--ultrafast", "Use eligible Sol."],
           {
             cwd: root.workspace,
             env: fakeGatewayEnv(root, gateway, { FX_MODEL: SOL_MODEL }),
@@ -703,7 +703,7 @@ describe("ultrafast fake Gateway", () => {
         try {
           const env = fakeGatewayEnv(root, gateway, { FX_MODEL: scenario.model });
           const result = await runFx(
-            ["ask", "--auto", "--json", "--no-save", "--ultrafast", "Attempt premium routing."],
+            ["ask", "--json", "--no-save", "--ultrafast", "Attempt premium routing."],
             { cwd: root.workspace, env, timeoutMs: TIMEOUT },
           );
           expectAskJsonError(result);
@@ -730,7 +730,6 @@ describe("ultrafast fake Gateway", () => {
         const result = await runFx(
           [
             "ask",
-            "--auto",
             "--json",
             "--no-save",
             "--ultrafast",
@@ -2242,7 +2241,7 @@ describe("ACP speed options", () => {
         try {
           let sessionId: string;
           if (testCase.create === "ask") {
-            const made = await runFx(["ask", "--auto", "--json", "Make the session."], {
+            const made = await runFx(["ask", "--json", "Make the session."], {
               cwd: root.workspace,
               env: fakeGatewayEnv(root, gateway, { FX_MODEL: undefined, ...testCase.createEnv }),
               timeoutMs: TIMEOUT,
@@ -2336,7 +2335,7 @@ describe("ACP speed options", () => {
         try {
           let sessionId: string;
           if (testCase.create === "ask") {
-            const made = await runFx(["ask", "--auto", "--json", "Make the session."], {
+            const made = await runFx(["ask", "--json", "Make the session."], {
               cwd: root.workspace,
               env: fakeGatewayEnv(root, gateway, { FX_MODEL: undefined, FX_PROVIDER: undefined }),
               timeoutMs: TIMEOUT,
@@ -2416,7 +2415,7 @@ describe.skipIf(TMUX_SKIP)("terminal resume speeds", () => {
         const stderrPath = join(root.root, "stderr.txt");
         let session: TmuxSession | null = null;
         try {
-          const made = await runFx(["ask", "--auto", "--json", "Make the session."], {
+          const made = await runFx(["ask", "--json", "Make the session."], {
             cwd: root.workspace,
             env: fakeGatewayEnv(root, gateway, { FX_MODEL: undefined }),
             timeoutMs: TIMEOUT,

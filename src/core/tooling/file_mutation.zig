@@ -203,12 +203,13 @@ var after_target_stat_hook_for_test: if (builtin.is_test) ?AfterTargetStatHook e
 
 pub fn prepare(
     call_alloc: std.mem.Allocator,
+    workspace_root: []const u8,
     call: types.ToolCall,
     input: file_mutation_contract.FileMutationInput,
     policy_targets: file_mutation_contract.PolicyEvaluatedFileTargets,
     failure_detail: file_mutation_contract.EditFailureDetail,
 ) FileMutationPrepareError!file_mutation_contract.PrepareResult {
-    return prepareInternal(call_alloc, call, input, policy_targets, true, failure_detail);
+    return prepareInternal(call_alloc, call, input, policy_targets, workspace_root, failure_detail);
 }
 
 /// Prepares a mutation whose decoded input and canonical target proof were
@@ -221,7 +222,7 @@ pub fn prepareResolvedTarget(
     policy_targets: file_mutation_contract.PolicyEvaluatedFileTargets,
     failure_detail: file_mutation_contract.EditFailureDetail,
 ) FileMutationPrepareError!file_mutation_contract.PrepareResult {
-    return prepareInternal(call_alloc, call, input, policy_targets, false, failure_detail);
+    return prepareInternal(call_alloc, call, input, policy_targets, null, failure_detail);
 }
 
 fn prepareInternal(
@@ -229,7 +230,7 @@ fn prepareInternal(
     call: types.ToolCall,
     input: file_mutation_contract.FileMutationInput,
     policy_targets: file_mutation_contract.PolicyEvaluatedFileTargets,
-    verify_target_resolution: bool,
+    resolution_root: ?[]const u8,
     failure_detail: file_mutation_contract.EditFailureDetail,
 ) FileMutationPrepareError!file_mutation_contract.PrepareResult {
     if (policyIdentityBindingMismatch(policy_targets)) {
@@ -238,8 +239,8 @@ fn prepareInternal(
     if (!policy_targets.proofValid()) {
         return .{ .semantic_failure = target_mismatch_message };
     }
-    if (verify_target_resolution and !try resolvedTargetMatches(input, policy_targets)) {
-        return .{ .semantic_failure = target_mismatch_message };
+    if (resolution_root) |root| {
+        if (!try resolvedTargetMatches(root, input, policy_targets)) return .{ .semantic_failure = target_mismatch_message };
     }
 
     const preimage_result = try verifyAndReadPreimage(call_alloc, input, policy_targets);
@@ -1365,6 +1366,7 @@ fn checkedCharge(base: usize, count: usize, item_size: usize) ?usize {
 }
 
 fn resolvedTargetMatches(
+    workspace_root: []const u8,
     input: file_mutation_contract.FileMutationInput,
     policy: PolicyEvaluatedFileTargets,
 ) FileMutationPrepareError!bool {
@@ -1373,8 +1375,10 @@ fn resolvedTargetMatches(
     var secondary_path_scratch: [std.Io.Dir.max_path_bytes]u8 = undefined;
     var component_scratch: [file_mutation_contract.max_file_target_components]pathing.BoundedFileTargetComponent =
         undefined;
+    // External traversal anchors can be anywhere along the target path.
+    // Relative arguments still start at the original working directory.
     const resolved = pathing.resolveFileMutationTargetBounded(
-        policy.anchorPath(),
+        workspace_root,
         input.path(),
         switch (input) {
             .write => .create,
@@ -2253,7 +2257,7 @@ fn expectPrepared(
     policy: PolicyEvaluatedFileTargets,
 ) !PreparedFileMutation {
     const input = try decodeTestMutationInput(alloc, call);
-    return switch (try prepare(alloc, call, input, policy, .plain)) {
+    return switch (try prepare(alloc, policy.anchorPath(), call, input, policy, .plain)) {
         .prepared => |prepared| prepared,
         .semantic_failure => error.UnexpectedSemanticFailure,
     };
@@ -2274,7 +2278,7 @@ fn expectSemanticFailureWithDetail(
     failure_detail: file_mutation_contract.EditFailureDetail,
 ) ![]const u8 {
     const input = try decodeTestMutationInput(alloc, call);
-    return switch (try prepare(alloc, call, input, policy, failure_detail)) {
+    return switch (try prepare(alloc, policy.anchorPath(), call, input, policy, failure_detail)) {
         .prepared => error.UnexpectedPreparedMutation,
         .semantic_failure => |message| message,
     };
@@ -2354,7 +2358,7 @@ test "prepare derives a missing write without creating the target" {
         .content = try arena.dupe(u8, "hello\n"),
     } };
     defer input.deinit(arena);
-    const prepared = switch (try prepare(arena, call, input, policy, .plain)) {
+    const prepared = switch (try prepare(arena, root, call, input, policy, .plain)) {
         .prepared => |value| value,
         .semantic_failure => return error.UnexpectedSemanticFailure,
     };
@@ -3296,7 +3300,7 @@ fn prepareForApply(
     return .{
         .input = input,
         .policy = policy,
-        .prepared = switch (try prepare(alloc, call, input, policy, .plain)) {
+        .prepared = switch (try prepare(alloc, workspace_root, call, input, policy, .plain)) {
             .prepared => |prepared| prepared,
             .semantic_failure => return error.UnexpectedSemanticFailure,
         },

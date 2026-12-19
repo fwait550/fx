@@ -54,7 +54,7 @@ pub fn Commands(comptime App: type) type {
         pub fn attachPath(app: *App, path: []const u8) !void {
             const trimmed = std.mem.trim(u8, path, " \t");
             if (trimmed.len == 0) {
-                try app.writeDomainNotice(.{ .topic = "", .tone = .@"error", .body = "usage: /image <path>" }, true);
+                try app.writeDomainNotice(.{ .topic = "", .tone = .@"error", .body = "An image path is required." }, true);
                 return;
             }
 
@@ -163,7 +163,7 @@ pub fn Commands(comptime App: type) type {
             return attachClipboard(app);
         }
 
-        /// `/paste` and an empty paste: image only, never clipboard text.
+        /// An empty paste: image only, never clipboard text.
         /// fx's own read says "reading clipboard" and, with no image, "no
         /// image found on clipboard". Silent where neither fx nor the
         /// terminal can give an image.
@@ -171,8 +171,8 @@ pub fn Commands(comptime App: type) type {
             _ = try startClipboardImage(app, .notice);
         }
 
-        /// Starts fx's own read for the agent on screen. Only `/paste` and an
-        /// empty paste say "reading clipboard"; a refused or failed start is
+        /// Starts fx's own read for the agent on screen. Only an
+        /// empty paste says "reading clipboard"; a refused or failed start is
         /// reported in both modes.
         fn startClipboardRead(app: *App, on_no_image: clipboard_read.NoImage) !ClipboardImageResult {
             if (comptime !@hasField(App, "clipboard_read")) return .no_image;
@@ -228,9 +228,9 @@ pub fn Commands(comptime App: type) type {
                     .topic = "images",
                     .tone = .@"error",
                     .body = if (io_mod.getenv("TMUX") != null)
-                        "tmux can't pass clipboard images to fx; run fx outside tmux, or attach a file with /image <path>"
+                        "tmux can't pass clipboard images to fx; run fx outside tmux, or paste the image file path"
                     else
-                        "this terminal can't send clipboard images; use kitty or Ghostty 1.4+, or attach a file with /image <path>",
+                        "this terminal can't send clipboard images; use kitty or Ghostty 1.4+, or paste the image file path",
                 },
                 .denied => .{ .topic = "images", .tone = .@"error", .body = terminal_clipboard_denied_notice },
                 .busy => .{ .topic = "images", .tone = .@"error", .body = terminal_clipboard_busy_notice },
@@ -576,7 +576,7 @@ test "attachPath reports usage for empty path" {
 
     try Commands(FakeApp).attachPath(&app, " \t ");
 
-    try expectTranscriptContains(&app, "usage: /image <path>");
+    try expectTranscriptContains(&app, "An image path is required.");
     try std.testing.expectEqual(types.NoticeTone.@"error", app.last_tone.?);
     try std.testing.expectEqual(@as(usize, 0), app.agent().pending_images.items.len);
 }
@@ -703,7 +703,7 @@ test "attachPath after a resumed session badges the next collision-free id" {
     try expectBadgeProjection(alloc, &app, "[Image 3] ");
 }
 
-test "the /image and /images notices draw a file name terminal-safe" {
+test "the image attachment notices draw a file name terminal-safe" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -1358,7 +1358,7 @@ test "clipboard image asks the terminal over SSH before paste events are proven"
     try std.testing.expectEqual(@as(usize, 1), app.terminal_clipboard_requests);
 }
 
-test "over SSH Ctrl+V and /paste ask the terminal and never start fx's own read" {
+test "over SSH Ctrl+V and image-only clipboard reads ask the terminal and never start fx's own read" {
     const alloc = std.testing.allocator;
     var app = FakeApp{
         .alloc = alloc,
@@ -1406,7 +1406,7 @@ test "terminal clipboard failures leave the draft alone and say what to do" {
     const alloc = std.testing.allocator;
     const cases = [_]struct { outcome: clipboard_protocol.Outcome, needle: []const u8, tone: types.NoticeTone }{
         .{ .outcome = .no_image, .needle = no_clipboard_image_notice, .tone = .neutral },
-        .{ .outcome = .unsupported, .needle = "attach a file with /image <path>", .tone = .@"error" },
+        .{ .outcome = .unsupported, .needle = "paste the image file path", .tone = .@"error" },
         .{ .outcome = .denied, .needle = "clipboard access denied", .tone = .@"error" },
         .{ .outcome = .busy, .needle = "terminal clipboard is busy", .tone = .@"error" },
         .{ .outcome = .timed_out, .needle = "didn't send the clipboard image", .tone = .@"error" },
@@ -1620,7 +1620,7 @@ test "attachClipboard never reads clipboard text" {
     defer app.deinit();
 
     try Commands(FakeApp).attachClipboard(&app);
-    // The read finds no image: `/paste` says so and still reads no text.
+    // The read finds no image: the empty paste says so and still reads no text.
     var finished = try takeClipboardRead(&app);
     defer finished.outcome.deinit(alloc);
     try std.testing.expect(finished.on_no_image == .notice);

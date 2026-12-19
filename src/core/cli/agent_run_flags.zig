@@ -12,11 +12,6 @@ const types = @import("../shared/types.zig");
 const Allocator = std.mem.Allocator;
 
 pub const Flag = enum {
-    permission_mode,
-    ask,
-    auto,
-    full_access,
-    yolo,
     provider,
     model,
     effort,
@@ -40,7 +35,6 @@ pub fn fromId(id: anytype) ?Flag {
 /// refusal names only the value.
 pub fn valueRule(flag: Flag) ?[]const u8 {
     return switch (flag) {
-        .permission_mode => "--permission-mode accepts " ++ types.PermissionMode.names,
         .provider => "--provider accepts " ++ provider_catalog.provider_name_list ++ ", or a configured provider name",
         .provider_order => "--provider-order accepts " ++ provider_order.text_rule,
         else => null,
@@ -48,7 +42,6 @@ pub fn valueRule(flag: Flag) ?[]const u8 {
 }
 
 pub const Overrides = struct {
-    permission: ?types.PermissionMode = null,
     provider: ?model_provider.ProviderId = null,
     /// Owned.
     model: ?[]u8 = null,
@@ -70,10 +63,6 @@ pub const Overrides = struct {
     /// `InvalidAgentRunValue` for a value the flag can't take.
     pub fn apply(self: *Overrides, alloc: Allocator, flag: Flag, value: []const u8) !void {
         switch (flag) {
-            .permission_mode => self.permission = types.PermissionMode.parse(value) orelse return error.InvalidAgentRunValue,
-            .ask => self.permission = .ask,
-            .auto => self.permission = .auto,
-            .full_access, .yolo => self.permission = .yolo,
             .provider => self.provider = model_provider.parse(value) orelse return error.InvalidAgentRunValue,
             .model => {
                 const model = std.mem.trim(u8, value, " \t\r\n");
@@ -114,9 +103,6 @@ test "agent-run flags keep the last value and keep Fast and Ultra apart" {
     var overrides: Overrides = .{};
     defer overrides.deinit(alloc);
 
-    try overrides.apply(alloc, .auto, "");
-    try overrides.apply(alloc, .permission_mode, "full-access");
-    try std.testing.expectEqual(types.PermissionMode.yolo, overrides.permission.?);
     try overrides.apply(alloc, .model, " first ");
     try overrides.apply(alloc, .model, "second");
     try std.testing.expectEqualStrings("second", overrides.model.?);
@@ -131,7 +117,6 @@ test "agent-run flags keep the last value and keep Fast and Ultra apart" {
     try std.testing.expectEqualStrings("codex", overrides.provider.?.label());
 
     for ([_]struct { flag: Flag, value: []const u8 }{
-        .{ .flag = .permission_mode, .value = "sometimes" },
         .{ .flag = .model, .value = "  " },
         // Effort names come from the model's catalog, so only a malformed one fails.
         .{ .flag = .effort, .value = "high effort" },
@@ -152,7 +137,7 @@ test "a flag's value rule starts with the flag it is for" {
         try std.testing.expect(std.mem.startsWith(u8, rule[2..], name[0..tag.len]));
         try std.testing.expect(std.mem.startsWith(u8, rule[2 + tag.len ..], " accepts "));
     }
-    try std.testing.expectEqual(@as(usize, 3), rules);
+    try std.testing.expectEqual(@as(usize, 2), rules);
 }
 
 test "command flag ids map onto the shared flags by name" {

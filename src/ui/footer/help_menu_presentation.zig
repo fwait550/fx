@@ -290,7 +290,7 @@ fn cloneClippedRow(alloc: Allocator, text: []const u8, width: u16) !std.ArrayLis
 const help_menu_test_specs = [_]command_specs.SlashSpec{
     .{ .kind = .help, .command = "/help", .help_entry = "/help", .completion_description = "show available slash commands", .presentation_category = .general },
     .{ .kind = .status, .command = "/status", .help_entry = "/status", .completion_description = "show runtime configuration", .presentation_category = .general },
-    .{ .kind = .paste, .command = "/paste", .help_entry = "/paste", .completion_description = "attach an image from the clipboard when supported", .presentation_category = .media },
+    .{ .kind = .reload, .command = "/reload", .help_entry = "/reload [shell]", .completion_description = "reload shell startup files", .presentation_category = .session },
 };
 const help_menu_test_registry = command_specs.SlashRegistry.fromSpecs(help_menu_test_specs[0..]);
 
@@ -337,7 +337,7 @@ test "help menu places descriptions after the widest matching command" {
 test "help menu keeps a four column gutter after command names" {
     const alloc = std.testing.allocator;
     const long_specs = [_]command_specs.SlashSpec{
-        .{ .kind = .permissions, .command = "/permissions", .help_entry = "/permissions [ask|auto|remember|revoke|full-access|reset]", .completion_description = "choose permission behavior", .presentation_category = .security },
+        .{ .kind = .statusline, .command = "/statusline", .help_entry = "/statusline [context|session|folder]", .completion_description = "toggle status line segments", .presentation_category = .appearance },
     };
     const projection: render_input.HelpMenuProjection = .{
         .active = true,
@@ -347,11 +347,11 @@ test "help menu keeps a four column gutter after command names" {
     var item = try composeHelpMenuRow(alloc, projection, 2, 160, rows);
     defer item.deinit(alloc);
 
-    const description_start = std.mem.find(u8, item.items, "choose permission behavior").?;
+    const description_start = std.mem.find(u8, item.items, "toggle status line segments").?;
     const description_col = display_width.visibleWidthIgnoringAnsi(item.items[0..description_start]);
-    try std.testing.expectEqual(@as(usize, 18), description_col);
+    try std.testing.expectEqual(@as(usize, 17), description_col);
     try std.testing.expect(std.mem.find(u8, item.items[0..description_start], "…") == null);
-    try std.testing.expect(std.mem.find(u8, item.items, "[ask") == null);
+    try std.testing.expect(std.mem.find(u8, item.items, "[context") == null);
 }
 
 test "help menu search keeps headings non-selectable and reports empty results" {
@@ -359,14 +359,14 @@ test "help menu search keeps headings non-selectable and reports empty results" 
     const projection: render_input.HelpMenuProjection = .{
         .active = true,
         .registry = help_menu_test_registry,
-        .query = "clipboard",
+        .query = "startup files",
     };
     const rows = menuRowCount(projection, 80, 12);
     try std.testing.expectEqual(@as(u16, 3), rows);
 
     var item = try composeHelpMenuRow(alloc, projection, 2, 80, rows);
     defer item.deinit(alloc);
-    try std.testing.expect(std.mem.find(u8, item.items, "/paste") != null);
+    try std.testing.expect(std.mem.find(u8, item.items, "/reload") != null);
 
     const empty_projection: render_input.HelpMenuProjection = .{
         .active = true,
@@ -414,7 +414,7 @@ test "help menu renders category tabs and flat commands through the VT" {
 
 test "help menu packs more filters while preserving a far active filter in the VT" {
     const alloc = std.testing.allocator;
-    const width: u16 = 100;
+    const width: u16 = 72;
     const specs = comptime blk: {
         var list: [37]command_specs.SlashSpec = undefined;
         for (&list) |*spec| {
@@ -426,7 +426,7 @@ test "help menu packs more filters while preserving a far active filter in the V
                 .presentation_category = .general,
             };
         }
-        list[list.len - 1].presentation_category = .product;
+        list[list.len - 1].presentation_category = .extensions;
         break :blk list;
     };
     const registry = command_specs.SlashRegistry.fromSpecs(&specs);
@@ -448,22 +448,22 @@ test "help menu packs more filters while preserving a far active filter in the V
     try std.testing.expect(std.mem.find(u8, text.items, "Session") != null);
     try std.testing.expect(std.mem.find(u8, text.items, "…") != null);
 
-    const product_projection: render_input.HelpMenuProjection = .{
+    const extensions_projection: render_input.HelpMenuProjection = .{
         .active = true,
-        .category = .product,
+        .category = .extensions,
         .registry = registry,
     };
-    var product_row = try composeHelpMenuRow(alloc, product_projection, 0, width, 8);
-    defer product_row.deinit(alloc);
-    var product_grid = try vt_emulator.Grid.init(alloc, width, 1);
-    defer product_grid.deinit();
-    try product_grid.feed(product_row.items);
+    var extensions_row = try composeHelpMenuRow(alloc, extensions_projection, 0, width, 8);
+    defer extensions_row.deinit(alloc);
+    var extensions_grid = try vt_emulator.Grid.init(alloc, width, 1);
+    defer extensions_grid.deinit();
+    try extensions_grid.feed(extensions_row.items);
     text.clearRetainingCapacity();
-    try product_grid.rowTextTrimmed(1, &text);
+    try extensions_grid.rowTextTrimmed(1, &text);
     try std.testing.expect(std.mem.find(u8, text.items, "All") != null);
     try std.testing.expect(std.mem.find(u8, text.items, "General") != null);
     try std.testing.expect(std.mem.find(u8, text.items, "…") != null);
-    try std.testing.expect(std.mem.find(u8, text.items, "[Product]") != null);
+    try std.testing.expect(std.mem.find(u8, text.items, "[Extensions]") != null);
 }
 
 test "a help menu with no columns needs no rows" {

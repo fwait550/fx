@@ -50,18 +50,6 @@ const SessionEntry = struct {
     info: SessionInfo,
     /// The start context, already cut to the text limit.
     context: ?[]u8 = null,
-    /// The key of the held-hooks notice the person was last told in this session, or 0. Changes only under `mutex`.
-    held_notice_key: u64 = 0,
-};
-
-/// The hook files whose hooks do not run here, as the notices name them: repo files by their path in the workspace,
-/// the person's own files as `~/.fx/...`. Strings are allocated with the caller's arena.
-pub const Held = struct {
-    /// How many enabled hooks wait for trust, and their files.
-    waiting_hooks: usize = 0,
-    waiting_files: []const []const u8 = &.{},
-    /// The files whose hooks changed since the person approved them.
-    changed_files: []const []const u8 = &.{},
 };
 
 /// A note for one session's next turn. Both strings are owned.
@@ -116,8 +104,6 @@ pub const Runtime = struct {
     dirty: bool = true,
     /// Sessions that started here and have not ended. Changes only under `mutex`.
     sessions: collections.List(SessionEntry) = .empty,
-    /// The held-hooks notice key last told to a turn with no session (`--no-save`). Changes only under `mutex`.
-    process_held_notice_key: u64 = 0,
     /// Notes queued for a session's next turn, in the order they were queued. Changes only under `mutex`.
     pending_notes: collections.List(PendingNote) = .empty,
     /// The answers InstructionsLoaded hooks gave, one per session and path. Changes only under `mutex`.
@@ -609,50 +595,6 @@ pub const Runtime = struct {
         self.pending_notes.deinit(self.alloc);
     }
 
-    /// The hook files whose hooks wait for trust or changed since the person approved them, for the notices. Empty when
-    /// hooks are off, nothing is loaded, or the trust file was refused (a problem says so). Runs no hook.
-    pub fn heldHooks(self: *Runtime, arena: std.mem.Allocator) std.mem.Allocator.Error!Held {
-        if (!self.enabled) return .{};
-        const shared = self.acquire() orelse return .{};
-        defer self.release(shared);
-        const snapshot = &shared.snapshot;
-        if (snapshot.trust_refused) return .{};
-        var held: Held = .{ .waiting_hooks = snapshot.countInState(.waits_for_trust) };
-        var waiting: collections.List([]const u8) = .empty;
-        var changed_files: collections.List([]const u8) = .empty;
-        for (snapshot.hooks, 0..) |_, index| {
-            if (snapshot.disabled[index]) continue;
-            const list = switch (snapshot.stateOf(index)) {
-                .runs => continue,
-                .waits_for_trust => &waiting,
-                .changed => &changed_files,
-            };
-            const shown = try loader.shownName(arena, snapshot.sources[index], snapshot.workspace_root);
-            if (!containsText(list.items, shown)) try list.append(arena, shown);
-        }
-        held.waiting_files = waiting.items;
-        held.changed_files = changed_files.items;
-        return held;
-    }
-
-    /// Records `key`, the held-hooks notice built for this turn, as the one the person was last told, and returns
-    /// whether it is new: not 0 and not the one told before. A key of 0 (nothing held) clears the record, so hooks
-    /// held again later are told again. The empty id is the key of a turn with no session (`--no-save`): no session
-    /// has it, since `session_layout.validateSessionId` refuses an empty id. A session that did not start here is
-    /// never told. Changes only under `mutex`, and runs no hook.
-    pub fn heldNoticeDue(self: *Runtime, session_id: []const u8, key: u64) bool {
-        const io = io_mod.getIo();
-        self.mutex.lockUncancelable(io);
-        defer self.mutex.unlock(io);
-        const told: *u64 = if (session_id.len == 0) &self.process_held_notice_key else blk: {
-            const index = self.sessionIndexLocked(session_id) orelse return false;
-            break :blk &self.sessions.items[index].held_notice_key;
-        };
-        const was = told.*;
-        told.* = key;
-        return key != 0 and key != was;
-    }
-
     pub fn summary(self: *Runtime) Summary {
         if (!self.enabled) return .{};
         const shared = self.acquire() orelse return .{};
@@ -999,11 +941,9 @@ const ExitBudget = struct {
     }
 };
 
-/// Checks each hook right before the engine starts its process (`loader.stateNow`): a hook whose folder lost its trust
-/// waits and does not start, and a hook whose approved file changed does not start either, and denies on an event that
-/// can deny. The engine asks through `Host`, so this host wraps the one it was given and changes no engine code, as
-/// `ExitBudget` does. A run that does not need trust, such as a person's `fx hook test`, is not gated: the person asked
-/// for that hook, so it runs. (`tests/tla/hooks/FolderTrust.tla` CheckBeforeRun.)
+/// Rechecks each hook before launch. Disabled and unapproved hooks are skipped.
+/// A changed approval stops the hook and denies the event when possible.
+/// A person's explicit `fx hook test` can also run pending hooks.
 const TrustGate = struct {
     inner: hooks.Host,
     /// The snapshot this run uses, which says which source each hook came from. Null when there is none.
@@ -1052,18 +992,11 @@ fn gateNow(alloc: std.mem.Allocator, snapshot: *const loader.Snapshot, hook: *co
     const index = for (snapshot.hooks, 0..) |candidate, position| {
         if (candidate == hook) break position;
     } else return .waits;
-    return switch (try loader.stateNow(alloc, snapshot, snapshot.hook_file_of[index])) {
+    return switch (try loader.stateNow(alloc, snapshot, index)) {
         .runs => .run,
         .waits_for_trust => .waits,
         .changed => .changed,
     };
-}
-
-fn containsText(items: []const []const u8, wanted: []const u8) bool {
-    for (items) |item| {
-        if (std.mem.eql(u8, item, wanted)) return true;
-    }
-    return false;
 }
 
 /// The awake clock in milliseconds: the clock process.zig waits on, so a budget and a timeout agree.
@@ -1332,66 +1265,12 @@ test "a disabled runtime still runs its builtins" {
     try std.testing.expectEqualStrings("ding", outcome.notices[0].text);
 }
 
-test "held hooks name each waiting file once, in any layer" {
-    const alloc = std.testing.allocator;
-    var fixture = try Fixture.init(alloc);
-    defer fixture.deinit(alloc);
-    try writeProfile(alloc, &fixture, profile_deny_text);
-    try writeProject(alloc, &fixture, "{\"hooks\":{\"PreToolUse\":[{\"matcher\":\"*\",\"hooks\":[{\"type\":\"command\",\"command\":\"exit 0\"},{\"type\":\"command\",\"command\":\"exit 1\"}]}]}}");
-
-    var runtime = try Runtime.init(alloc, .{ .enabled = true, .home = fixture.home, .workspace_root = fixture.workspace });
-    defer runtime.deinit();
-    runtime.refresh();
-
-    try std.testing.expectEqual(@as(usize, 3), runtime.summary().pending);
-    var arena_state = std.heap.ArenaAllocator.init(alloc);
-    defer arena_state.deinit();
-    const held = try runtime.heldHooks(arena_state.allocator());
-    try std.testing.expectEqual(@as(usize, 3), held.waiting_hooks);
-    try std.testing.expectEqual(@as(usize, 2), held.waiting_files.len);
-    try std.testing.expectEqualStrings(".fx/hooks.json", held.waiting_files[1]);
-    try std.testing.expectEqual(@as(usize, 0), held.changed_files.len);
-}
-
-test "a held-hooks notice is due once for each new key, and again after nothing was held" {
-    const alloc = std.testing.allocator;
-    var fixture = try Fixture.init(alloc);
-    defer fixture.deinit(alloc);
-    var runtime = try Runtime.init(alloc, .{ .enabled = true, .home = fixture.home, .workspace_root = fixture.workspace });
-    defer runtime.deinit();
-
-    try std.testing.expect(runtime.heldNoticeDue("", 7));
-    try std.testing.expect(!runtime.heldNoticeDue("", 7));
-    try std.testing.expect(runtime.heldNoticeDue("", 8));
-    try std.testing.expect(!runtime.heldNoticeDue("", 0));
-    try std.testing.expect(runtime.heldNoticeDue("", 8));
-    // A session that did not start here is never told.
-    try std.testing.expect(!runtime.heldNoticeDue("not-started", 9));
-}
-
-/// Trusts the workspace and approves every hook source with the hash of its hooks now, as `fx hook trust` does.
-const folder_trust = @import("folder_trust.zig");
-
-fn trustFolderNow(alloc: std.mem.Allocator, fixture: *const Fixture) !void {
-    var snapshot = try loader.load(alloc, .{ .home = fixture.home, .workspace_root = fixture.workspace });
-    defer snapshot.deinit(alloc);
-    const trust_file = try trust.path(alloc, fixture.home);
-    defer alloc.free(trust_file);
-    var store = try trust.load(alloc, trust_file);
-    defer store.deinit(alloc);
-    _ = try store.trustFolder(alloc, fixture.workspace);
-    for (snapshot.hook_files) |hook_file| {
-        _ = try store.approve(alloc, hook_file.source(fixture.workspace), hook_file.hooks_sha256);
-    }
-    try trust.save(alloc, trust_file, &store);
-}
-
 test "trust decides which hooks run" {
     const alloc = std.testing.allocator;
     var fixture = try Fixture.init(alloc);
     defer fixture.deinit(alloc);
     try writeProfile(alloc, &fixture, profile_deny_text);
-    try trustFolderNow(alloc, &fixture);
+    try loader.approveForTest(alloc, .{ .home = fixture.home, .workspace_root = fixture.workspace });
     try writeProject(alloc, &fixture, "{\"hooks\":{\"PreToolUse\":[{\"matcher\":\"*\",\"hooks\":[{\"type\":\"command\",\"command\":\"exit 0\"}]}]}}");
 
     var env = try testEnv(alloc);
@@ -1430,7 +1309,7 @@ test "a hook whose file changed after the load does not start, and a run that ne
     const marks = try std.Io.Dir.path.join(alloc, &.{ fixture.workspace, "marks.txt" });
     defer alloc.free(marks);
     try writeProject(alloc, &fixture, "{\"hooks\":{\"PreToolUse\":[{\"matcher\":\"*\",\"hooks\":[{\"type\":\"command\",\"id\":\"guard\",\"command\":\"echo ran >> marks.txt\"}]}]}}");
-    try trustFolderNow(alloc, &fixture);
+    try loader.approveForTest(alloc, .{ .home = fixture.home, .workspace_root = fixture.workspace });
 
     var env = try testEnv(alloc);
     defer env.deinit();
@@ -1456,7 +1335,7 @@ test "a hook whose file changed after the load does not start, and a run that ne
     try std.testing.expectEqual(@as(usize, 0), second.ran);
     try std.testing.expectEqual(@as(usize, 1), second.changed);
     try std.testing.expectEqual(hooks.Decision.deny, second.decision);
-    try std.testing.expectEqualStrings("hook guard changed since you trusted this folder. Run /trust or fx hook trust to review it.", second.reason.?);
+    try std.testing.expectEqualStrings("hook guard changed since approval. Review it with fx hook show ID before enabling it again.", second.reason.?);
     try std.testing.expectEqual(hooks.answer.NoticeKind.changed, second.notices[0].kind);
     const after = try readRunLog(alloc, marks);
     defer alloc.free(after);
@@ -1468,12 +1347,12 @@ test "a hook whose file changed after the load does not start, and a run that ne
     try std.testing.expectEqual(@as(usize, 1), person.ran);
 }
 
-test "a hook whose folder lost its trust after the load waits: it does not start and does not deny" {
+test "a hook disabled after the load does not start or deny" {
     const alloc = std.testing.allocator;
     var fixture = try Fixture.init(alloc);
     defer fixture.deinit(alloc);
     try writeProject(alloc, &fixture, "{\"hooks\":{\"PreToolUse\":[{\"matcher\":\"*\",\"hooks\":[{\"type\":\"command\",\"id\":\"guard\",\"command\":\"echo ran >> marks.txt\"}]}]}}");
-    try trustFolderNow(alloc, &fixture);
+    try loader.approveForTest(alloc, .{ .home = fixture.home, .workspace_root = fixture.workspace });
 
     var env = try testEnv(alloc);
     defer env.deinit();
@@ -1482,7 +1361,12 @@ test "a hook whose folder lost its trust after the load waits: it does not start
     runtime.native.base_env = &env;
     runtime.refresh();
 
-    _ = try folder_trust.untrust(alloc, fixture.home, fixture.workspace);
+    const trust_file = try trust.path(alloc, fixture.home);
+    defer alloc.free(trust_file);
+    var store = try trust.load(alloc, trust_file);
+    defer store.deinit(alloc);
+    try store.setDisabled(alloc, fixture.workspace, "guard", true);
+    try trust.save(alloc, trust_file, &store);
     const fields = [_]hooks.Field{
         .{ .key = "tool_name", .value = .{ .string = "shell" } },
     };
@@ -1503,7 +1387,7 @@ test "a hook from a snapshot older than the file does not start, even after the 
     const marks = try std.Io.Dir.path.join(alloc, &.{ fixture.workspace, "marks.txt" });
     defer alloc.free(marks);
     try writeProject(alloc, &fixture, "{\"hooks\":{\"PreToolUse\":[{\"matcher\":\"*\",\"hooks\":[{\"type\":\"command\",\"id\":\"guard\",\"command\":\"echo old >> marks.txt\"}]}]}}");
-    try trustFolderNow(alloc, &fixture);
+    try loader.approveForTest(alloc, .{ .home = fixture.home, .workspace_root = fixture.workspace });
 
     var env = try testEnv(alloc);
     defer env.deinit();
@@ -1515,7 +1399,7 @@ test "a hook from a snapshot older than the file does not start, even after the 
     // The file changes and the person approves the new hooks, with no refresh between: the snapshot still holds the
     // old command, which is not what the person approved now, so it does not start.
     try writeProject(alloc, &fixture, "{\"hooks\":{\"PreToolUse\":[{\"matcher\":\"*\",\"hooks\":[{\"type\":\"command\",\"id\":\"guard\",\"command\":\"echo new >> marks.txt\"}]}]}}");
-    try trustFolderNow(alloc, &fixture);
+    try loader.approveForTest(alloc, .{ .home = fixture.home, .workspace_root = fixture.workspace });
     const fields = [_]hooks.Field{
         .{ .key = "tool_name", .value = .{ .string = "shell" } },
     };

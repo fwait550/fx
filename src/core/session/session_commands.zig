@@ -40,7 +40,6 @@ const status_note = @import("../output/status_note.zig");
 
 const freeStringList = collections.freeStringList;
 const containsIgnoreCase = text_utils.containsIgnoreCase;
-const permissions_usage = "usage: /permissions [ask|auto|full-access|reset]\n       /permissions remember <allow|deny> <tool-name> <arguments-json>\n       /permissions revoke <rule-id>";
 
 /// The Gateway endpoint's address for `/status` while the setting is on.
 fn gatewayEndpointBase(provider: model_provider.ProviderId) ?[]const u8 {
@@ -181,14 +180,11 @@ fn postCommitResolutionError(
             .retired_skill_match_fuzzy => return error.InvalidSettingsFormat,
             .invalid_context_limits => return error.InvalidSettingsFormat,
             .invalid_tool_placement => return error.InvalidSettingsFormat,
-            .invalid_additional_directories => return error.InvalidSettingsFormat,
             .invalid_skill_symlink_authorities,
             .invalid_env_allow,
             .invalid_ultrafast_mode_override,
             .invalid_provider_order_override,
             .invalid_provider_strict_override,
-            .invalid_review_model_override,
-            .invalid_permission_mode_override,
             .invalid_max_agent_steps_override,
             .invalid_auto_compact_percent_override,
             => return error.InvalidSettingsFormat,
@@ -196,7 +192,6 @@ fn postCommitResolutionError(
             .invalid_intercom,
             .older_tool_placement_words,
             .ignored_project_user_only_setting,
-            .legacy_workspace_preferences,
             .manual_backup_available,
             .private_state_permissions_tightened,
             .reserved_provider_id,
@@ -229,13 +224,13 @@ fn appendShadowedUserSources(
         const source: ?config_runtime.ConfigSource = switch (item.item) {
             .context => sources.statusline_context,
             .session => sources.statusline_session,
-            .workspace => null,
+            .folder => null,
         };
         if (source) |resolved| {
             const field = switch (item.item) {
                 .context => "status_line.context",
                 .session => "status_line.session",
-                .workspace => unreachable,
+                .folder => unreachable,
             };
             try appendShadowedUserSource(writer, field, true, resolved, &wrote_header);
         }
@@ -396,67 +391,6 @@ pub fn Commands(comptime App: type) type {
             } };
         }
 
-        /// The rows the `/permissions` panel opens with: the mode, the
-        /// configured rules, the session grants that still apply, and the
-        /// open saved session's remembered rules.
-        pub fn openPermissionsSnapshot(app: *App, agent: *AppAgent) !info_panel.Snapshot {
-            var arena = std.heap.ArenaAllocator.init(app.alloc);
-            errdefer arena.deinit();
-            const alloc = arena.allocator();
-            var mcp_permission_names: []const []const u8 = &.{};
-            var mcp_permission_only_names: []const []const u8 = &.{};
-            var mcp_servers: []const []const u8 = &.{};
-            if (comptime @hasField(App, "mcp") and @hasDecl(@TypeOf(app.mcp), "permissionNames")) {
-                mcp_permission_names = try app.mcp.permissionNames(alloc);
-                mcp_servers = try app.mcp.serverNames(alloc);
-                const exact_allows = try @import("../mcp/tool_names.zig").exactAllowNames(alloc, app.permission_engine.rules);
-                mcp_permission_only_names = try app.mcp.permissionOnlyNames(alloc, exact_allows);
-            }
-            const snapshot: output_contracts.PermissionsSnapshot = .{
-                .workspace_root = app.workspace_root,
-                .mode = app_permission_runtime.Runtime(App).viewOf(app, agent).mode,
-                .grants = try app_permission_runtime.Runtime(App).liveGrants(app, agent, alloc),
-                .rules = app.permission_engine.rules,
-                .saved_rules = try savedPermissionRules(app, agent, alloc),
-                .mcp_permission_names = mcp_permission_names,
-                .mcp_permission_only_names = mcp_permission_only_names,
-                .tools = if (comptime @hasDecl(App, "baseToolSet")) app.baseToolSet().registry else null,
-                .mcp_servers = mcp_servers,
-            };
-            const rows = try snapshot.panelRows(alloc);
-            return .{ .arena = arena, .rows = rows, .facts = permissionsFacts(app, agent), .inputs = .permissions };
-        }
-
-        /// New rows for the open `/permissions` panel when an approval
-        /// changed what `shown` was built from; null while nothing did.
-        pub fn refreshedPermissionsSnapshot(app: *App, agent: *AppAgent, shown: *const info_panel.Snapshot) !?info_panel.Snapshot {
-            if (std.meta.eql(permissionsFacts(app, agent), shown.facts)) return null;
-            return try openPermissionsSnapshot(app, agent);
-        }
-
-        fn permissionsFacts(app: *App, agent: *AppAgent) info_panel.Facts {
-            return .{ .permissions = .{
-                .mode = app_permission_runtime.Runtime(App).viewOf(app, agent).mode,
-                .session_grants = app_permission_runtime.Runtime(App).liveGrantCount(app, agent),
-                .configured_rules = app.permission_engine.rules.rules.len,
-            } };
-        }
-
-        /// The open saved session's remembered rules, copied into `alloc`;
-        /// null in a host whose sessions keep none.
-        fn savedPermissionRules(app: *App, agent: *AppAgent, alloc: std.mem.Allocator) !?[]const output_contracts.PermissionsSnapshot.SavedRule {
-            if (comptime !@hasDecl(@TypeOf(agent.session), "snapshotPermissionState")) return null;
-            var state = try agent.session.snapshotPermissionState(app.alloc);
-            defer state.deinit(app.alloc);
-            const saved = try alloc.alloc(output_contracts.PermissionsSnapshot.SavedRule, state.rules.items.len);
-            for (state.rules.items, saved) |rule, *entry| entry.* = .{
-                .id = rule.id.value,
-                .decision = @tagName(rule.decision),
-                .identity = try alloc.dupe(u8, rule.display_identity),
-            };
-            return saved;
-        }
-
         /// The open session as `/status` shows it, so its id can be copied
         /// before quitting. Saved means a resume opens it
         /// (`tests/tla/session/ShellSession.tla` StatusSavedIsOnDisk).
@@ -521,74 +455,6 @@ pub fn Commands(comptime App: type) type {
             const resolved = (try resolveModelQueryFromCache(app, query)) orelse try app.alloc.dupe(u8, query);
             defer app.alloc.free(resolved);
             try setResolvedModel(app, agent, resolved, true, wait_gen);
-        }
-
-        /// `/permissions` with a mode or `reset`. Bare `/permissions` opens its
-        /// panel instead (`openPermissionsSnapshot`), and anything else gets
-        /// the usage.
-        pub fn handlePermissions(app: *App, agent: *AppAgent, rest: []const u8) !void {
-            if (config_runtime.parsePermissionMode(rest)) |mode| {
-                // A refused mode is not set or saved, so no "mode set" notice follows. A pending one prints its notice
-                // when a hook's answer applies it (app_permission_runtime.finishGatedChange).
-                if (try app_permission_runtime.Runtime(App).trySelectMode(app, agent, mode, .typed) == .applied) {
-                    try app_permission_runtime.Runtime(App).writeModeNotice(app, mode);
-                }
-                return;
-            }
-
-            if (std.ascii.eqlIgnoreCase(rest, "reset")) {
-                if (try app_permission_runtime.Runtime(App).tryReset(app, agent, .typed) == .applied) {
-                    try app_permission_runtime.Runtime(App).writeResetNotice(app);
-                }
-                return;
-            }
-
-            try app.writeDomainNotice(.{ .topic = "", .tone = .@"error", .body = permissions_usage }, true);
-        }
-
-        pub fn handleAllowlist(app: *App, agent: *AppAgent, rest: []const u8) !void {
-            const trimmed = std.mem.trim(u8, rest, " \t");
-            if (trimmed.len == 0) {
-                try writeAllowlistStatus(app, .effective);
-                return;
-            }
-
-            const first = splitFirstWord(trimmed).?;
-            if (std.ascii.eqlIgnoreCase(first.word, "view")) {
-                const view = parseAllowlistView(first.rest) orelse {
-                    try writeAllowlistUsage(app);
-                    return;
-                };
-                try writeAllowlistStatus(app, view);
-                return;
-            }
-
-            var permission_scope: config_runtime.PermissionScope = .local;
-            var action = first;
-            if (allowlistScope(first.word)) |scope| {
-                permission_scope = scope;
-                action = splitFirstWord(first.rest) orelse {
-                    try writeAllowlistUsage(app);
-                    return;
-                };
-            }
-
-            if (std.ascii.eqlIgnoreCase(action.word, "add")) {
-                try handleAllowlistAdd(app, agent, permission_scope, action.rest);
-                return;
-            }
-
-            if (std.ascii.eqlIgnoreCase(action.word, "remove")) {
-                try handleAllowlistRemove(app, agent, permission_scope, action.rest);
-                return;
-            }
-
-            if (std.ascii.eqlIgnoreCase(action.word, "reset")) {
-                try handleAllowlistReset(app, permission_scope, action.rest);
-                return;
-            }
-
-            try writeAllowlistUsage(app);
         }
 
         pub fn handleHistory(app: *App, rest: []const u8) !void {
@@ -667,197 +533,6 @@ pub fn Commands(comptime App: type) type {
                 }
                 return;
             }
-        }
-
-        fn writeAllowlistUsage(app: *App) !void {
-            try app.writeDomainNotice(.{
-                .topic = "",
-                .tone = .@"error",
-                .body = "usage: /allowlist [view [effective|workspace|global]|[workspace|global] add|remove|reset ...]",
-            }, true);
-        }
-
-        fn handleAllowlistAdd(
-            app: *App,
-            agent: *AppAgent,
-            permission_scope: config_runtime.PermissionScope,
-            raw: []const u8,
-        ) !void {
-            const target = (try parseAllowlistTargetAlloc(app.alloc, app.toolRegistry(agent), raw)) orelse {
-                try app.writeDomainNotice(.{
-                    .topic = "",
-                    .tone = .@"error",
-                    .body = "usage: /allowlist add [command|tool|url|web-fetch-domain] <pattern>",
-                }, true);
-                return;
-            };
-            defer target.deinit(app.alloc);
-
-            var outcome = config_runtime.addPermissionRule(
-                app.alloc,
-                permission_scope,
-                permissionWorkspaceRoot(app, permission_scope),
-                target.category,
-                target.pattern,
-                .allow,
-            ) catch |err| {
-                const notice_rule_write_fail = try fmt_rt.allocPrint(
-                    app.alloc,
-                    "failed to add rule to settings (scope={s}, error={s})",
-                    .{ allowlistScopeWord(permission_scope), @errorName(err) },
-                );
-                defer app.alloc.free(notice_rule_write_fail);
-                try app.writeDomainNotice(.{ .topic = "allowlist", .tone = .@"error", .body = notice_rule_write_fail }, true);
-                debug_trace.logf(
-                    "config",
-                    "allowlist add failed scope={s} err={s}",
-                    .{ allowlistScopeWord(permission_scope), @errorName(err) },
-                );
-                return;
-            };
-            defer outcome.deinit(app.alloc);
-
-            try finishAllowlistMutation(app, permission_scope, "added", target);
-        }
-
-        fn handleAllowlistRemove(
-            app: *App,
-            agent: *AppAgent,
-            permission_scope: config_runtime.PermissionScope,
-            raw: []const u8,
-        ) !void {
-            const target = (try parseAllowlistTargetAlloc(app.alloc, app.toolRegistry(agent), raw)) orelse {
-                try app.writeDomainNotice(.{
-                    .topic = "",
-                    .tone = .@"error",
-                    .body = "usage: /allowlist remove [command|tool|url|web-fetch-domain] <pattern>",
-                }, true);
-                return;
-            };
-            defer target.deinit(app.alloc);
-
-            var outcome = config_runtime.removePermissionRule(
-                app.alloc,
-                permission_scope,
-                permissionWorkspaceRoot(app, permission_scope),
-                target.category,
-                target.pattern,
-            ) catch |err| {
-                const notice = try fmt_rt.allocPrint(
-                    app.alloc,
-                    "failed to remove rule from settings (scope={s}, error={s})",
-                    .{ allowlistScopeWord(permission_scope), @errorName(err) },
-                );
-                defer app.alloc.free(notice);
-                try app.writeDomainNotice(.{ .topic = "allowlist", .tone = .@"error", .body = notice }, true);
-                debug_trace.logf(
-                    "config",
-                    "allowlist remove failed scope={s} err={s}",
-                    .{ allowlistScopeWord(permission_scope), @errorName(err) },
-                );
-                return;
-            };
-            defer outcome.deinit(app.alloc);
-            if (outcome == .unchanged) {
-                const msg = try formatAllowlistChange(app.alloc, "no matching rule for", target, permission_scope, "");
-                defer app.alloc.free(msg);
-                try app.writeDomainNotice(.{ .topic = "allowlist", .tone = .neutral, .body = msg }, true);
-                return;
-            }
-
-            try finishAllowlistMutation(app, permission_scope, "removed", target);
-        }
-
-        fn handleAllowlistReset(
-            app: *App,
-            permission_scope: config_runtime.PermissionScope,
-            raw: []const u8,
-        ) !void {
-            const reset_scope = parseAllowlistResetScope(raw) orelse {
-                try app.writeDomainNotice(.{
-                    .topic = "",
-                    .tone = .@"error",
-                    .body = "usage: /allowlist reset [commands|tools|urls|web-fetch-domains|all]",
-                }, true);
-                return;
-            };
-
-            var outcome = config_runtime.removeAllowlistRules(
-                app.alloc,
-                permission_scope,
-                permissionWorkspaceRoot(app, permission_scope),
-                reset_scope,
-            ) catch |err| {
-                const notice_reset_fail = try fmt_rt.allocPrint(
-                    app.alloc,
-                    "failed to reset rules in settings (scope={s}, error={s})",
-                    .{ allowlistScopeWord(permission_scope), @errorName(err) },
-                );
-                defer app.alloc.free(notice_reset_fail);
-                try app.writeDomainNotice(.{ .topic = "allowlist", .tone = .@"error", .body = notice_reset_fail }, true);
-                debug_trace.logf(
-                    "config",
-                    "allowlist reset failed scope={s} err={s}",
-                    .{ allowlistScopeWord(permission_scope), @errorName(err) },
-                );
-                return;
-            };
-            defer outcome.deinit(app.alloc);
-            const removed: usize = switch (outcome) {
-                .unchanged => 0,
-                .committed => |committed| committed.permission_rules_removed,
-            };
-
-            var detailed = loadDetailedSettingsForNotice(app) catch |err| {
-                const msg = try fmt_rt.allocPrint(
-                    app.alloc,
-                    "reset {s}: removed {d} rule{s} (scope={s}); saved but effective source unknown and runtime reload failed ({s})",
-                    .{
-                        allowlistResetScopeLabel(reset_scope),
-                        removed,
-                        if (removed == 1) "" else "s",
-                        allowlistScopeWord(permission_scope),
-                        @errorName(err),
-                    },
-                );
-                defer app.alloc.free(msg);
-                try app.writeDomainNotice(.{ .topic = "allowlist", .tone = .warning, .body = msg }, true);
-                return;
-            };
-            defer detailed.deinit(app.alloc);
-            if (postCommitResolutionError(detailed)) |err| {
-                const msg = try fmt_rt.allocPrint(
-                    app.alloc,
-                    "reset {s}: removed {d} rule{s} (scope={s}); saved but effective source unknown and runtime reload failed ({s})",
-                    .{
-                        allowlistResetScopeLabel(reset_scope),
-                        removed,
-                        if (removed == 1) "" else "s",
-                        allowlistScopeWord(permission_scope),
-                        @errorName(err),
-                    },
-                );
-                defer app.alloc.free(msg);
-                try app.writeDomainNotice(.{ .topic = "allowlist", .tone = .warning, .body = msg }, true);
-                return;
-            }
-            replaceEffectivePermissionRules(app, &detailed);
-
-            const shadow = permissionShadowLabel(detailed.permission_sources, permission_scope);
-            const msg = try fmt_rt.allocPrint(
-                app.alloc,
-                "reset {s}: removed {d} rule{s} (scope={s}){s}{s}",
-                .{
-                    allowlistResetScopeLabel(reset_scope),
-                    removed,
-                    if (removed == 1) "" else "s",
-                    allowlistScopeWord(permission_scope),
-                    if (shadow.len > 0) "; global rules shadowed by " else "",
-                    shadow,
-                },
-            );
-            defer app.alloc.free(msg);
-            try app.writeDomainNotice(.{ .topic = "allowlist", .tone = .neutral, .body = msg }, true);
         }
 
         pub fn toggleFast(app: *App, agent: *AppAgent) !void {
@@ -1455,146 +1130,15 @@ pub fn Commands(comptime App: type) type {
             if (comptime @hasField(App, "model_choice_target")) app.model_choice_target = null;
         }
 
-        fn permissionWorkspaceRoot(
-            app: *App,
-            permission_scope: config_runtime.PermissionScope,
-        ) ?[]const u8 {
-            return switch (permission_scope) {
-                .user => null,
-                .local => app.workspace_root,
-            };
-        }
-
-        fn replaceEffectivePermissionRules(
-            app: *App,
-            detailed: *config_runtime.DetailedSettings,
-        ) void {
-            app.permission_state.authority_mutex.lockUncancelable(io_mod.getIo());
-            defer app.permission_state.authority_mutex.unlock(io_mod.getIo());
-            if (detailed.settings.has_permission_rules) {
-                app.permission_engine.replaceRules(app.alloc, detailed.settings.permission_rules);
-                detailed.settings.permission_rules = .{};
-                detailed.settings.has_permission_rules = false;
-            } else {
-                app.permission_engine.rules.deinit(app.alloc);
-                app.permission_engine.rules = .{};
-            }
-        }
-
-        fn finishAllowlistMutation(
-            app: *App,
-            permission_scope: config_runtime.PermissionScope,
-            verb: []const u8,
-            target: AllowlistTarget,
-        ) !void {
-            var detailed = loadDetailedSettingsForNotice(app) catch |err| {
-                const detail = try fmt_rt.allocPrint(
-                    app.alloc,
-                    "saved but effective source unknown and runtime reload failed ({s})",
-                    .{@errorName(err)},
-                );
-                defer app.alloc.free(detail);
-                const msg = try formatAllowlistChange(app.alloc, verb, target, permission_scope, detail);
-                defer app.alloc.free(msg);
-                try app.writeDomainNotice(.{ .topic = "allowlist", .tone = .warning, .body = msg }, true);
-                return;
-            };
-            defer detailed.deinit(app.alloc);
-            if (postCommitResolutionError(detailed)) |err| {
-                const detail = try fmt_rt.allocPrint(
-                    app.alloc,
-                    "saved but effective source unknown and runtime reload failed ({s})",
-                    .{@errorName(err)},
-                );
-                defer app.alloc.free(detail);
-                const msg = try formatAllowlistChange(app.alloc, verb, target, permission_scope, detail);
-                defer app.alloc.free(msg);
-                try app.writeDomainNotice(.{ .topic = "allowlist", .tone = .warning, .body = msg }, true);
-                return;
-            }
-            replaceEffectivePermissionRules(app, &detailed);
-
-            const shadow = permissionShadowLabel(detailed.permission_sources, permission_scope);
-            const detail = if (shadow.len > 0)
-                try fmt_rt.allocPrint(app.alloc, "global rules shadowed by {s}", .{shadow})
-            else
-                try app.alloc.dupe(u8, "");
-            defer app.alloc.free(detail);
-            const msg = try formatAllowlistChange(app.alloc, verb, target, permission_scope, detail);
-            defer app.alloc.free(msg);
-            try app.writeDomainNotice(.{ .topic = "allowlist", .tone = .neutral, .body = msg }, true);
-        }
-
-        fn writeAllowlistStatus(app: *App, view: AllowlistView) !void {
-            var detailed = loadDetailedSettingsForNotice(app) catch |err| {
-                try writeSettingsLoadError(app, err);
-                return;
-            };
-            defer detailed.deinit(app.alloc);
-            for (detailed.diagnostics) |diagnostic| {
-                switch (diagnostic.cause) {
-                    .durable_path_unsafe => {
-                        try writeSettingsLoadError(app, error.DurablePathUnsafe);
-                        return;
-                    },
-                    .private_state_permissions_unsupported => {
-                        try writeSettingsLoadError(app, error.PrivateStatePermissionsUnsupported);
-                        return;
-                    },
-                    else => {},
-                }
-            }
-            replaceEffectivePermissionRules(app, &detailed);
-
-            const rules = switch (view) {
-                .effective => app.permission_engine.rules.rules,
-                .local => detailed.permission_sources.local.rules,
-                .user => detailed.permission_sources.user.rules,
-            };
-
-            var out: std.Io.Writer.Allocating = .init(app.alloc);
-            defer out.deinit();
-
-            if (hasAllowlistRules(rules)) {
-                try fmt_rt.print(&out.writer, "{s} persistent allow rules:\n", .{allowlistViewWord(view)});
-                try writeAllowlistRuleGroups(&out.writer, rules);
-            } else {
-                try fmt_rt.print(&out.writer, "{s} persistent allow rules: (none)\n", .{allowlistViewWord(view)});
-            }
-            const shadow = permissionShadowLabel(detailed.permission_sources, .user);
-            if ((view == .effective or view == .user) and
-                detailed.permission_sources.user.rules.len > 0 and
-                shadow.len > 0)
-            {
-                try fmt_rt.print(&out.writer, "global rules are shadowed by {s}\n", .{shadow});
-            }
-            const web_fetch_warning_count = permissions.webFetchRuleWarningCount(rules);
-            if (web_fetch_warning_count > 0) {
-                try fmt_rt.print(&out.writer, "ignored {d} malformed web_fetch rule{s}; expected domain:<canonical-hostname>\n", .{
-                    web_fetch_warning_count,
-                    if (web_fetch_warning_count == 1) "" else "s",
-                });
-            }
-
-            const text = try out.toOwnedSlice();
-            defer app.alloc.free(text);
-            try app.writeDomainNotice(.{
-                .topic = "allowlist",
-                .tone = if (web_fetch_warning_count == 0) .neutral else .warning,
-                .body = std.mem.trimEnd(u8, text, "\n"),
-            }, true);
-        }
-
         fn writeSettingsStatus(app: *App) !void {
             var detailed = config_runtime.loadMergedSettingsDetailed(app.alloc, app.workspace_root) catch |err| {
                 try writeSettingsLoadError(app, err);
                 return;
             };
             defer detailed.deinit(app.alloc);
-            const msg = try app.alloc.print("model: {f}\nmodel_config_source: {s}\npermission_mode: {s}\nworkspace: {f}\nstep_limit: {d}", .{
+            const msg = try app.alloc.print("model: {f}\nmodel_config_source: {s}\nfolder: {f}\nstep_limit: {d}", .{
                 text_utils.terminalSafe(provider_runtime.model(app)),
                 @tagName(detailed.sources.models.get(model_provider.NameKey.fromProvider(.gateway))),
-                permissions.permissionModeDisplayLabel(app_permission_runtime.Runtime(App).viewOf(app, agents.screenAgentOf(app)).mode),
                 text_utils.terminalSafe(app.workspace_root),
                 app.agent_step_limit,
             });
@@ -2129,366 +1673,6 @@ fn startsWithWord(text: []const u8, word: []const u8) bool {
     return text[word.len] == ' ' or text[word.len] == '\t';
 }
 
-const AllowlistKind = enum {
-    command,
-    tool,
-    url,
-    web_fetch_domain,
-};
-
-const AllowlistTarget = struct {
-    kind: AllowlistKind,
-    category: []const u8,
-    pattern: []const u8,
-    pattern_owned: bool = false,
-
-    fn deinit(self: AllowlistTarget, alloc: std.mem.Allocator) void {
-        if (self.pattern_owned) alloc.free(self.pattern);
-    }
-};
-
-fn parseAllowlistTargetAlloc(
-    alloc: std.mem.Allocator,
-    tool_registry: tool_dispatch.Registry,
-    raw: []const u8,
-) !?AllowlistTarget {
-    const trimmed = std.mem.trim(u8, raw, " \t");
-    const kind_split = splitFirstWord(trimmed) orelse return null;
-    const pattern = parseQuotedOrRest(kind_split.rest);
-    if (pattern.len == 0) return null;
-
-    if (std.ascii.eqlIgnoreCase(kind_split.word, "web-fetch-domain")) {
-        const canonical = permissions.canonicalWebFetchDomainPattern(alloc, pattern) catch |err| switch (err) {
-            error.OutOfMemory => return err,
-            else => return null,
-        };
-        return .{
-            .kind = .web_fetch_domain,
-            .category = permissions.web_fetch_permission,
-            .pattern = canonical,
-            .pattern_owned = true,
-        };
-    }
-
-    return parseAllowlistTarget(tool_registry, raw);
-}
-
-fn parseAllowlistTarget(tool_registry: tool_dispatch.Registry, raw: []const u8) ?AllowlistTarget {
-    const trimmed = std.mem.trim(u8, raw, " \t");
-    const kind_split = splitFirstWord(trimmed) orelse return null;
-    const pattern = parseQuotedOrRest(kind_split.rest);
-    if (pattern.len == 0) return null;
-
-    if (std.ascii.eqlIgnoreCase(kind_split.word, "command")) {
-        return .{ .kind = .command, .category = "bash", .pattern = pattern };
-    }
-    if (std.ascii.eqlIgnoreCase(kind_split.word, "url")) {
-        return .{ .kind = .url, .category = "url", .pattern = pattern };
-    }
-    if (std.ascii.eqlIgnoreCase(kind_split.word, "tool")) {
-        if (std.mem.eql(u8, pattern, permissions.web_fetch_permission)) return null;
-        if (!isKnownAllowlistTool(tool_registry, pattern)) return null;
-        return .{ .kind = .tool, .category = permissions.permissionNameForTool(pattern), .pattern = "*" };
-    }
-
-    return null;
-}
-
-fn isKnownAllowlistTool(tool_registry: tool_dispatch.Registry, name: []const u8) bool {
-    if (tool_registry.lookup(name) != null) return true;
-
-    const categories = [_][]const u8{
-        "edit",
-        "read",
-        "glob",
-        "grep",
-        "skill",
-        permissions.web_search_permission,
-    };
-    for (categories) |category| {
-        if (std.mem.eql(u8, name, category)) return true;
-    }
-    return false;
-}
-
-const WordSplit = struct {
-    word: []const u8,
-    rest: []const u8,
-};
-
-fn splitFirstWord(text: []const u8) ?WordSplit {
-    const trimmed = std.mem.trim(u8, text, " \t");
-    if (trimmed.len == 0) return null;
-    for (trimmed, 0..) |c, idx| {
-        if (c == ' ' or c == '\t') {
-            return .{
-                .word = trimmed[0..idx],
-                .rest = std.mem.trimStart(u8, trimmed[idx + 1 ..], " \t"),
-            };
-        }
-    }
-    return .{ .word = trimmed, .rest = "" };
-}
-
-fn parseQuotedOrRest(raw: []const u8) []const u8 {
-    const trimmed = std.mem.trim(u8, raw, " \t");
-    if (trimmed.len > 0 and trimmed[0] == '"') {
-        if (std.mem.findScalarPos(u8, trimmed, 1, '"')) |close| {
-            return trimmed[1..close];
-        }
-        return trimmed[1..];
-    }
-    return trimmed;
-}
-
-fn parseAllowlistResetScope(raw: []const u8) ?config_runtime.AllowlistResetScope {
-    const trimmed = std.mem.trim(u8, raw, " \t");
-    if (std.ascii.eqlIgnoreCase(trimmed, "all")) return .all;
-    if (std.ascii.eqlIgnoreCase(trimmed, "command") or std.ascii.eqlIgnoreCase(trimmed, "commands")) return .commands;
-    if (std.ascii.eqlIgnoreCase(trimmed, "tool") or std.ascii.eqlIgnoreCase(trimmed, "tools")) return .tools;
-    if (std.ascii.eqlIgnoreCase(trimmed, "url") or std.ascii.eqlIgnoreCase(trimmed, "urls")) return .urls;
-    if (std.ascii.eqlIgnoreCase(trimmed, "web-fetch-domain") or std.ascii.eqlIgnoreCase(trimmed, "web-fetch-domains")) return .web_fetch_domains;
-    return null;
-}
-
-const AllowlistView = enum {
-    effective,
-    local,
-    user,
-};
-
-fn parseAllowlistView(raw: []const u8) ?AllowlistView {
-    const trimmed = std.mem.trim(u8, raw, " \t");
-    if (trimmed.len == 0 or std.ascii.eqlIgnoreCase(trimmed, "effective")) return .effective;
-    const scope = allowlistScope(trimmed) orelse return null;
-    return switch (scope) {
-        .local => .local,
-        .user => .user,
-    };
-}
-
-/// The scope words `/allowlist` shows: `global` for the profile's
-/// top level, `workspace` for this folder's entry in the profile.
-fn allowlistScopeWord(scope: config_runtime.PermissionScope) []const u8 {
-    return switch (scope) {
-        .user => "global",
-        .local => "workspace",
-    };
-}
-
-/// The scope words `/allowlist` takes: `global` and `workspace`.
-fn allowlistScope(word: []const u8) ?config_runtime.PermissionScope {
-    if (std.ascii.eqlIgnoreCase(word, "global")) return .user;
-    if (std.ascii.eqlIgnoreCase(word, "workspace")) return .local;
-    return null;
-}
-
-fn allowlistViewWord(view: AllowlistView) []const u8 {
-    return switch (view) {
-        .effective => "effective",
-        .local => "workspace",
-        .user => "global",
-    };
-}
-
-fn permissionShadowLabel(
-    views: config_runtime.PermissionSourceViews,
-    permission_scope: config_runtime.PermissionScope,
-) []const u8 {
-    if (permission_scope != .user or views.user.rules.len == 0) return "";
-    if (views.user_shadowed_by_local) return "workspace settings";
-    return "";
-}
-
-fn allowlistResetScopeLabel(scope: config_runtime.AllowlistResetScope) []const u8 {
-    return switch (scope) {
-        .all => "all",
-        .commands => "commands",
-        .tools => "tools",
-        .urls => "urls",
-        .web_fetch_domains => "web-fetch-domains",
-    };
-}
-
-const AllowlistDisplayKind = enum {
-    tool,
-    command,
-    url,
-    web_fetch_domain,
-};
-
-const AllowlistRuleGroup = struct {
-    kind: AllowlistDisplayKind,
-    name: []const u8,
-};
-
-fn hasAllowlistRules(rules: []const types.PermissionRule) bool {
-    for (rules) |rule| {
-        if (allowlistRuleDisplayable(rule)) return true;
-    }
-    return false;
-}
-
-fn writeAllowlistRuleGroups(writer: *std.Io.Writer, rules: []const types.PermissionRule) !void {
-    try writeAllowlistSection(writer, rules, .tool);
-    try writeAllowlistSection(writer, rules, .command);
-    try writeAllowlistSection(writer, rules, .url);
-    try writeAllowlistSection(writer, rules, .web_fetch_domain);
-}
-
-fn writeAllowlistSection(writer: *std.Io.Writer, rules: []const types.PermissionRule, kind: AllowlistDisplayKind) !void {
-    if (!hasAllowlistKind(rules, kind)) return;
-
-    switch (kind) {
-        .tool => try writer.writeAll("  tools:\n"),
-        .command => try writer.writeAll("  commands:\n"),
-        .url => try writer.writeAll("  urls:\n"),
-        .web_fetch_domain => try writer.writeAll("  web-fetch domains:\n"),
-    }
-
-    for (rules, 0..) |rule, idx| {
-        if (!allowlistRuleDisplayable(rule)) continue;
-        const group = allowlistRuleGroup(rule);
-        if (group.kind != kind) continue;
-        if (allowlistGroupSeen(rules[0..idx], group)) continue;
-        try writeAllowlistGroupLine(writer, rules, group);
-    }
-}
-
-fn hasAllowlistKind(rules: []const types.PermissionRule, kind: AllowlistDisplayKind) bool {
-    for (rules) |rule| {
-        if (!allowlistRuleDisplayable(rule)) continue;
-        if (allowlistRuleGroup(rule).kind == kind) return true;
-    }
-    return false;
-}
-
-fn writeAllowlistGroupLine(writer: *std.Io.Writer, rules: []const types.PermissionRule, group: AllowlistRuleGroup) !void {
-    // Rule names and patterns come from the settings files.
-    switch (group.kind) {
-        .tool => try writer.print("    {f}: ", .{text_utils.terminalSafe(group.name)}),
-        .command, .url, .web_fetch_domain => try writer.writeAll("    "),
-    }
-
-    var first = true;
-    for (rules) |rule| {
-        if (!allowlistRuleDisplayable(rule)) continue;
-        if (!sameAllowlistGroup(allowlistRuleGroup(rule), group)) continue;
-        if (!first) try writer.writeAll(", ");
-        first = false;
-        try writeAllowlistPattern(writer, group, rule.pattern);
-    }
-    try writer.writeByte('\n');
-}
-
-fn writeAllowlistPattern(writer: *std.Io.Writer, group: AllowlistRuleGroup, pattern: []const u8) !void {
-    if (group.kind == .tool and std.mem.eql(u8, pattern, "*") and isWorkspacePathToolPermission(group.name)) {
-        try writer.writeAll("workspace");
-        return;
-    }
-    try writer.print("{f}", .{text_utils.terminalSafe(pattern)});
-}
-
-fn isWorkspacePathToolPermission(permission: []const u8) bool {
-    const path_permissions = [_][]const u8{
-        "edit",
-        "read",
-        "glob",
-        "grep",
-    };
-    for (path_permissions) |path_permission| {
-        if (std.mem.eql(u8, permission, path_permission)) return true;
-    }
-    return false;
-}
-
-fn allowlistGroupSeen(rules: []const types.PermissionRule, group: AllowlistRuleGroup) bool {
-    for (rules) |rule| {
-        if (!allowlistRuleDisplayable(rule)) continue;
-        if (sameAllowlistGroup(allowlistRuleGroup(rule), group)) return true;
-    }
-    return false;
-}
-
-fn allowlistRuleGroup(rule: types.PermissionRule) AllowlistRuleGroup {
-    if (std.mem.eql(u8, rule.permission, "bash")) {
-        return .{ .kind = .command, .name = "command" };
-    }
-    if (std.mem.eql(u8, rule.permission, "url")) {
-        return .{ .kind = .url, .name = "url" };
-    }
-    if (std.mem.eql(u8, rule.permission, permissions.web_fetch_permission)) {
-        return .{ .kind = .web_fetch_domain, .name = "web-fetch-domain" };
-    }
-    return .{ .kind = .tool, .name = rule.permission };
-}
-
-fn allowlistRuleDisplayable(rule: types.PermissionRule) bool {
-    if (rule.action != .allow) return false;
-    if (std.mem.eql(u8, rule.permission, permissions.web_fetch_permission)) {
-        return permissions.isCanonicalWebFetchDomainPattern(rule.pattern);
-    }
-    return true;
-}
-
-fn sameAllowlistGroup(a: AllowlistRuleGroup, b: AllowlistRuleGroup) bool {
-    return a.kind == b.kind and std.mem.eql(u8, a.name, b.name);
-}
-
-fn formatAllowlistChange(
-    alloc: std.mem.Allocator,
-    verb: []const u8,
-    target: AllowlistTarget,
-    permission_scope: config_runtime.PermissionScope,
-    detail: []const u8,
-) ![]u8 {
-    var out: std.Io.Writer.Allocating = .init(alloc);
-    errdefer out.deinit();
-    try fmt_rt.print(&out.writer, "{s} ", .{verb});
-    const pattern = text_utils.terminalSafe(target.pattern);
-    switch (target.kind) {
-        .command => try out.writer.print("command: \"{f}\"", .{pattern}),
-        .url => try out.writer.print("url: \"{f}\"", .{pattern}),
-        .tool => try out.writer.print("tool {f}: \"{f}\"", .{ text_utils.terminalSafe(target.category), pattern }),
-        .web_fetch_domain => try out.writer.print("web-fetch-domain: \"{f}\"", .{pattern}),
-    }
-    try fmt_rt.print(&out.writer, " (scope={s})", .{allowlistScopeWord(permission_scope)});
-    if (detail.len > 0) try fmt_rt.print(&out.writer, "; {s}", .{detail});
-    return out.toOwnedSlice();
-}
-
-test "allowlist notices draw escapes in rule names and patterns as text" {
-    const alloc = std.testing.allocator;
-    var tool_name = "mcp_x\x1b]0;t\x07\u{009b}".*;
-    var tool_pattern = "src/\x1b[31m**".*;
-    var command_name = "bash".*;
-    var command_pattern = "make \u{009b}31m\u{202e}x".*;
-    const rules = [_]types.PermissionRule{
-        .{ .permission = &tool_name, .pattern = &tool_pattern, .action = .allow },
-        .{ .permission = &command_name, .pattern = &command_pattern, .action = .allow },
-    };
-    var status: std.Io.Writer.Allocating = .init(alloc);
-    defer status.deinit();
-    try writeAllowlistRuleGroups(&status.writer, &rules);
-    try std.testing.expectEqualStrings(
-        "  tools:\n    mcp_x\\x1b]0;t\\x07\\u{009b}: src/\\x1b[31m**\n  commands:\n    make \\u{009b}31m\\u{202e}x\n",
-        status.written(),
-    );
-
-    // Each kind of change, with ESC, BEL, a C1 CSI, and a BiDi override.
-    const Case = struct { target: AllowlistTarget, want: []const u8 };
-    for ([_]Case{
-        .{ .target = .{ .kind = .tool, .category = "mcp_x\x1b]0;t\x07", .pattern = "src/\u{009b}31m**" }, .want = "allowed tool mcp_x\\x1b]0;t\\x07: \"src/\\u{009b}31m**\" (scope=global)" },
-        .{ .target = .{ .kind = .command, .category = "command", .pattern = "make \u{202e}x" }, .want = "allowed command: \"make \\u{202e}x\" (scope=global)" },
-        .{ .target = .{ .kind = .url, .category = "url", .pattern = "https://h/\x1b[2J" }, .want = "allowed url: \"https://h/\\x1b[2J\" (scope=global)" },
-        .{ .target = .{ .kind = .web_fetch_domain, .category = "web-fetch-domain", .pattern = "h\u{009b}.example\u{202e}" }, .want = "allowed web-fetch-domain: \"h\\u{009b}.example\\u{202e}\" (scope=global)" },
-    }) |case| {
-        const msg = try formatAllowlistChange(alloc, "allowed", case.target, .user, "");
-        defer alloc.free(msg);
-        try std.testing.expectEqualStrings(case.want, msg);
-    }
-}
-
 const FakeSession = struct {
     history_len: usize = 0,
 
@@ -2929,7 +2113,7 @@ test "session_commands status snapshot builds the panel rows and writes no trans
     defer snapshot.deinit();
     try expectStatusRow(snapshot, "Model", "anthropic/test-model");
     try expectStatusRow(snapshot, "Auth", "missing");
-    try expectStatusRow(snapshot, "Permissions", "auto");
+    try expectStatusRow(snapshot, "Folder", "/tmp/workspace");
     try expectStatusRow(snapshot, "Turns", "7");
     try expectStatusRow(snapshot, "Step limit", "24");
     try std.testing.expectEqual(@as(usize, 0), app.transcript.items.len);
@@ -2939,7 +2123,7 @@ test "session_commands status snapshot builds the panel rows and writes no trans
     app.agent().session.history_len = 8;
     var refreshed = (try Commands(FakeApp).refreshedStatusSnapshot(&app, (&app).agent(), &snapshot)).?;
     defer refreshed.deinit();
-    try expectStatusRow(refreshed, "Permissions", "full access");
+    for (refreshed.rows) |row| try std.testing.expect(!std.mem.eql(u8, row.label, "Permissions"));
     try expectStatusRow(refreshed, "Turns", "8");
 }
 
@@ -3015,7 +2199,7 @@ test "session_commands handleSettings shows settings status" {
     try Commands(FakeApp).handleSettings(&app, "");
 
     try expectTranscriptContains(&app, "model: anthropic/test-model");
-    try expectTranscriptContains(&app, "permission_mode: auto");
+    try std.testing.expect(std.mem.find(u8, app.text(), "permission_mode:") == null);
     try expectTranscriptContains(&app, "step_limit: 12");
     try std.testing.expect(std.mem.find(u8, app.text(), "startup_scrollback") == null);
 }
@@ -3066,7 +2250,7 @@ test "session_commands statusline shadow notice names the preference field" {
     );
 }
 
-test "session_commands notification shadow notice preserves valid workspace scope" {
+test "session_commands notification shadow notice names higher-precedence settings" {
     var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer out.deinit();
 
@@ -3077,13 +2261,13 @@ test "session_commands notification shadow notice preserves valid workspace scop
             .notification_max = true,
         },
         .{
-            .notification_turn_end = .user_workspace,
-            .notification_max = .user_workspace,
+            .notification_turn_end = .project,
+            .notification_max = .project,
         },
     );
 
     try std.testing.expectEqualStrings(
-        "; fresh sessions here use higher-precedence sound.turn_end=user_workspace, sound.max=user_workspace",
+        "; fresh sessions here use higher-precedence sound.turn_end=project, sound.max=project",
         out.written(),
     );
 }
@@ -3213,467 +2397,6 @@ test "session_commands handleModel falls back to raw query when model fetch fail
         "fx v" ++ build_options.app_version ++ " | workspace",
         app.terminalTitleLabelText(),
     );
-}
-
-test "session_commands handlePermissions persists modes and reset clears session grants" {
-    const alloc = std.testing.allocator;
-    var app = try FakeApp.init(alloc, "/tmp/workspace", "anthropic/claude-opus-4.6");
-    defer app.deinit();
-    try app.permission_engine.allow(alloc, "bash", "git *", 0);
-
-    try Commands(FakeApp).handlePermissions(&app, (&app).agent(), "auto");
-    try std.testing.expectEqual(types.PermissionMode.auto, app.permission_engine.mode);
-    try std.testing.expectEqual(types.PermissionMode.auto, app.agent().worker.synced_mode.?);
-    try std.testing.expectEqual(@as(usize, 1), app.permission_mode_preference_commit_count);
-    try std.testing.expectEqual(@as(?types.PermissionMode, .auto), app.last_preference_permission_mode);
-    try expectTranscriptContains(&app, "mode set to auto");
-
-    app.clearTranscript();
-    try Commands(FakeApp).handlePermissions(&app, (&app).agent(), "yolo");
-    try std.testing.expectEqual(types.PermissionMode.yolo, app.permission_engine.mode);
-    try std.testing.expectEqual(types.PermissionMode.yolo, app.agent().worker.synced_mode.?);
-    try std.testing.expectEqual(@as(usize, 2), app.permission_mode_preference_commit_count);
-    try std.testing.expectEqual(@as(?types.PermissionMode, .yolo), app.last_preference_permission_mode);
-    try expectTranscriptContains(&app, "mode set to full access");
-
-    app.clearTranscript();
-    try Commands(FakeApp).handlePermissions(&app, (&app).agent(), "ask");
-    try std.testing.expectEqual(types.PermissionMode.ask, app.permission_engine.mode);
-    try std.testing.expectEqual(types.PermissionMode.ask, app.agent().worker.synced_mode.?);
-    try std.testing.expectEqual(@as(usize, 3), app.permission_mode_preference_commit_count);
-    try std.testing.expectEqual(@as(?types.PermissionMode, .ask), app.last_preference_permission_mode);
-    try expectTranscriptContains(&app, "mode set to ask");
-
-    app.clearTranscript();
-    try Commands(FakeApp).handlePermissions(&app, (&app).agent(), "reset");
-    try std.testing.expectEqual(types.PermissionMode.ask, app.permission_engine.mode);
-    try std.testing.expectEqual(@as(usize, 0), app.permission_engine.grants.items.len);
-    try std.testing.expectEqual(types.PermissionMode.ask, app.agent().worker.synced_state_mode.?);
-    try std.testing.expectEqual(@as(usize, 4), app.permission_mode_preference_commit_count);
-    try std.testing.expectEqual(@as(?types.PermissionMode, .ask), app.last_preference_permission_mode);
-    try expectTranscriptContains(&app, "permissions reset to ask, session grants cleared");
-}
-
-test "session_commands permissions snapshot shows the mode and grants and changes nothing" {
-    const alloc = std.testing.allocator;
-    var app = try FakeApp.init(alloc, "/tmp/workspace", "anthropic/claude-opus-4.6");
-    defer app.deinit();
-    app.permission_engine.mode = .auto;
-    try app.permission_engine.allow(alloc, "bash", "git *", 0);
-
-    var snapshot = try Commands(FakeApp).openPermissionsSnapshot(&app, (&app).agent());
-    defer snapshot.deinit();
-    try expectStatusRow(snapshot, "Mode", "auto");
-    try expectStatusRow(snapshot, "Configured rules", "none");
-    try expectStatusRow(snapshot, "Session grants", "1");
-    const grants_at = for (snapshot.rows, 0..) |row, at| {
-        if (std.mem.eql(u8, row.label, "Session grants")) break at;
-    } else return error.TestExpectedEqual;
-    try std.testing.expect(snapshot.rows[grants_at + 1].item);
-    try std.testing.expectEqualStrings("bash → git *", snapshot.rows[grants_at + 1].value);
-    try expectStatusRow(snapshot, "Change mode", "/permissions ask, auto, full-access, or reset");
-    try std.testing.expect(try Commands(FakeApp).refreshedPermissionsSnapshot(&app, (&app).agent(), &snapshot) == null);
-
-    try std.testing.expectEqual(@as(usize, 0), app.semantic_write_count);
-    try std.testing.expectEqual(types.PermissionMode.auto, app.permission_engine.mode);
-    try std.testing.expectEqual(@as(usize, 1), app.permission_engine.grants.items.len);
-    try std.testing.expectEqual(@as(usize, 0), app.permission_mode_preference_commit_count);
-    try std.testing.expectEqual(@as(?types.PermissionMode, null), app.agent().worker.synced_mode);
-    try std.testing.expectEqual(@as(?types.PermissionMode, null), app.agent().worker.synced_state_mode);
-
-    try app.permission_engine.allow(alloc, "read_file", "src/**", 0);
-    var refreshed = (try Commands(FakeApp).refreshedPermissionsSnapshot(&app, (&app).agent(), &snapshot)).?;
-    defer refreshed.deinit();
-    try expectStatusRow(refreshed, "Session grants", "2");
-}
-
-test "session_commands handlePermissions reports usage and invalid action before touching settings" {
-    const alloc = std.testing.allocator;
-    var app = try FakeApp.init(alloc, "/tmp/workspace", "anthropic/claude-opus-4.6");
-    defer app.deinit();
-
-    try Commands(FakeApp).handlePermissions(&app, (&app).agent(), "add");
-    try expectTranscriptContains(&app, "usage: /permissions [ask|auto|full-access|reset]");
-
-    app.clearTranscript();
-    try Commands(FakeApp).handlePermissions(&app, (&app).agent(), "remove");
-    try expectTranscriptContains(&app, "usage: /permissions [ask|auto|full-access|reset]");
-    try std.testing.expectEqual(@as(usize, 0), app.permission_mode_preference_commit_count);
-}
-
-test "session_commands handleAllowlist adds lists and removes workspace rules" {
-    const builtin_tools = @import("../../builtins/tools.zig");
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    try tmp.dir.createDirPath(io_mod.getIo(), "home");
-    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
-    const home_root = try io_mod.dirRealpathAlloc(std.testing.allocator, tmp.dir, "home");
-    defer std.testing.allocator.free(home_root);
-    const workspace_root = try io_mod.dirRealpathAlloc(std.testing.allocator, tmp.dir, "workspace");
-    defer std.testing.allocator.free(workspace_root);
-
-    const home = try SessionCommandTestHome.install(std.testing.allocator, home_root);
-    defer home.deinit();
-
-    var app = try FakeApp.init(std.testing.allocator, workspace_root, "anthropic/claude-opus-4.6");
-    defer app.deinit();
-    app.tool_registry = .{ .tools = &.{builtin_tools.read_file} };
-
-    try Commands(FakeApp).handleAllowlist(&app, (&app).agent(), "add command \"git *\"");
-    try expectTranscriptContains(&app, "» allowlist: added command: \"git *\"");
-
-    app.clearTranscript();
-    try Commands(FakeApp).handleAllowlist(&app, (&app).agent(), "add tool read_file");
-    try expectTranscriptContains(&app, "» allowlist: added tool read: \"*\"");
-
-    app.clearTranscript();
-    try Commands(FakeApp).handleAllowlist(&app, (&app).agent(), "add url \"https://example.com/*\"");
-    try expectTranscriptContains(&app, "» allowlist: added url: \"https://example.com/*\"");
-
-    app.clearTranscript();
-    try Commands(FakeApp).handleAllowlist(&app, (&app).agent(), "add command echo");
-    try expectTranscriptContains(&app, "» allowlist: added command: \"echo\"");
-
-    _ = try config_runtime.addPermissionRule(std.testing.allocator, .local, workspace_root, "read", "docs/*", .allow);
-
-    var settings = try config_runtime.loadMergedSettings(std.testing.allocator, workspace_root);
-    defer settings.deinit(std.testing.allocator);
-    try std.testing.expectEqual(@as(usize, 5), settings.permission_rules.rules.len);
-    try expectRule(settings.permission_rules.rules[0], "bash", "git *", .allow);
-    try expectRule(settings.permission_rules.rules[1], "bash", "echo", .allow);
-    try expectRule(settings.permission_rules.rules[2], "read", "*", .allow);
-    try expectRule(settings.permission_rules.rules[3], "read", "docs/*", .allow);
-    try expectRule(settings.permission_rules.rules[4], "url", "https://example.com/*", .allow);
-
-    app.clearTranscript();
-    try Commands(FakeApp).handleAllowlist(&app, (&app).agent(), "");
-    try expectTranscriptContains(&app, "» allowlist: effective persistent allow rules:");
-    try expectTranscriptContains(&app, "  tools:\n    read: workspace, docs/*");
-    try expectTranscriptContains(&app, "  commands:\n    git *, echo");
-    try expectTranscriptContains(&app, "  urls:\n    https://example.com/*");
-
-    app.clearTranscript();
-    try Commands(FakeApp).handleAllowlist(&app, (&app).agent(), "view");
-    try expectTranscriptContains(&app, "» allowlist: effective persistent allow rules:");
-    try expectTranscriptContains(&app, "  commands:\n    git *, echo");
-
-    app.clearTranscript();
-    try Commands(FakeApp).handleAllowlist(&app, (&app).agent(), "remove command \"git *\"");
-    try expectTranscriptContains(&app, "» allowlist: removed command: \"git *\"");
-
-    var after_remove = try config_runtime.loadMergedSettings(std.testing.allocator, workspace_root);
-    defer after_remove.deinit(std.testing.allocator);
-    try std.testing.expectEqual(@as(usize, 4), after_remove.permission_rules.rules.len);
-    try expectRule(after_remove.permission_rules.rules[0], "bash", "echo", .allow);
-    try expectRule(after_remove.permission_rules.rules[1], "read", "*", .allow);
-    try expectRule(after_remove.permission_rules.rules[2], "read", "docs/*", .allow);
-    try expectRule(after_remove.permission_rules.rules[3], "url", "https://example.com/*", .allow);
-
-    app.clearTranscript();
-    try Commands(FakeApp).handleAllowlist(&app, (&app).agent(), "reset tools");
-    try expectTranscriptContains(&app, "» allowlist: reset tools: removed 2 rules");
-
-    app.clearTranscript();
-    try Commands(FakeApp).handleAllowlist(&app, (&app).agent(), "reset all");
-    try expectTranscriptContains(&app, "» allowlist: reset all: removed 2 rules");
-
-    var after_reset = try config_runtime.loadMergedSettings(std.testing.allocator, workspace_root);
-    defer after_reset.deinit(std.testing.allocator);
-    try std.testing.expectEqual(@as(usize, 0), after_reset.permission_rules.rules.len);
-
-    app.clearTranscript();
-    try Commands(FakeApp).handleAllowlist(&app, (&app).agent(), "view");
-    try expectTranscriptContains(&app, "» allowlist: effective persistent allow rules: (none)");
-}
-
-test "allowlist scopes are global and workspace, and the older user and local still work" {
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    try tmp.dir.createDirPath(io_mod.getIo(), "home");
-    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
-    const home_root = try io_mod.dirRealpathAlloc(std.testing.allocator, tmp.dir, "home");
-    defer std.testing.allocator.free(home_root);
-    const workspace_root = try io_mod.dirRealpathAlloc(std.testing.allocator, tmp.dir, "workspace");
-    defer std.testing.allocator.free(workspace_root);
-
-    const home = try SessionCommandTestHome.install(std.testing.allocator, home_root);
-    defer home.deinit();
-    var app = try FakeApp.init(std.testing.allocator, workspace_root, "anthropic/claude-opus-4.6");
-    defer app.deinit();
-
-    // `global` is the profile's top level, `workspace` this folder's entry.
-    try Commands(FakeApp).handleAllowlist(&app, (&app).agent(), "global add command \"global *\"");
-    try expectTranscriptContains(&app, "command: \"global *\" (scope=global)");
-    try Commands(FakeApp).handleAllowlist(&app, (&app).agent(), "workspace add command \"workspace *\"");
-    try expectTranscriptContains(&app, "command: \"workspace *\" (scope=workspace)");
-    try Commands(FakeApp).handleAllowlist(&app, (&app).agent(), "view global");
-    try expectTranscriptContains(&app, "» allowlist: global persistent allow rules:");
-    try expectTranscriptContains(&app, "global *");
-    try Commands(FakeApp).handleAllowlist(&app, (&app).agent(), "view workspace");
-    try expectTranscriptContains(&app, "» allowlist: workspace persistent allow rules:");
-    try expectTranscriptContains(&app, "workspace *");
-    try Commands(FakeApp).handleAllowlist(&app, (&app).agent(), "nowhere add command \"x *\"");
-    try expectTranscriptContains(&app, "usage: /allowlist [view [effective|workspace|global]|[workspace|global] add|remove|reset ...]");
-}
-
-test "session_commands allowlist scopes expose and mutate hidden user rules independently" {
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    try tmp.dir.createDirPath(io_mod.getIo(), "home");
-    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
-    const home_root = try io_mod.dirRealpathAlloc(std.testing.allocator, tmp.dir, "home");
-    defer std.testing.allocator.free(home_root);
-    const workspace_root = try io_mod.dirRealpathAlloc(std.testing.allocator, tmp.dir, "workspace");
-    defer std.testing.allocator.free(workspace_root);
-
-    const home = try SessionCommandTestHome.install(std.testing.allocator, home_root);
-    defer home.deinit();
-    var app = try FakeApp.init(std.testing.allocator, workspace_root, "anthropic/claude-opus-4.6");
-    defer app.deinit();
-
-    try Commands(FakeApp).handleAllowlist(&app, (&app).agent(), "global add command \"user *\"");
-    try expectTranscriptContains(&app, "(scope=global)");
-    try std.testing.expect(std.mem.find(u8, app.text(), "shadowed") == null);
-
-    app.clearTranscript();
-    try Commands(FakeApp).handleAllowlist(&app, (&app).agent(), "add command \"local *\"");
-    try expectTranscriptContains(&app, "(scope=workspace)");
-
-    app.clearTranscript();
-    try Commands(FakeApp).handleAllowlist(&app, (&app).agent(), "view global");
-    try expectTranscriptContains(&app, "» allowlist: global persistent allow rules:");
-    try expectTranscriptContains(&app, "user *");
-    try expectTranscriptContains(&app, "global rules are shadowed by workspace settings");
-
-    app.clearTranscript();
-    try Commands(FakeApp).handleAllowlist(&app, (&app).agent(), "view workspace");
-    try expectTranscriptContains(&app, "» allowlist: workspace persistent allow rules:");
-    try expectTranscriptContains(&app, "local *");
-    try std.testing.expect(std.mem.find(u8, app.text(), "user *") == null);
-
-    app.clearTranscript();
-    try Commands(FakeApp).handleAllowlist(&app, (&app).agent(), "view effective");
-    try expectTranscriptContains(&app, "» allowlist: effective persistent allow rules:");
-    try expectTranscriptContains(&app, "local *");
-    try std.testing.expect(std.mem.find(u8, app.text(), "user *") == null);
-
-    app.clearTranscript();
-    try Commands(FakeApp).handleAllowlist(&app, (&app).agent(), "global remove command \"user *\"");
-    try expectTranscriptContains(&app, "(scope=global)");
-    try std.testing.expect(std.mem.find(u8, app.text(), "shadowed") == null);
-
-    var after_remove = try config_runtime.loadMergedSettingsDetailed(
-        std.testing.allocator,
-        workspace_root,
-    );
-    defer after_remove.deinit(std.testing.allocator);
-    try std.testing.expectEqual(@as(usize, 0), after_remove.permission_sources.user.rules.len);
-    try std.testing.expectEqual(@as(usize, 1), after_remove.permission_sources.local.rules.len);
-
-    app.clearTranscript();
-    try Commands(FakeApp).handleAllowlist(&app, (&app).agent(), "global add command \"user-again *\"");
-    app.clearTranscript();
-    try Commands(FakeApp).handleAllowlist(&app, (&app).agent(), "global reset all");
-    try expectTranscriptContains(&app, "reset all: removed 1 rule (scope=global)");
-    try std.testing.expect(std.mem.find(u8, app.text(), "shadowed") == null);
-
-    var after_reset = try config_runtime.loadMergedSettingsDetailed(
-        std.testing.allocator,
-        workspace_root,
-    );
-    defer after_reset.deinit(std.testing.allocator);
-    try std.testing.expectEqual(@as(usize, 0), after_reset.permission_sources.user.rules.len);
-    try std.testing.expectEqual(@as(usize, 1), after_reset.permission_sources.local.rules.len);
-}
-
-test "session_commands allowlist view reports unsafe settings without returning an error" {
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    try tmp.dir.createDirPath(io_mod.getIo(), "home");
-    try tmp.dir.createDirPath(io_mod.getIo(), "outside");
-    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
-    tmp.dir.symLink(io_mod.getIo(), "../outside", "home/.fx", .{
-        .is_directory = true,
-    }) catch |err| switch (err) {
-        error.AccessDenied => return error.SkipZigTest,
-        else => return err,
-    };
-
-    const home_root = try io_mod.dirRealpathAlloc(std.testing.allocator, tmp.dir, "home");
-    defer std.testing.allocator.free(home_root);
-    const workspace_root = try io_mod.dirRealpathAlloc(std.testing.allocator, tmp.dir, "workspace");
-    defer std.testing.allocator.free(workspace_root);
-
-    const home = try SessionCommandTestHome.install(std.testing.allocator, home_root);
-    defer home.deinit();
-
-    var app = try FakeApp.init(std.testing.allocator, workspace_root, "anthropic/claude-opus-4.6");
-    defer app.deinit();
-
-    try Commands(FakeApp).handleAllowlist(&app, (&app).agent(), "view");
-    try expectTranscriptContains(&app, "Failed to load settings: DurablePathUnsafe");
-}
-
-test "web_fetch allowlist add remove view and reset persist exact canonical domains" {
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    try tmp.dir.createDirPath(io_mod.getIo(), "home");
-    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
-    const home_root = try io_mod.dirRealpathAlloc(std.testing.allocator, tmp.dir, "home");
-    defer std.testing.allocator.free(home_root);
-    const workspace_root = try io_mod.dirRealpathAlloc(std.testing.allocator, tmp.dir, "workspace");
-    defer std.testing.allocator.free(workspace_root);
-
-    const home = try SessionCommandTestHome.install(std.testing.allocator, home_root);
-    defer home.deinit();
-
-    var app = try FakeApp.init(std.testing.allocator, workspace_root, "anthropic/claude-opus-4.6");
-    defer app.deinit();
-
-    try Commands(FakeApp).handleAllowlist(&app, (&app).agent(), "add web-fetch-domain Example.COM.");
-    try expectTranscriptContains(&app, "» allowlist: added web-fetch-domain: \"domain:example.com\"");
-
-    var settings = try config_runtime.loadMergedSettings(std.testing.allocator, workspace_root);
-    defer settings.deinit(std.testing.allocator);
-    try std.testing.expectEqual(@as(usize, 1), settings.permission_rules.rules.len);
-    try expectRule(settings.permission_rules.rules[0], "web_fetch", "domain:example.com", .allow);
-
-    app.clearTranscript();
-    try Commands(FakeApp).handleAllowlist(&app, (&app).agent(), "view");
-    try expectTranscriptContains(&app, "  web-fetch domains:\n    domain:example.com");
-
-    app.clearTranscript();
-    try Commands(FakeApp).handleAllowlist(&app, (&app).agent(), "remove web-fetch-domain EXAMPLE.com");
-    try expectTranscriptContains(&app, "» allowlist: removed web-fetch-domain: \"domain:example.com\"");
-
-    _ = try config_runtime.addPermissionRule(std.testing.allocator, .local, workspace_root, "web_fetch", "domain:example.com", .allow);
-    _ = try config_runtime.addPermissionRule(std.testing.allocator, .local, workspace_root, "web_fetch", "domain:example.org", .allow);
-    app.clearTranscript();
-    try Commands(FakeApp).handleAllowlist(&app, (&app).agent(), "reset web-fetch-domains");
-    try expectTranscriptContains(&app, "» allowlist: reset web-fetch-domains: removed 2 rules");
-}
-
-test "web_fetch allowlist rejects wildcard url shaped and tool wide authorization" {
-    const alloc = std.testing.allocator;
-    var app = try FakeApp.init(alloc, "/tmp/workspace", "anthropic/claude-opus-4.6");
-    defer app.deinit();
-
-    try Commands(FakeApp).handleAllowlist(&app, (&app).agent(), "add web-fetch-domain *");
-    try expectTranscriptContains(&app, "usage: /allowlist add [command|tool|url|web-fetch-domain] <pattern>");
-
-    app.clearTranscript();
-    try Commands(FakeApp).handleAllowlist(&app, (&app).agent(), "add web-fetch-domain https://example.com");
-    try expectTranscriptContains(&app, "usage: /allowlist add [command|tool|url|web-fetch-domain] <pattern>");
-
-    app.clearTranscript();
-    try Commands(FakeApp).handleAllowlist(&app, (&app).agent(), "add tool web_fetch");
-    try expectTranscriptContains(&app, "usage: /allowlist add [command|tool|url|web-fetch-domain] <pattern>");
-}
-
-test "web_fetch malformed hand edited rules render bounded allowlist warnings" {
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    try tmp.dir.createDirPath(io_mod.getIo(), "home");
-    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
-    const home_root = try io_mod.dirRealpathAlloc(std.testing.allocator, tmp.dir, "home");
-    defer std.testing.allocator.free(home_root);
-    const workspace_root = try io_mod.dirRealpathAlloc(std.testing.allocator, tmp.dir, "workspace");
-    defer std.testing.allocator.free(workspace_root);
-
-    const home = try SessionCommandTestHome.install(std.testing.allocator, home_root);
-    defer home.deinit();
-
-    var app = try FakeApp.init(std.testing.allocator, workspace_root, "anthropic/claude-opus-4.6");
-    defer app.deinit();
-
-    _ = try config_runtime.addPermissionRule(std.testing.allocator, .local, workspace_root, "web_fetch", "*", .allow);
-    _ = try config_runtime.addPermissionRule(std.testing.allocator, .local, workspace_root, "read", "*", .allow);
-
-    try Commands(FakeApp).handleAllowlist(&app, (&app).agent(), "view");
-    try expectTranscriptContains(&app, "ignored 1 malformed web_fetch rule");
-    try expectTranscriptContains(&app, "  tools:\n    read: workspace");
-}
-
-test "session_commands handleAllowlist reports usage for invalid input" {
-    const alloc = std.testing.allocator;
-    var app = try FakeApp.init(alloc, "/tmp/workspace", "anthropic/claude-opus-4.6");
-    defer app.deinit();
-
-    try Commands(FakeApp).handleAllowlist(&app, (&app).agent(), "add");
-    try expectTranscriptContains(&app, "usage: /allowlist add [command|tool|url|web-fetch-domain] <pattern>");
-
-    app.clearTranscript();
-    try Commands(FakeApp).handleAllowlist(&app, (&app).agent(), "remove nope value");
-    try expectTranscriptContains(&app, "usage: /allowlist remove [command|tool|url|web-fetch-domain] <pattern>");
-
-    app.clearTranscript();
-    try Commands(FakeApp).handleAllowlist(&app, (&app).agent(), "add tool not_a_tool");
-    try expectTranscriptContains(&app, "usage: /allowlist add [command|tool|url|web-fetch-domain] <pattern>");
-
-    app.clearTranscript();
-    try Commands(FakeApp).handleAllowlist(&app, (&app).agent(), "remove tool not_a_tool");
-    try expectTranscriptContains(&app, "usage: /allowlist remove [command|tool|url|web-fetch-domain] <pattern>");
-
-    app.clearTranscript();
-    try Commands(FakeApp).handleAllowlist(&app, (&app).agent(), "reset");
-    try expectTranscriptContains(&app, "usage: /allowlist reset [commands|tools|urls|web-fetch-domains|all]");
-}
-
-test "session_commands allowlist recognizes whole-tool web_search grant" {
-    const builtin_tools = @import("../../builtins/tools.zig");
-    const tool_registry = tool_dispatch.Registry{ .tools = &.{builtin_tools.web_search} };
-    const target = parseAllowlistTarget(tool_registry, "tool web_search") orelse return error.TestExpectedEqual;
-
-    try std.testing.expectEqual(AllowlistKind.tool, target.kind);
-    try std.testing.expectEqualStrings("web_search", target.category);
-    try std.testing.expectEqualStrings("*", target.pattern);
-    try std.testing.expect(parseAllowlistTarget(tool_registry, "tool web_search current news") == null);
-}
-
-test "session_commands handleAllowlist recognizes tools from the active registry" {
-    const builtin_tools = @import("../../builtins/tools.zig");
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    try tmp.dir.createDirPath(io_mod.getIo(), "home");
-    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
-    const home_root = try io_mod.dirRealpathAlloc(std.testing.allocator, tmp.dir, "home");
-    defer std.testing.allocator.free(home_root);
-    const workspace_root = try io_mod.dirRealpathAlloc(std.testing.allocator, tmp.dir, "workspace");
-    defer std.testing.allocator.free(workspace_root);
-
-    const home = try SessionCommandTestHome.install(std.testing.allocator, home_root);
-    defer home.deinit();
-
-    const provider_tool = blk: {
-        var tool = builtin_tools.read_file;
-        tool.name = "provider_custom";
-        break :blk tool;
-    };
-    var app = try FakeApp.init(std.testing.allocator, workspace_root, "test-model");
-    defer app.deinit();
-    app.tool_registry = .{ .tools = &.{provider_tool} };
-
-    try Commands(FakeApp).handleAllowlist(&app, (&app).agent(), "add tool provider_custom");
-    try expectTranscriptContains(&app, "» allowlist: added tool provider_custom: \"*\"");
-
-    var settings = try config_runtime.loadMergedSettings(std.testing.allocator, workspace_root);
-    defer settings.deinit(std.testing.allocator);
-    try std.testing.expectEqual(@as(usize, 1), settings.permission_rules.rules.len);
-    try expectRule(settings.permission_rules.rules[0], "provider_custom", "*", .allow);
-
-    app.tool_registry = .{};
-    app.clearTranscript();
-    try Commands(FakeApp).handleAllowlist(&app, (&app).agent(), "remove tool provider_custom");
-    try expectTranscriptContains(&app, "usage: /allowlist remove [command|tool|url|web-fetch-domain] <pattern>");
-    try std.testing.expect(parseAllowlistTarget(.{}, "tool read") != null);
-    try std.testing.expect(parseAllowlistTarget(.{}, "tool memory") == null);
 }
 
 test "session_commands rejects invalid ultrafast payloads without changing the requested state" {
@@ -4562,7 +3285,7 @@ test "session_commands model picker emits one combined preference transaction" {
     try std.testing.expectEqual(true, app.last_preference_fast_mode.?);
 }
 
-test "session_commands user save notice uses one post-commit load after legacy cleanup" {
+test "session_commands user save resolves once and leaves legacy folder entries alone" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -4589,10 +3312,14 @@ test "session_commands user save notice uses one post-commit load after legacy c
     try Commands(FakeApp).handleModel(&app, (&app).agent(), "user/new");
 
     try std.testing.expectEqual(@as(usize, 1), app.post_commit_resolution_count);
-    try expectTranscriptContains(&app, "» model: saved to global settings (scope=global)");
+    // A plain save has no migration warning and needs no second notice.
+    try std.testing.expect(std.mem.find(u8, app.text(), "saved to global settings") == null);
+    var stored = try config_runtime.loadMergedSettings(std.testing.allocator, workspace_root);
+    defer stored.deinit(std.testing.allocator);
+    try std.testing.expectEqualStrings("user/new", stored.models.get(.gateway).?);
     try std.testing.expect(std.mem.find(u8, app.text(), "model=project") == null);
-    try expectTranscriptContains(&app, "normalized 1 legacy value across 1 workspace");
-    try expectTranscriptContains(&app, "settings.json.preference-migration.model.");
+    try std.testing.expect(std.mem.find(u8, app.text(), "normalized") == null);
+    try std.testing.expect(std.mem.find(u8, app.text(), "preference-migration") == null);
 }
 
 test "session_commands durable user save survives post-commit resolver failure" {
@@ -4624,8 +3351,8 @@ test "session_commands durable user save survives post-commit resolver failure" 
     try std.testing.expectEqual(@as(usize, 1), app.post_commit_resolution_count);
     try expectTranscriptContains(&app, "! model: saved to global settings (scope=global)");
     try expectTranscriptContains(&app, "next-startup source unknown");
-    try expectTranscriptContains(&app, "normalized 1 legacy value across 1 workspace");
-    try expectTranscriptContains(&app, "settings.json.preference-migration.model.");
+    try std.testing.expect(std.mem.find(u8, app.text(), "normalized") == null);
+    try std.testing.expect(std.mem.find(u8, app.text(), "preference-migration") == null);
 
     var settings = try config_runtime.loadMergedSettings(
         std.testing.allocator,
@@ -4658,76 +3385,6 @@ test "session_commands durable user save survives post-commit resolver diagnosti
     try std.testing.expectEqual(@as(usize, 1), app.post_commit_resolution_count);
     try expectTranscriptContains(&app, "! model: saved to global settings (scope=global)");
     try expectTranscriptContains(&app, "next-startup source unknown (DurablePathUnsafe)");
-}
-
-test "session_commands allowlist refuses the removed user and local words with a usage line" {
-    const home = try SessionCommandTestHome.install(std.testing.allocator, null);
-    defer home.deinit();
-    var app = try FakeApp.init(std.testing.allocator, "/tmp/workspace", "model");
-    defer app.deinit();
-
-    for ([_][]const u8{
-        "user add command \"git status *\"",
-        "local add command \"git status *\"",
-        "user",
-        "local remove command \"git status *\"",
-    }) |rest| {
-        app.clearTranscript();
-        try Commands(FakeApp).handleAllowlist(&app, (&app).agent(), rest);
-        try expectTranscriptContains(&app, "usage: /allowlist [view [effective|workspace|global]|[workspace|global] add|remove|reset ...]");
-        try std.testing.expectEqual(types.NoticeTone.@"error", app.last_tone.?);
-    }
-}
-
-test "session_commands allowlist failures retain explicit scope and error" {
-    const home = try SessionCommandTestHome.install(std.testing.allocator, null);
-    defer home.deinit();
-    var app = try FakeApp.init(std.testing.allocator, "/tmp/workspace", "model");
-    defer app.deinit();
-
-    try Commands(FakeApp).handleAllowlist(
-        &app,
-        (&app).agent(),
-        "global add command \"git status *\"",
-    );
-
-    try expectTranscriptContains(
-        &app,
-        "✗ allowlist: failed to add rule to settings (scope=global, error=HomeNotSet)",
-    );
-    try std.testing.expectEqual(types.NoticeTone.@"error", app.last_tone.?);
-}
-
-test "session_commands allowlist durable save survives post-commit resolver diagnostic" {
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
-    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
-    const home_root = try io_mod.dirRealpathAlloc(std.testing.allocator, tmp.dir, "home");
-    defer std.testing.allocator.free(home_root);
-    const workspace_root = try io_mod.dirRealpathAlloc(std.testing.allocator, tmp.dir, "workspace");
-    defer std.testing.allocator.free(workspace_root);
-
-    const home = try SessionCommandTestHome.install(std.testing.allocator, home_root);
-    defer home.deinit();
-    var app = try FakeApp.init(std.testing.allocator, workspace_root, "model");
-    defer app.deinit();
-    app.post_commit_resolution_diagnostic = .durable_path_unsafe;
-
-    try Commands(FakeApp).handleAllowlist(
-        &app,
-        (&app).agent(),
-        "global add command \"git status *\"",
-    );
-
-    try expectTranscriptContains(&app, "! allowlist: added command");
-    try expectTranscriptContains(&app, "(scope=global)");
-    try expectTranscriptContains(
-        &app,
-        "saved but effective source unknown and runtime reload failed (DurablePathUnsafe)",
-    );
-    try std.testing.expectEqual(types.NoticeTone.warning, app.last_tone.?);
 }
 
 test "session_commands runtime-first model keeps runtime state when both durable targets fail" {

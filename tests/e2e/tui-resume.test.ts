@@ -658,7 +658,7 @@ async function waitForSessionPicker(session: TmuxSession): Promise<string> {
     (pane) => {
       const plain = stripAnsi(pane);
       return plain.includes("Sessions") &&
-        (plain.includes("[Current workspace]") || plain.includes("[All workspaces]"));
+        (plain.includes("[Current folder]") || plain.includes("[All folders]"));
     },
     TIMEOUT,
   );
@@ -9602,7 +9602,7 @@ test.skipIf(!tmuxAvailable())(
       // Nothing names a model for remote: the row says so, and the picker stays.
       await pickTarget();
       const refused = await active.waitForPane((pane) => stripAnsi(pane).includes("no model is selected for this connection"), TIMEOUT);
-      expect(stripAnsi(refused)).toContain("[Current workspace]");
+      expect(stripAnsi(refused)).toContain("[Current folder]");
       expect(remoteRequests()).toBe(sentRemote);
       await active.sendKeys("Escape");
       await waitForSessionPickerClosed(active);
@@ -13911,7 +13911,7 @@ test.skipIf(!tmuxAvailable())(
       await waitForSessionPicker(active);
       const currentPicker = stripAnsi(await active.capturePane());
       expect(currentPicker).toContain("Sessions 1");
-      expect(currentPicker).toContain("[Current workspace]");
+      expect(currentPicker).toContain("[Current folder]");
       expect(currentPicker).toContain("𝒇x");
       expect(currentPicker).toContain("Save the workspace A transcript.");
       expect(currentPicker).not.toContain("Save the workspace B transcript.");
@@ -13920,7 +13920,7 @@ test.skipIf(!tmuxAvailable())(
       await active.waitForPane((pane) => {
         const plain = stripAnsi(pane);
         return plain.includes("Sessions 2") &&
-          plain.includes("[All workspaces]") &&
+          plain.includes("[All folders]") &&
           plain.includes("Save the workspace B transcript.");
       }, TIMEOUT);
       const allPicker = stripAnsi(await active.capturePane());
@@ -20589,7 +20589,7 @@ test.skipIf(!tmuxAvailable())(
       // The session saved at low resumes at low, with no second check.
       await active.sendKeys("C-u");
       await active.sendText("/resume");
-      await active.waitForPane((pane) => pane.includes("Sessions") && /\[(Current|All) workspaces?\]/.test(pane), TIMEOUT);
+      await active.waitForPane((pane) => pane.includes("Sessions") && /\[(Current folder|All folders)\]/.test(pane), TIMEOUT);
       await active.sendLiteralText("SEED_LOW");
       await active.waitForPane((pane) => pane.includes("Sessions 1"), TIMEOUT);
       await active.sendKeys("Enter");

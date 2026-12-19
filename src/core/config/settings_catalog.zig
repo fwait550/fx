@@ -28,7 +28,7 @@ pub const category_count = @typeInfo(Category).@"enum".field_names.len;
 pub const SettingId = enum {
     statusline_context,
     statusline_session,
-    statusline_workspace,
+    statusline_folder,
     slash_menu_categories,
     collapse_tool_calls,
     message_background,
@@ -64,7 +64,7 @@ pub const Snapshot = struct {
     permission_mode: []const u8 = "ask",
     statusline_context: bool = false,
     statusline_session: bool = false,
-    statusline_workspace: bool = false,
+    statusline_folder: bool = false,
     slash_menu_categories: bool = true,
     collapse_tool_calls: bool = false,
     message_background: bool = false,
@@ -82,7 +82,7 @@ pub const Snapshot = struct {
             .permission_mode => if (std.mem.eql(u8, self.permission_mode, "yolo")) "full access" else self.permission_mode,
             .statusline_context => onOff(self.statusline_context),
             .statusline_session => onOff(self.statusline_session),
-            .statusline_workspace => onOff(self.statusline_workspace),
+            .statusline_folder => onOff(self.statusline_folder),
             .slash_menu_categories => onOff(self.slash_menu_categories),
             .collapse_tool_calls => onOff(self.collapse_tool_calls),
             .message_background => onOff(self.message_background),
@@ -136,9 +136,9 @@ const statusline_choices_src = [_]StatuslineChoice{
         .setting = .statusline_session,
     },
     .{
-        .label = "Workspace",
-        .description = "Show the workspace path and Git branch",
-        .setting = .statusline_workspace,
+        .label = "Folder",
+        .description = "Show the folder path and Git branch",
+        .setting = .statusline_folder,
     },
 };
 
@@ -337,7 +337,7 @@ pub const Menu = struct {
 const specs_src = [_]Spec{
     .{ .id = .statusline_context, .category = .interface, .label = "Status line context", .description = "Show context usage in the status line" },
     .{ .id = .statusline_session, .category = .interface, .label = "Status line session", .description = "Show the session title in the status line" },
-    .{ .id = .statusline_workspace, .category = .interface, .label = "Status line workspace", .description = "Show the workspace path and Git branch in the status line" },
+    .{ .id = .statusline_folder, .category = .interface, .label = "Status line folder", .description = "Show the folder path and Git branch in the status line" },
     .{ .id = .slash_menu_categories, .category = .interface, .label = "Slash menu categories", .description = "Show categories and skill sources in slash-command results" },
     .{ .id = .collapse_tool_calls, .category = .interface, .label = "Collapse tool calls", .description = "Show only a summary for each group of tool calls" },
     .{ .id = .message_background, .category = .interface, .label = "Message background", .description = "Fill the background behind your sent messages" },
@@ -345,7 +345,6 @@ const specs_src = [_]Spec{
     .{ .id = .effort, .category = .agent, .label = "Reasoning effort", .description = "Control how much reasoning the model applies" },
     .{ .id = .fast_mode, .category = .agent, .label = "Fast mode", .description = "Use faster inference when the model supports it" },
     .{ .id = .ultrafast_mode, .category = .agent, .label = "Ultrafast mode", .description = "Request the highest-speed mode when the model supports it" },
-    .{ .id = .permission_mode, .category = .agent, .label = "Permission mode", .description = "Choose when fx asks before taking actions" },
     .{ .id = .session_titles, .category = .agent, .label = "Session titles", .description = "Generate a short session title from the first prompt" },
     .{ .id = .sound_level, .category = .notifications, .label = "Sound level", .description = "Choose off, on, or max sounds and terminal bells" },
     .{ .id = .prompt_history, .category = .advanced, .label = "Prompt history", .description = "Save accepted prompts and slash commands for composer history" },
@@ -353,7 +352,6 @@ const specs_src = [_]Spec{
 };
 
 const on_off_options = packed_words.pack(.{ "off", "on" });
-const permission_options = packed_words.pack(.{ "ask", "auto", "full access" });
 const sound_level_options = packed_words.pack(.{ "off", "on", "max" });
 
 pub fn filteredCount(snapshot: Snapshot, category: Category, query: []const u8) usize {
@@ -423,12 +421,12 @@ fn changeAt(snapshot: *const Snapshot, id: SettingId, option_index: usize) ?Chan
 
 fn staticOptionsFor(id: SettingId) []const u8 {
     return switch (id) {
-        .model, .effort => "",
+        .model, .effort, .permission_mode => "",
         .fast_mode,
         .ultrafast_mode,
         .statusline_context,
         .statusline_session,
-        .statusline_workspace,
+        .statusline_folder,
         .slash_menu_categories,
         .collapse_tool_calls,
         .message_background,
@@ -437,7 +435,6 @@ fn staticOptionsFor(id: SettingId) []const u8 {
         .rex_session_rename,
         => &on_off_options,
         .sound_level => &sound_level_options,
-        .permission_mode => &permission_options,
     };
 }
 
@@ -482,14 +479,14 @@ test "settings catalog projects grouped searchable preferences" {
         .fast_mode = true,
         .permission_mode = "ask",
         .statusline_context = true,
-        .statusline_workspace = false,
+        .statusline_folder = false,
         .prompt_history = true,
         .sound_level = "on",
     };
 
-    try std.testing.expectEqual(@as(usize, 15), filteredCount(snapshot, .all, ""));
+    try std.testing.expectEqual(@as(usize, 14), filteredCount(snapshot, .all, ""));
     try std.testing.expectEqual(@as(usize, 6), filteredCount(snapshot, .interface, ""));
-    try std.testing.expectEqual(@as(usize, 6), filteredCount(snapshot, .agent, ""));
+    try std.testing.expectEqual(@as(usize, 5), filteredCount(snapshot, .agent, ""));
     try std.testing.expectEqual(@as(usize, 1), filteredCount(snapshot, .notifications, ""));
     try std.testing.expectEqual(@as(usize, 2), filteredCount(snapshot, .advanced, ""));
 
@@ -506,12 +503,10 @@ test "settings catalog projects grouped searchable preferences" {
     try std.testing.expect(itemAt(snapshot, .all, "missing preference", 0) == null);
 }
 
-test "settings catalog displays legacy yolo as full access and cycles from it" {
+test "settings catalog omits the retired permission mode" {
     const snapshot: Snapshot = .{ .permission_mode = "yolo" };
-    try std.testing.expectEqualStrings("full access", snapshot.value(.permission_mode));
-    try std.testing.expectEqual(@as(usize, 2), selectedOptionIndex(&snapshot, .permission_mode).?);
-    try std.testing.expectEqualStrings("ask", cycleChange(&snapshot, .permission_mode, 1).?.value);
-    try std.testing.expectEqualStrings("auto", cycleChange(&snapshot, .permission_mode, -1).?.value);
+    try std.testing.expect(itemAt(snapshot, .all, "permission mode", 0) == null);
+    try std.testing.expect(cycleChange(&snapshot, .permission_mode, 1) == null);
 }
 
 test "settings catalog returns typed edit choices without effects" {
@@ -532,8 +527,8 @@ test "settings catalog returns typed edit choices without effects" {
     };
 
     try std.testing.expect(changeAt(&snapshot, .model, 0) == null);
-    try std.testing.expectEqual(@as(usize, 3), optionCount(&snapshot, .permission_mode));
-    try std.testing.expectEqualStrings("full access", optionAt(&snapshot, .permission_mode, 2).?);
+    try std.testing.expectEqual(@as(usize, 0), optionCount(&snapshot, .permission_mode));
+    try std.testing.expect(optionAt(&snapshot, .permission_mode, 0) == null);
     try std.testing.expectEqual(@as(usize, 3), optionCount(&snapshot, .effort));
     try std.testing.expectEqualStrings("default", optionAt(&snapshot, .effort, 0).?);
     try std.testing.expectEqualStrings("future-tier", optionAt(&snapshot, .effort, 1).?);
@@ -665,7 +660,7 @@ test "status line menu describes toggle changes without performing effects" {
 
     const disabled: Snapshot = .{
         .statusline_context = false,
-        .statusline_workspace = false,
+        .statusline_folder = false,
     };
     const enable_context = menu.selectedChange(disabled).?;
     try std.testing.expectEqual(SettingId.statusline_context, enable_context.setting);
@@ -682,9 +677,9 @@ test "status line menu describes toggle changes without performing effects" {
     try std.testing.expectEqualStrings("on", enable_session.value);
 
     try std.testing.expect(menu.move(1));
-    const enable_workspace = menu.selectedChange(enabled).?;
-    try std.testing.expectEqual(SettingId.statusline_workspace, enable_workspace.setting);
-    try std.testing.expectEqualStrings("on", enable_workspace.value);
+    const enable_folder = menu.selectedChange(enabled).?;
+    try std.testing.expectEqual(SettingId.statusline_folder, enable_folder.setting);
+    try std.testing.expectEqualStrings("on", enable_folder.value);
 
     menu.close();
     try std.testing.expect(menu.selectedChange(enabled) == null);

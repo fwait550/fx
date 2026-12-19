@@ -1,5 +1,4 @@
 const std = @import("std");
-const app_permission_runtime = @import("app_permission_runtime.zig");
 const provider_runtime = @import("provider_runtime.zig");
 const js_host_config_store = @import("../config/js_host_config_store.zig");
 const mode_registry = @import("../modes/mode_registry.zig");
@@ -14,7 +13,7 @@ const PermissionMode = types.PermissionMode;
 pub fn Runtime(comptime App: type) type {
     return struct {
         const AppAgent = if (@hasField(App, "main_agent")) @FieldType(App, "main_agent") else struct {};
-        pub fn restore(app: *App, agent: *AppAgent, modes: mode_registry.Registry) !void {
+        pub fn restore(app: *App, agent: *AppAgent, _: mode_registry.Registry) !void {
             if (comptime !runtime_profile.allows(App, .js_host_config)) return;
 
             if (try loadValue(app, "model")) |model| {
@@ -27,19 +26,6 @@ pub fn Runtime(comptime App: type) type {
                         "host_config",
                         "restore_ignored id=model reason=invalid_value err={s}",
                         .{@errorName(err)},
-                    );
-                }
-            }
-
-            if (try loadValue(app, "mode")) |mode_id| {
-                defer app.alloc.free(mode_id);
-                if (modes.lookup(mode_id)) |mode| {
-                    app_permission_runtime.Runtime(App).setMode(app, agent, mode.permission_mode);
-                } else {
-                    debug_trace.logf(
-                        "host_config",
-                        "restore_ignored id=mode reason=unknown_value",
-                        .{},
                     );
                 }
             }

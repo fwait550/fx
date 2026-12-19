@@ -499,15 +499,15 @@ function writeContextLimitFixture(root: FixtureRoot) {
     join(root.home, ".fx", "settings.json"),
     JSON.stringify({
       context_limits: {
-        project_instruction_file_bytes: 96,
-        skill_chunk_bytes: 320,
+        project_instruction_file_bytes: 32,
+        skill_description_bytes: 16,
+        skill_chunk_bytes: 240,
       },
       workspaces: {
         [root.workspace]: {
           context_limits: {
-            project_instruction_file_bytes: 32,
-            skill_description_bytes: 16,
-            skill_chunk_bytes: 240,
+            project_instruction_file_bytes: 96,
+            skill_chunk_bytes: 320,
           },
         },
       },
@@ -2444,7 +2444,7 @@ describe("gateway stream lifecycle", () => {
     }
   }, 60_000);
 
-  test("source context limits reach ask with workspace precedence, complete skill blocking, and CLI off", async () => {
+  test("source context limits reach ask from the profile, block oversized skills, and respect CLI off", async () => {
     const root = createFixtureRoot("source-context-limits-ask");
     writeContextLimitFixture(root);
     const tracePath = join(root.root, "trace.log");
@@ -2457,7 +2457,6 @@ describe("gateway stream lifecycle", () => {
         [
           "ask",
           "--json",
-          "--auto",
           "--no-save",
           "$oversized-context apply the explicitly invoked skill.",
         ],
@@ -2483,7 +2482,7 @@ describe("gateway stream lifecycle", () => {
         expect(notice.text).not.toMatch(/\n$/);
       }
       expect(limited.stderr).toContain('name="skill_chunk_bytes" action="blocked"');
-      expect(limited.stderr).toContain("limit set in this workspace's settings");
+      expect(limited.stderr).toContain("limit set in your settings");
       expect(limited.stderr).not.toContain("source=workspace settings");
       expect(gateway.requestCount()).toBe(1);
       const limitedPrompt = promptText(gateway.requests[0]!.body);
@@ -2509,7 +2508,6 @@ describe("gateway stream lifecycle", () => {
           "skill_chunk_bytes=off",
           "ask",
           "--json",
-          "--auto",
           "--no-save",
           "$oversized-context apply the explicitly invoked skill again.",
         ],
@@ -2544,7 +2542,6 @@ describe("gateway stream lifecycle", () => {
         [
           "ask",
           "--json",
-          "--auto",
           "--no-save",
           "Do not use the oversized-context skill; only acknowledge the request.",
         ],
@@ -2978,9 +2975,9 @@ describe("gateway stream lifecycle", () => {
       writeLargeSkillCatalog(root.workspace);
       const settingsPath = join(root.home, ".fx", "settings.json");
       const settings = JSON.parse(readFileSync(settingsPath, "utf8"));
-      settings.workspaces[root.workspace].context_limits.skill_description_bytes = 1_024;
+      settings.context_limits.skill_description_bytes = 1_024;
       // Small enough that the toolbox menu shortens to fit, and says so.
-      settings.workspaces[root.workspace].context_limits.skill_catalog_bytes = 600;
+      settings.context_limits.skill_catalog_bytes = 600;
       writeFileSync(settingsPath, JSON.stringify(settings));
       const tracePath = join(root.root, "trace.log");
       const stderrPath = join(root.root, "stderr.log");

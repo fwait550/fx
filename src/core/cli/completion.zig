@@ -215,7 +215,7 @@ fn buildModel(arena: Allocator, registry: command_specs.TopLevelRegistry, launch
         try addSubcommands(&model, arena, registry, token, registry.specSubcommands(spec));
     }
 
-    // The launch flags' values, such as `--permission-mode`'s, also complete
+    // The launch flags' values, such as `--provider`'s, also complete
     // the same flags written before the command.
     var launch_model: Model = .{};
     var scratch: Node = .{ .path = "" };
@@ -445,8 +445,8 @@ test "a flag's fixed values come from its list or its placeholder" {
     const period = try fixedValues(arena, .{ .flag = "--period <today|7d|month>", .description = "" });
     try std.testing.expectEqual(@as(usize, 3), period.len);
     try std.testing.expectEqualStrings("7d", period[1]);
-    const listed = try fixedValues(arena, .{ .flag = "--permission-mode <mode>", .description = "", .values = &.{ "ask", "auto" } });
-    try std.testing.expectEqualStrings("auto", listed[1]);
+    const listed = try fixedValues(arena, .{ .flag = "--provider <name>", .description = "", .values = &.{ "gateway", "codex" } });
+    try std.testing.expectEqualStrings("codex", listed[1]);
     try std.testing.expectEqual(@as(usize, 0), (try fixedValues(arena, .{ .flag = "--limit <1-100>", .description = "" })).len);
     try std.testing.expectEqual(@as(usize, 0), (try fixedValues(arena, .{ .flag = "--model <id>", .description = "" })).len);
     const resume_values = try placeholderValues(arena, "--resume [last|<id>|<folder>]");
@@ -473,9 +473,9 @@ test "the model follows subcommands, keeps parent flags, and marks setting-key p
         .specs = &specs,
         .description = "",
         .interactive_hint = "",
-        .flags = &.{.{ .usage = "--permission-mode <mode>", .description = "Set the mode" }},
+        .flags = &.{.{ .usage = "--provider <name>", .description = "Set the provider" }},
     });
-    const launch = command_specs.packOptions(&.{.{ .flag = "--permission-mode <mode>", .description = "", .values = &.{ "ask", "auto" } }});
+    const launch = command_specs.packOptions(&.{.{ .flag = "--provider <name>", .description = "", .values = &.{ "gateway", "codex" } }});
     const model = try buildModel(arena, registry, launch);
 
     var get: ?Node = null;
@@ -488,14 +488,19 @@ test "the model follows subcommands, keeps parent flags, and marks setting-key p
     // A word offers its own flags and --help, not its parent's.
     try std.testing.expectEqual(@as(usize, 1), get.?.flags.items.len);
     try std.testing.expectEqualStrings("--help", reset.?.flags.items[0].name);
-    try std.testing.expect(contains(model.value_flags.items, "--permission-mode"));
-    try std.testing.expectEqualStrings("auto", model.values.items[0].values[1]);
+    try std.testing.expect(contains(model.value_flags.items, "--provider"));
+    try std.testing.expectEqualStrings("codex", model.values.items[0].values[1]);
     try std.testing.expect(contains(model.setting_keys.items, "status_line.context"));
     try std.testing.expect(!contains(model.setting_keys.items, "notifications.turn_end"));
     try std.testing.expect(!contains(model.setting_keys.items, "models"));
     try std.testing.expect(contains(model.settable_keys.items, "fast_mode"));
-    try std.testing.expect(contains(model.setting_keys.items, "permission_mode"));
-    try std.testing.expect(!contains(model.settable_keys.items, "permission_mode"));
+    try std.testing.expect(contains(model.setting_keys.items, "provider"));
+    try std.testing.expect(!contains(model.settable_keys.items, "provider"));
+    try std.testing.expect(contains(model.setting_keys.items, "status_line.folder"));
+    for ([_][]const u8{ "status_line.workspace", "permission_mode", "review_model", "yolo_acknowledged", "workspaces", "additional_directories" }) |retired| {
+        try std.testing.expect(!contains(model.setting_keys.items, retired));
+        try std.testing.expect(!contains(model.settable_keys.items, retired));
+    }
 }
 
 test "a registry without child cooperation leaves session current, info, and status out of completion, and keeps the other words" {
@@ -508,7 +513,7 @@ test "a registry without child cooperation leaves session current, info, and sta
         .usage = "session",
         .summary = "Inspect saved sessions",
         .subcommands = &.{
-            .{ .usage = "last", .description = "Inspect the current workspace session" },
+            .{ .usage = "last", .description = "Inspect the latest session for this folder" },
             .{ .usage = "current", .description = "Inspect this command's session" },
             .{ .usage = "info", .description = "Ask the live session" },
             .{ .usage = "status TEXT", .description = "Set the command's status line" },
@@ -518,9 +523,9 @@ test "a registry without child cooperation leaves session current, info, and sta
         .specs = &specs,
         .description = "",
         .interactive_hint = "",
-        .flags = &.{.{ .usage = "--permission-mode <mode>", .description = "Set the mode" }},
+        .flags = &.{.{ .usage = "--provider <name>", .description = "Set the provider" }},
     });
-    const launch = command_specs.packOptions(&.{.{ .flag = "--permission-mode <mode>", .description = "", .values = &.{ "ask", "auto" } }});
+    const launch = command_specs.packOptions(&.{.{ .flag = "--provider <name>", .description = "", .values = &.{ "gateway", "codex" } }});
     for ([_]bool{ false, true }) |dark| {
         const model = try buildModel(arena, if (dark) registry.withoutChildCooperation() else registry, launch);
         var last = false;

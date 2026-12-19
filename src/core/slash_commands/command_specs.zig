@@ -22,7 +22,6 @@ pub const TopLevelKind = enum {
     login,
     logout,
     status,
-    permissions,
     mcp,
     slack,
     models,
@@ -32,11 +31,9 @@ pub const TopLevelKind = enum {
     session,
     sessions,
     @"resume",
-    credits,
     usage,
     upgrade,
     replay,
-    workspace,
     config,
     theme,
     completion,
@@ -61,34 +58,23 @@ pub const SlashKind = enum {
     logout,
     provider,
     status,
-    image,
-    images,
     model,
     effort,
-    permissions,
-    allowlist,
     stats,
     usage,
     undo,
     mcp,
     hook,
-    trust,
     mods,
     skills,
-    copy,
-    feedback,
-    trace,
     compact,
     settings,
-    credits,
-    paste,
     fast,
     ultrafast,
     statusline,
     notifications,
     theme,
-    workspace,
-    shell,
+    reload,
     sandbox,
     monitor,
     version,
@@ -840,12 +826,7 @@ pub const SlashPresentationCategory = enum {
     account,
     model,
     appearance,
-    security,
-    workspace,
-    media,
-    agents,
     extensions,
-    product,
 
     pub fn label(self: SlashPresentationCategory) []const u8 {
         return switch (self) {
@@ -854,12 +835,7 @@ pub const SlashPresentationCategory = enum {
             .account => "Account",
             .model => "Model",
             .appearance => "Appearance",
-            .security => "Security",
-            .workspace => "Workspace",
-            .media => "Media",
-            .agents => "Agents",
             .extensions => "Extensions",
-            .product => "Product",
         };
     }
 };
@@ -1489,9 +1465,26 @@ fn nthSlashCommandCompletionMatch(registry: SlashRegistry, prefix: []const u8, n
     return .{ .spec = spec, .command = matchedCompletionCommand(registry, spec.*, prefix) orelse return null };
 }
 
+/// Removed names stay reserved so arguments, including pasted text, never
+/// become a prompt or a same-named skill when the command leaves the menu.
+pub fn removedSlashNotice(text: []const u8) ?[]const u8 {
+    if (text.len == 0 or text[0] != '/') return null;
+    const name = text[0 .. std.mem.findAny(u8, text, &std.ascii.whitespace) orelse text.len];
+    if (std.ascii.eqlIgnoreCase(name, "/setup")) return "/setup was removed; use /provider";
+    if (std.ascii.eqlIgnoreCase(name, "/shell")) return "Use /reload shell to reload shell startup files.";
+    for ([_][]const u8{
+        "/image",   "/img",     "/images", "/paste",     "/copy",        "/feedback",  "/trace",
+        "/credits", "/balance", "/trust",  "/workspace", "/permissions", "/allowlist",
+    }) |removed| {
+        if (std.ascii.eqlIgnoreCase(name, removed)) return "This command was removed. Try /help.";
+    }
+    return null;
+}
+
 pub fn slashCompletionPrefix(registry: SlashRegistry, input: []const u8) ?[]const u8 {
     const prefix = std.mem.trimStart(u8, input, " \t\r\n");
     if (prefix.len == 0 or prefix[0] != '/') return null;
+    if (removedSlashNotice(prefix) != null) return null;
 
     const command_end = std.mem.findAny(u8, prefix, " \t\r\n") orelse return prefix;
     const spec = registry.lookup(prefix[0..command_end]) orelse return prefix;
@@ -1506,6 +1499,9 @@ pub fn slashCompletionPrefix(registry: SlashRegistry, input: []const u8) ?[]cons
 /// name` stays a title even though every word of it matches `/rename`.
 /// Borrows `text` or the registry.
 pub fn resolveSlashSubmission(registry: SlashRegistry, text: []const u8, selected_index: usize) []const u8 {
+    if (removedSlashNotice(text) != null) return text;
+    // Tab can complete the target, but Enter requires an explicit shell argument.
+    if (argCompletionPrefix(text, "/reload") != null) return text;
     const count = slashCompletionCount(registry, text);
     if (count == 0) return text;
     const completion = nthSlashCompletion(registry, text, selected_index % count) orelse return text;
@@ -1531,20 +1527,14 @@ pub fn slashCompletionCount(registry: SlashRegistry, prefix: []const u8) usize {
     if (runtimeArgQuery(registry, prefix)) |query| {
         return runtimeArgFilter(query).count();
     }
-    if (allowlistArgCompletionPrefix(prefix)) |query| {
-        return allowlistArgCompletionCount(query);
-    }
     if (statuslineArgCompletionPrefix(prefix)) |query| {
         return statuslineArgCompletionCount(query);
     }
     if (notificationsArgCompletionPrefix(prefix)) |query| {
         return notificationsArgCompletionCount(query);
     }
-    if (permissionsArgCompletionPrefix(prefix)) |query| {
-        return permissionsArgCompletionCount(query);
-    }
-    if (workspaceArgCompletionPrefix(prefix)) |query| {
-        return workspaceArgCompletionCount(query);
+    if (argCompletionPrefix(prefix, "/reload")) |query| {
+        return argCompletionCount(&reload_arg_completions, "/reload ".len, query);
     }
     if (prefix.len == 0 or prefix[0] != '/') return 0;
     return slashCommandRanking(registry, prefix).count();
@@ -1554,20 +1544,14 @@ pub fn nthSlashCompletion(registry: SlashRegistry, prefix: []const u8, n: usize)
     if (runtimeArgQuery(registry, prefix)) |query| {
         return (nthRuntimeArg(query, n) orelse return null).full;
     }
-    if (allowlistArgCompletionPrefix(prefix)) |query| {
-        return nthAllowlistArgCompletion(query, n);
-    }
     if (statuslineArgCompletionPrefix(prefix)) |query| {
         return nthStatuslineArgCompletion(query, n);
     }
     if (notificationsArgCompletionPrefix(prefix)) |query| {
         return nthNotificationsArgCompletion(query, n);
     }
-    if (permissionsArgCompletionPrefix(prefix)) |query| {
-        return nthPermissionsArgCompletion(query, n);
-    }
-    if (workspaceArgCompletionPrefix(prefix)) |query| {
-        return nthWorkspaceArgCompletion(query, n);
+    if (argCompletionPrefix(prefix, "/reload")) |query| {
+        return nthArgCompletion(&reload_arg_completions, "/reload ".len, query, n);
     }
     if (prefix.len == 0 or prefix[0] != '/') return null;
     return (nthSlashCommandCompletionMatch(registry, prefix, n) orelse return null).command;
@@ -1582,9 +1566,7 @@ pub fn argCompletionAnchor(prefix: []const u8) usize {
     if (statuslineArgCompletionPrefix(prefix) != null) return "/statusline ".len;
     if (notificationsArgCompletionPrefix(prefix) != null) return "/sound ".len;
     if (themeArgCompletionPrefix(prefix) != null) return "/theme ".len;
-    if (permissionsArgCompletionPrefix(prefix) != null) return "/permissions ".len;
-    if (workspaceArgCompletionPrefix(prefix) != null) return "/workspace ".len;
-    if (allowlistArgCompletionAnchor(prefix)) |anchor| return anchor;
+    if (argCompletionPrefix(prefix, "/reload") != null) return "/reload ".len;
     return 0;
 }
 
@@ -1597,20 +1579,15 @@ pub fn nthSlashCompletionLabel(registry: SlashRegistry, prefix: []const u8, n: u
         const entry = nthRuntimeArg(query, n) orelse return null;
         return entry.full[runtimeArgCommand(query.group).len + 1 ..];
     }
-    if (allowlistArgCompletionPrefix(prefix)) |query| {
-        return nthAllowlistArgLabel(query, n);
-    }
     if (statuslineArgCompletionPrefix(prefix)) |query| {
         return nthStatuslineArgLabel(query, n);
     }
     if (notificationsArgCompletionPrefix(prefix)) |query| {
         return nthNotificationsArgLabel(query, n);
     }
-    if (permissionsArgCompletionPrefix(prefix)) |query| {
-        return nthPermissionsArgLabel(query, n);
-    }
-    if (workspaceArgCompletionPrefix(prefix)) |query| {
-        return nthWorkspaceArgLabel(query, n);
+    if (argCompletionPrefix(prefix, "/reload") != null) {
+        const full = nthSlashCompletion(registry, prefix, n) orelse return null;
+        return full["/reload ".len..];
     }
     return nthSlashCompletion(registry, prefix, n);
 }
@@ -1625,11 +1602,9 @@ pub fn nthSlashCompletionDescription(registry: SlashRegistry, prefix: []const u8
     if (runtimeArgQuery(registry, prefix)) |query| {
         return (nthRuntimeArg(query, n) orelse return null).description;
     }
-    if (allowlistArgCompletionPrefix(prefix) != null) return null;
     if (statuslineArgCompletionPrefix(prefix) != null) return null;
     if (notificationsArgCompletionPrefix(prefix) != null) return null;
-    if (permissionsArgCompletionPrefix(prefix) != null) return null;
-    if (workspaceArgCompletionPrefix(prefix) != null) return null;
+    if (argCompletionPrefix(prefix, "/reload") != null) return null;
     if (prefix.len == 0 or prefix[0] != '/') return null;
     const matched = nthSlashCommandCompletionMatch(registry, prefix, n) orelse return null;
     return registry.completionDescription(matched.spec.*);
@@ -1642,9 +1617,6 @@ pub fn nthSlashCompletionCategory(registry: SlashRegistry, prefix: []const u8, n
 }
 
 pub fn slashCompletionHasArgs(registry: SlashRegistry, command: []const u8) bool {
-    if (allowlistCompletionHasArgs(command)) return true;
-    if (std.mem.eql(u8, command, "/workspace add") or
-        std.mem.eql(u8, command, "/workspace remove")) return true;
     for (registry.commands) |spec| {
         if (registry.hidesFromMenu(spec)) continue;
         if (std.mem.eql(u8, registry.commandText(spec), command)) return spec.has_args;
@@ -1656,56 +1628,10 @@ pub fn slashCompletionHasArgs(registry: SlashRegistry, command: []const u8) bool
     return false;
 }
 
-fn allowlistCompletionHasArgs(command: []const u8) bool {
-    const completions_with_more_args = packWords(.{
-        "/allowlist add",
-        "/allowlist remove",
-        "/allowlist reset",
-        "/allowlist view",
-        "/allowlist workspace",
-        "/allowlist global",
-        "/allowlist workspace add",
-        "/allowlist workspace remove",
-        "/allowlist workspace reset",
-        "/allowlist global add",
-        "/allowlist global remove",
-        "/allowlist global reset",
-        "/allowlist add command",
-        "/allowlist add tool",
-        "/allowlist add url",
-        "/allowlist add web-fetch-domain",
-        "/allowlist remove command",
-        "/allowlist remove tool",
-        "/allowlist remove url",
-        "/allowlist remove web-fetch-domain",
-        "/allowlist workspace add command",
-        "/allowlist workspace add tool",
-        "/allowlist workspace add url",
-        "/allowlist workspace add web-fetch-domain",
-        "/allowlist workspace remove command",
-        "/allowlist workspace remove tool",
-        "/allowlist workspace remove url",
-        "/allowlist workspace remove web-fetch-domain",
-        "/allowlist global add command",
-        "/allowlist global add tool",
-        "/allowlist global add url",
-        "/allowlist global add web-fetch-domain",
-        "/allowlist global remove command",
-        "/allowlist global remove tool",
-        "/allowlist global remove url",
-        "/allowlist global remove web-fetch-domain",
-    });
-    var iter: PackedWordIter = .{ .bytes = &completions_with_more_args };
-    while (iter.next()) |completion| {
-        if (std.mem.eql(u8, command, completion)) return true;
-    }
-    return false;
-}
-
 const statusline_arg_completions = packWords(.{
     "/statusline context",
     "/statusline session",
-    "/statusline workspace",
+    "/statusline folder",
 });
 
 const notifications_arg_completions = packWords(.{
@@ -1714,119 +1640,7 @@ const notifications_arg_completions = packWords(.{
     "/sound max",
 });
 
-const permissions_arg_completions = packWords(.{
-    "/permissions ask",
-    "/permissions auto",
-    "/permissions remember",
-    "/permissions revoke",
-    "/permissions full-access",
-    "/permissions reset",
-});
-
-const workspace_arg_completions = packWords(.{
-    "/workspace list",
-    "/workspace add",
-    "/workspace remove",
-    "/workspace clear",
-});
-
-const allowlist_action_completions = packWords(.{
-    "/allowlist view",
-    "/allowlist add",
-    "/allowlist remove",
-    "/allowlist reset",
-    "/allowlist workspace",
-    "/allowlist global",
-});
-
-const allowlist_view_completions = packWords(.{
-    "/allowlist view effective",
-    "/allowlist view workspace",
-    "/allowlist view global",
-});
-
-const allowlist_scoped_action_suffixes = [_][]const u8{
-    "add",
-    "remove",
-    "reset",
-};
-
-const allowlist_add_kind_source = [_][]const u8{
-    "/allowlist add command",
-    "/allowlist add tool",
-    "/allowlist add url",
-    "/allowlist add web-fetch-domain",
-};
-const allowlist_add_kind_completions = packWords(allowlist_add_kind_source);
-
-const allowlist_remove_kind_source = [_][]const u8{
-    "/allowlist remove command",
-    "/allowlist remove tool",
-    "/allowlist remove url",
-    "/allowlist remove web-fetch-domain",
-};
-const allowlist_remove_kind_completions = packWords(allowlist_remove_kind_source);
-
-const allowlist_reset_scope_source = [_][]const u8{
-    "/allowlist reset commands",
-    "/allowlist reset tools",
-    "/allowlist reset urls",
-    "/allowlist reset web-fetch-domains",
-    "/allowlist reset all",
-};
-const allowlist_reset_scope_completions = packWords(allowlist_reset_scope_source);
-
-const allowlist_add_tool_source = [_][]const u8{
-    "/allowlist add tool read_file",
-    "/allowlist add tool write_file",
-    "/allowlist add tool edit_file",
-    "/allowlist add tool glob_files",
-    "/allowlist add tool grep_files",
-    "/allowlist add tool skill",
-    "/allowlist add tool install_skill",
-    "/allowlist add tool subagent",
-};
-const allowlist_add_tool_completions = packWords(allowlist_add_tool_source);
-
-const allowlist_remove_tool_source = [_][]const u8{
-    "/allowlist remove tool read_file",
-    "/allowlist remove tool write_file",
-    "/allowlist remove tool edit_file",
-    "/allowlist remove tool glob_files",
-    "/allowlist remove tool grep_files",
-    "/allowlist remove tool skill",
-    "/allowlist remove tool install_skill",
-    "/allowlist remove tool subagent",
-};
-const allowlist_remove_tool_completions = packWords(allowlist_remove_tool_source);
-
-fn scopedAllowlistCompletions(
-    comptime scope: []const u8,
-    comptime source: anytype,
-) [source.len][]const u8 {
-    var result: [source.len][]const u8 = undefined;
-    inline for (source, 0..) |completion, idx| {
-        const suffix = if (std.mem.startsWith(u8, completion, "/allowlist "))
-            completion["/allowlist ".len..]
-        else
-            completion;
-        result[idx] = std.fmt.comptimePrint("/allowlist {s} {s}", .{ scope, suffix });
-    }
-    return result;
-}
-
-const allowlist_workspace_action_completions = packWords(scopedAllowlistCompletions("workspace", allowlist_scoped_action_suffixes));
-const allowlist_global_action_completions = packWords(scopedAllowlistCompletions("global", allowlist_scoped_action_suffixes));
-const allowlist_workspace_add_kind_completions = packWords(scopedAllowlistCompletions("workspace", allowlist_add_kind_source));
-const allowlist_global_add_kind_completions = packWords(scopedAllowlistCompletions("global", allowlist_add_kind_source));
-const allowlist_workspace_remove_kind_completions = packWords(scopedAllowlistCompletions("workspace", allowlist_remove_kind_source));
-const allowlist_global_remove_kind_completions = packWords(scopedAllowlistCompletions("global", allowlist_remove_kind_source));
-const allowlist_workspace_reset_scope_completions = packWords(scopedAllowlistCompletions("workspace", allowlist_reset_scope_source));
-const allowlist_global_reset_scope_completions = packWords(scopedAllowlistCompletions("global", allowlist_reset_scope_source));
-const allowlist_workspace_add_tool_completions = packWords(scopedAllowlistCompletions("workspace", allowlist_add_tool_source));
-const allowlist_global_add_tool_completions = packWords(scopedAllowlistCompletions("global", allowlist_add_tool_source));
-const allowlist_workspace_remove_tool_completions = packWords(scopedAllowlistCompletions("workspace", allowlist_remove_tool_source));
-const allowlist_global_remove_tool_completions = packWords(scopedAllowlistCompletions("global", allowlist_remove_tool_source));
+const reload_arg_completions = packWords(.{"/reload shell"});
 
 /// `/mcp` completes the MCP verbs and server names.
 fn mcpVerbsOn() bool {
@@ -1893,18 +1707,6 @@ fn argCompletionPrefix(prefix: []const u8, command: []const u8) ?[]const u8 {
     return std.mem.trim(u8, prefix[command.len..], " \t");
 }
 
-fn rawArgCompletionPrefix(prefix: []const u8, command: []const u8) ?[]const u8 {
-    if (!std.mem.startsWith(u8, prefix, command)) return null;
-    if (prefix.len == command.len) return null;
-    const boundary = prefix[command.len];
-    if (boundary != ' ' and boundary != '\t') return null;
-    return std.mem.trimStart(u8, prefix[command.len..], " \t");
-}
-
-fn allowlistArgCompletionPrefix(prefix: []const u8) ?[]const u8 {
-    return rawArgCompletionPrefix(prefix, "/allowlist");
-}
-
 fn statuslineArgCompletionPrefix(prefix: []const u8) ?[]const u8 {
     return argCompletionPrefix(prefix, "/statusline");
 }
@@ -1915,14 +1717,6 @@ fn notificationsArgCompletionPrefix(prefix: []const u8) ?[]const u8 {
 
 pub fn themeArgCompletionPrefix(prefix: []const u8) ?[]const u8 {
     return argCompletionPrefix(prefix, "/theme");
-}
-
-fn permissionsArgCompletionPrefix(prefix: []const u8) ?[]const u8 {
-    return argCompletionPrefix(prefix, "/permissions");
-}
-
-fn workspaceArgCompletionPrefix(prefix: []const u8) ?[]const u8 {
-    return argCompletionPrefix(prefix, "/workspace");
 }
 
 fn argCompletionCount(completions: []const u8, command_with_space_len: usize, query: []const u8) usize {
@@ -1940,19 +1734,6 @@ fn statuslineArgCompletionCount(query: []const u8) usize {
 
 fn notificationsArgCompletionCount(query: []const u8) usize {
     return argCompletionCount(&notifications_arg_completions, "/sound ".len, query);
-}
-
-fn permissionsArgCompletionCount(query: []const u8) usize {
-    return argCompletionCount(&permissions_arg_completions, "/permissions ".len, query);
-}
-
-fn workspaceArgCompletionCount(query: []const u8) usize {
-    return argCompletionCount(&workspace_arg_completions, "/workspace ".len, query);
-}
-
-fn allowlistArgCompletionCount(query: []const u8) usize {
-    const state = allowlistArgCompletionState(query);
-    return argCompletionCount(state.completions, state.label_offset, state.query);
 }
 
 fn nthArgCompletion(completions: []const u8, command_with_space_len: usize, query: []const u8, n: usize) ?[]const u8 {
@@ -1984,280 +1765,9 @@ fn nthNotificationsArgLabel(query: []const u8, n: usize) ?[]const u8 {
     return full["/sound ".len..];
 }
 
-fn nthPermissionsArgCompletion(query: []const u8, n: usize) ?[]const u8 {
-    return nthArgCompletion(&permissions_arg_completions, "/permissions ".len, query, n);
-}
-
-fn nthPermissionsArgLabel(query: []const u8, n: usize) ?[]const u8 {
-    const full = nthPermissionsArgCompletion(query, n) orelse return null;
-    return full["/permissions ".len..];
-}
-
-fn nthWorkspaceArgCompletion(query: []const u8, n: usize) ?[]const u8 {
-    return nthArgCompletion(&workspace_arg_completions, "/workspace ".len, query, n);
-}
-
-fn nthWorkspaceArgLabel(query: []const u8, n: usize) ?[]const u8 {
-    const full = nthWorkspaceArgCompletion(query, n) orelse return null;
-    return full["/workspace ".len..];
-}
-
-fn nthAllowlistArgCompletion(query: []const u8, n: usize) ?[]const u8 {
-    const state = allowlistArgCompletionState(query);
-    return nthArgCompletion(state.completions, state.label_offset, state.query, n);
-}
-
-fn nthAllowlistArgLabel(query: []const u8, n: usize) ?[]const u8 {
-    const state = allowlistArgCompletionState(query);
-    const full = nthArgCompletion(state.completions, state.label_offset, state.query, n) orelse return null;
-    return full[state.label_offset..];
-}
-
 fn argCompletionMatches(completion: []const u8, command_with_space_len: usize, query: []const u8) bool {
     const arg = completion[command_with_space_len..];
     return query.len == 0 or std.ascii.startsWithIgnoreCase(arg, query);
-}
-
-const AllowlistArgCompletionState = struct {
-    completions: []const u8,
-    label_offset: usize,
-    query: []const u8,
-};
-
-fn allowlistArgCompletionState(query: []const u8) AllowlistArgCompletionState {
-    const split = splitAllowlistArgQuery(query);
-    if (split.has_rest) {
-        if (std.ascii.eqlIgnoreCase(split.word, "view")) {
-            return .{
-                .completions = &allowlist_view_completions,
-                .label_offset = "/allowlist view ".len,
-                .query = split.rest,
-            };
-        }
-        if (std.ascii.eqlIgnoreCase(split.word, "workspace")) {
-            return scopedAllowlistArgCompletionState(.workspace, split.rest);
-        }
-        if (std.ascii.eqlIgnoreCase(split.word, "global")) {
-            return scopedAllowlistArgCompletionState(.global, split.rest);
-        }
-        if (std.ascii.eqlIgnoreCase(split.word, "add")) {
-            if (allowlistToolArgQuery(split.rest)) |tool_query| {
-                return .{
-                    .completions = &allowlist_add_tool_completions,
-                    .label_offset = "/allowlist add tool ".len,
-                    .query = tool_query,
-                };
-            }
-            return .{
-                .completions = &allowlist_add_kind_completions,
-                .label_offset = "/allowlist add ".len,
-                .query = split.rest,
-            };
-        }
-        if (std.ascii.eqlIgnoreCase(split.word, "remove")) {
-            if (allowlistToolArgQuery(split.rest)) |tool_query| {
-                return .{
-                    .completions = &allowlist_remove_tool_completions,
-                    .label_offset = "/allowlist remove tool ".len,
-                    .query = tool_query,
-                };
-            }
-            return .{
-                .completions = &allowlist_remove_kind_completions,
-                .label_offset = "/allowlist remove ".len,
-                .query = split.rest,
-            };
-        }
-        if (std.ascii.eqlIgnoreCase(split.word, "reset")) {
-            return .{
-                .completions = &allowlist_reset_scope_completions,
-                .label_offset = "/allowlist reset ".len,
-                .query = split.rest,
-            };
-        }
-        return .{ .completions = &.{}, .label_offset = "/allowlist ".len, .query = "" };
-    }
-
-    return .{
-        .completions = &allowlist_action_completions,
-        .label_offset = "/allowlist ".len,
-        .query = split.word,
-    };
-}
-
-const AllowlistCompletionScope = enum {
-    workspace,
-    global,
-};
-
-fn scopedAllowlistArgCompletionState(
-    scope: AllowlistCompletionScope,
-    query: []const u8,
-) AllowlistArgCompletionState {
-    const scope_label = @tagName(scope);
-    const split = splitAllowlistArgQuery(query);
-    if (!split.has_rest) {
-        return switch (scope) {
-            .workspace => .{
-                .completions = &allowlist_workspace_action_completions,
-                .label_offset = "/allowlist workspace ".len,
-                .query = split.word,
-            },
-            .global => .{
-                .completions = &allowlist_global_action_completions,
-                .label_offset = "/allowlist global ".len,
-                .query = split.word,
-            },
-        };
-    }
-
-    if (std.ascii.eqlIgnoreCase(split.word, "add")) {
-        if (allowlistToolArgQuery(split.rest)) |tool_query| {
-            return switch (scope) {
-                .workspace => .{
-                    .completions = &allowlist_workspace_add_tool_completions,
-                    .label_offset = "/allowlist workspace add tool ".len,
-                    .query = tool_query,
-                },
-                .global => .{
-                    .completions = &allowlist_global_add_tool_completions,
-                    .label_offset = "/allowlist global add tool ".len,
-                    .query = tool_query,
-                },
-            };
-        }
-        return switch (scope) {
-            .workspace => .{
-                .completions = &allowlist_workspace_add_kind_completions,
-                .label_offset = "/allowlist workspace add ".len,
-                .query = split.rest,
-            },
-            .global => .{
-                .completions = &allowlist_global_add_kind_completions,
-                .label_offset = "/allowlist global add ".len,
-                .query = split.rest,
-            },
-        };
-    }
-    if (std.ascii.eqlIgnoreCase(split.word, "remove")) {
-        if (allowlistToolArgQuery(split.rest)) |tool_query| {
-            return switch (scope) {
-                .workspace => .{
-                    .completions = &allowlist_workspace_remove_tool_completions,
-                    .label_offset = "/allowlist workspace remove tool ".len,
-                    .query = tool_query,
-                },
-                .global => .{
-                    .completions = &allowlist_global_remove_tool_completions,
-                    .label_offset = "/allowlist global remove tool ".len,
-                    .query = tool_query,
-                },
-            };
-        }
-        return switch (scope) {
-            .workspace => .{
-                .completions = &allowlist_workspace_remove_kind_completions,
-                .label_offset = "/allowlist workspace remove ".len,
-                .query = split.rest,
-            },
-            .global => .{
-                .completions = &allowlist_global_remove_kind_completions,
-                .label_offset = "/allowlist global remove ".len,
-                .query = split.rest,
-            },
-        };
-    }
-    if (std.ascii.eqlIgnoreCase(split.word, "reset")) {
-        return switch (scope) {
-            .workspace => .{
-                .completions = &allowlist_workspace_reset_scope_completions,
-                .label_offset = "/allowlist workspace reset ".len,
-                .query = split.rest,
-            },
-            .global => .{
-                .completions = &allowlist_global_reset_scope_completions,
-                .label_offset = "/allowlist global reset ".len,
-                .query = split.rest,
-            },
-        };
-    }
-    return .{
-        .completions = &.{},
-        .label_offset = "/allowlist ".len + scope_label.len + 1,
-        .query = "",
-    };
-}
-
-fn allowlistArgCompletionAnchor(prefix: []const u8) ?usize {
-    const query = allowlistArgCompletionPrefix(prefix) orelse return null;
-    const split = splitAllowlistArgQuery(query);
-    if (!split.has_rest) return "/allowlist ".len;
-    if (std.ascii.eqlIgnoreCase(split.word, "view")) return "/allowlist view ".len;
-    if (std.ascii.eqlIgnoreCase(split.word, "workspace")) {
-        return scopedAllowlistArgCompletionAnchor(.workspace, split.rest);
-    }
-    if (std.ascii.eqlIgnoreCase(split.word, "global")) {
-        return scopedAllowlistArgCompletionAnchor(.global, split.rest);
-    }
-    if (std.ascii.eqlIgnoreCase(split.word, "add")) {
-        if (allowlistToolArgQuery(split.rest) != null) return "/allowlist add tool ".len;
-        return "/allowlist add ".len;
-    }
-    if (std.ascii.eqlIgnoreCase(split.word, "remove")) {
-        if (allowlistToolArgQuery(split.rest) != null) return "/allowlist remove tool ".len;
-        return "/allowlist remove ".len;
-    }
-    if (std.ascii.eqlIgnoreCase(split.word, "reset")) return "/allowlist reset ".len;
-    return "/allowlist ".len;
-}
-
-fn scopedAllowlistArgCompletionAnchor(
-    scope: AllowlistCompletionScope,
-    query: []const u8,
-) usize {
-    const split = splitAllowlistArgQuery(query);
-    const base = switch (scope) {
-        .workspace => "/allowlist workspace ",
-        .global => "/allowlist global ",
-    };
-    if (!split.has_rest) return base.len;
-    if (std.ascii.eqlIgnoreCase(split.word, "add")) {
-        if (allowlistToolArgQuery(split.rest) != null) return base.len + "add tool ".len;
-        return base.len + "add ".len;
-    }
-    if (std.ascii.eqlIgnoreCase(split.word, "remove")) {
-        if (allowlistToolArgQuery(split.rest) != null) return base.len + "remove tool ".len;
-        return base.len + "remove ".len;
-    }
-    if (std.ascii.eqlIgnoreCase(split.word, "reset")) return base.len + "reset ".len;
-    return base.len;
-}
-
-fn allowlistToolArgQuery(query: []const u8) ?[]const u8 {
-    const split = splitAllowlistArgQuery(query);
-    if (!split.has_rest) return null;
-    if (!std.ascii.eqlIgnoreCase(split.word, "tool")) return null;
-    return split.rest;
-}
-
-const AllowlistArgQuery = struct {
-    word: []const u8,
-    rest: []const u8,
-    has_rest: bool,
-};
-
-fn splitAllowlistArgQuery(query: []const u8) AllowlistArgQuery {
-    const trimmed_start = std.mem.trimStart(u8, query, " \t");
-    for (trimmed_start, 0..) |c, idx| {
-        if (c == ' ' or c == '\t') {
-            return .{
-                .word = trimmed_start[0..idx],
-                .rest = std.mem.trimStart(u8, trimmed_start[idx + 1 ..], " \t"),
-                .has_rest = true,
-            };
-        }
-    }
-    return .{ .word = trimmed_start, .rest = "", .has_rest = false };
 }
 
 fn renderSlashEntries(alloc: Allocator, registry: SlashRegistry, welcome_only: bool) ![]u8 {
@@ -2585,9 +2095,9 @@ test "top-level matcher recognizes help aliases" {
 }
 
 test "slash prefix matcher recognizes aliases and whitespace boundaries" {
-    try std.testing.expectEqualStrings("/image", matchedSlashPrefix(testSlashRegistry(), "/image screenshot.png", .image).?);
-    try std.testing.expectEqualStrings("/img", matchedSlashPrefix(testSlashRegistry(), "/img screenshot.png", .image).?);
-    try std.testing.expect(matchedSlashPrefix(testSlashRegistry(), "/imagesx", .images) == null);
+    try std.testing.expectEqualStrings("/hook", matchedSlashPrefix(testSlashRegistry(), "/hook list", .hook).?);
+    try std.testing.expectEqualStrings("/hooks", matchedSlashPrefix(testSlashRegistry(), "/hooks list", .hook).?);
+    try std.testing.expect(matchedSlashPrefix(testSlashRegistry(), "/hooksx", .hook) == null);
 }
 
 test "rendered top-level help is a complete CLI navigation page" {
@@ -2602,7 +2112,7 @@ test "rendered top-level help is a complete CLI navigation page" {
     try std.testing.expect(std.mem.find(u8, text, "ask <prompt>") != null);
     try std.testing.expect(std.mem.find(u8, text, "Run one noninteractive request") != null);
     try std.testing.expect(std.mem.find(u8, text, "Draft or publish a GitHub issue") != null);
-    try std.testing.expect(std.mem.find(u8, text, "credits|balance") != null);
+    try std.testing.expect(std.mem.find(u8, text, "credits|balance") == null);
     try std.testing.expect(std.mem.find(u8, text, "upgrade|update") != null);
     try std.testing.expect(std.mem.find(u8, text, "Sign in to a model provider") != null);
     try std.testing.expect(std.mem.find(u8, text, "Sign out of a model provider") != null);
@@ -2612,12 +2122,12 @@ test "rendered top-level help is a complete CLI navigation page" {
     try std.testing.expect(std.mem.find(u8, text, "login [provider] [--api-key]") != null);
     try std.testing.expect(std.mem.find(u8, text, "logout [provider] [--disconnect]") != null);
     try std.testing.expect(std.mem.find(u8, text, "Choose a Vercel AI Gateway team") != null);
-    try std.testing.expect(std.mem.find(u8, text, "Show Vercel AI Gateway credits") != null);
+    try std.testing.expect(std.mem.find(u8, text, "Show Vercel AI Gateway credits") == null);
     try std.testing.expect(std.mem.find(u8, text, "Sign in to Vercel or a selected provider") == null);
     try std.testing.expect(std.mem.find(u8, text, "Flags:") != null);
     try std.testing.expect(std.mem.find(u8, text, "--context-limit <spec>") != null);
     try std.testing.expect(std.mem.find(u8, text, "Set name=bytes|off; repeatable") != null);
-    try std.testing.expect(std.mem.find(u8, text, "--add-dir <path>") != null);
+    try std.testing.expect(std.mem.find(u8, text, "--add-dir <path>") == null);
     try std.testing.expect(std.mem.find(u8, text, "-c, --continue") != null);
     try std.testing.expect(std.mem.find(u8, text, "-r") != null);
     try std.testing.expect(std.mem.find(u8, text, "-c, -r, --continue") == null);
@@ -2637,7 +2147,7 @@ test "rendered top-level help is a complete CLI navigation page" {
     try std.testing.expect(std.mem.find(u8, text, "command-specific options and examples") == null);
     try std.testing.expect(std.mem.find(u8, text, "Run `/help` inside an interactive session for slash commands.") != null);
     try std.testing.expect(std.mem.find(u8, text, "Learn more about fx:  https://fx.sh/docs") != null);
-    try std.testing.expect(std.mem.find(u8, text, "\nReport a problem:     run `/feedback` inside fx\n") != null);
+    try std.testing.expect(std.mem.find(u8, text, "/feedback") == null);
     try std.testing.expect(std.mem.find(u8, text, "\n\n\nRun `fx <command> --help`") == null);
     try std.testing.expect(std.mem.find(u8, text, "Start:") == null);
     try std.testing.expect(std.mem.find(u8, text, "  Work      ") == null);
@@ -2668,7 +2178,6 @@ test "terminal top-level help adds styling without changing visible content" {
     try std.testing.expect(std.mem.find(u8, terminal, "\x1b[39mask <prompt>\x1b[0m") != null);
     try std.testing.expect(std.mem.find(u8, terminal, "\x1b[38;5;243mFast, native coding agent") != null);
     try std.testing.expect(std.mem.find(u8, terminal, "\x1b[4mhttps://fx.sh/docs\x1b[0m") != null);
-    try std.testing.expect(std.mem.find(u8, terminal, "\x1b[39mrun `/feedback` inside fx\x1b[0m") != null);
     try std.testing.expect(std.mem.find(u8, terminal, "\x1b[38;5;252m") == null);
     try std.testing.expect(std.mem.find(u8, terminal, "\x1b[38;5;245m") == null);
     try std.testing.expectEqualStrings(plain, stripped);
@@ -2681,12 +2190,11 @@ test "top-level help renders flags as compact aligned rows" {
     defer std.testing.allocator.free(narrow);
 
     try std.testing.expect(lineContainsBoth(wide, "--context-limit <spec>", "Set name=bytes|off; repeatable"));
-    try std.testing.expect(lineContainsBoth(wide, "--add-dir <path>", "Add a workspace directory; repeatable"));
-    try std.testing.expect(lineContainsBoth(wide, "-c, --continue", "Resume the remembered workspace session"));
+    try std.testing.expect(lineContainsBoth(wide, "-c, --continue", "Resume the last interactive session for this folder"));
     try std.testing.expect(lineContainsBoth(wide, "-r, --resume [last|<id>|<folder>]", "Pick a saved session, or resume the latest or an exact ID"));
     try std.testing.expect(std.mem.find(u8, wide, "Print the fx version and exit\n\nExamples:") != null);
     try std.testing.expect(std.mem.find(u8, wide, "List available models\n\n  teams") != null);
-    try std.testing.expect(std.mem.find(u8, wide, "Show Vercel AI Gateway credits\n\n  usage") != null);
+    try std.testing.expect(std.mem.find(u8, wide, "Choose a Vercel AI Gateway team\n\n  usage") != null);
     try expectAllLinesFit(narrow, 60);
 }
 
@@ -2742,14 +2250,14 @@ test "default top-level help styles fit the startup buffer" {
 }
 
 test "per-command help renders header usage options and details" {
-    const text = try renderTopLevelCommandHelp(std.testing.allocator, testTopLevelRegistry(), .permissions);
+    const text = try renderTopLevelCommandHelp(std.testing.allocator, testTopLevelRegistry(), .usage);
     defer std.testing.allocator.free(text);
 
-    try std.testing.expect(std.mem.find(u8, text, "fx permissions\n") != null);
-    try std.testing.expect(std.mem.find(u8, text, "Usage:\n  fx permissions [--json]") != null);
+    try std.testing.expect(std.mem.find(u8, text, "fx usage\n") != null);
+    try std.testing.expect(std.mem.find(u8, text, "Usage:\n  fx usage [--period <today|7d|month>] [--json]") != null);
     try std.testing.expect(std.mem.find(u8, text, "Options:") != null);
     try std.testing.expect(std.mem.find(u8, text, "--json") != null);
-    try std.testing.expect(std.mem.find(u8, text, "Modes:") != null);
+    try std.testing.expect(std.mem.find(u8, text, "Finished days are cached") != null);
 }
 
 test "per-command help preserves long resume usage without debug recording" {
@@ -2766,7 +2274,7 @@ test "ACP help documents accepted options" {
     defer std.testing.allocator.free(text);
 
     try std.testing.expect(std.mem.find(u8, text, "fx acp\n") != null);
-    try std.testing.expect(std.mem.find(u8, text, "Usage:\n  fx acp [--permission-mode <mode>|--ask|--auto|--full-access] [--provider <name>] [--model <id>] [--effort <level>] [--fast|--no-fast] [--ultrafast|--no-ultrafast] [--log-file <path>] [login]") != null);
+    try std.testing.expect(std.mem.find(u8, text, "Usage:\n  fx acp [--provider <name>] [--model <id>] [--effort <level>] [--fast|--no-fast] [--ultrafast|--no-ultrafast] [--log-file <path>] [login]") != null);
     try std.testing.expect(std.mem.find(u8, text, "--model <id>") != null);
     try std.testing.expect(std.mem.find(u8, text, "--effort <level>") != null);
     try std.testing.expect(std.mem.find(u8, text, "--log-file <path>") != null);
@@ -2862,7 +2370,7 @@ test "slash completion categories follow canonical entries" {
     try std.testing.expectEqual(SlashPresentationCategory.general, nthSlashCompletionCategory(registry, "/he", 0).?);
     try std.testing.expectEqual(SlashPresentationCategory.account, nthSlashCompletionCategory(registry, "/us", 0).?);
     try std.testing.expectEqualStrings("General", SlashPresentationCategory.general.label());
-    try std.testing.expect(nthSlashCompletionCategory(registry, "/permissions ", 0) == null);
+    try std.testing.expect(nthSlashCompletionCategory(registry, "/reload ", 0) == null);
 }
 
 test "/theme completes the app's theme list with its descriptions" {
@@ -2886,12 +2394,12 @@ test "/theme completes the app's theme list with its descriptions" {
 test "help catalog groups visible commands and searches all command metadata" {
     const registry = testSlashRegistry();
 
-    try std.testing.expectEqual(@as(usize, 47), helpCatalogCount(registry, ""));
-    try std.testing.expectEqual(@as(usize, 46), helpCatalogCount(registry.withoutMonitorInMenu(), ""));
+    try std.testing.expectEqual(@as(usize, 36), helpCatalogCount(registry, ""));
+    try std.testing.expectEqual(@as(usize, 35), helpCatalogCount(registry.withoutMonitorInMenu(), ""));
     try std.testing.expectEqualStrings("/help", registry.commandText(helpCatalogSpecAt(registry, "", 0).?.*));
     try std.testing.expectEqual(@as(usize, 5), helpCatalogCategoryCount(registry, "", .general));
     try std.testing.expectEqual(@as(usize, 4), helpCatalogCount(registry, "appearance"));
-    try std.testing.expectEqualStrings("/paste", registry.commandText(helpCatalogSpecAt(registry, "clipboard", 0).?.*));
+    try std.testing.expectEqualStrings("/reload", registry.commandText(helpCatalogSpecAt(registry, "startup files", 0).?.*));
 }
 
 test "withoutMonitorInMenu hides /monitor from /help and completion while still routing /monitor" {
@@ -2950,10 +2458,10 @@ test "completion command matcher returns primary or alias" {
     try std.testing.expect(matchedCompletionCommand(registry, help_spec, "/cl") == null);
 }
 
-test "rendered slash summaries include aliases and welcome entries" {
+test "rendered slash summaries include usage and welcome entries" {
     const help_text = try renderSlashHelp(std.testing.allocator, testSlashRegistry());
     defer std.testing.allocator.free(help_text);
-    try std.testing.expect(std.mem.find(u8, help_text, "/image <path> (/img)") != null);
+    try std.testing.expect(std.mem.find(u8, help_text, "/reload [shell]") != null);
 
     const welcome_text = try renderSlashWelcome(std.testing.allocator, testSlashRegistry());
     defer std.testing.allocator.free(welcome_text);
@@ -3010,8 +2518,8 @@ test "interactive model command has no plural spelling" {
 
 test "default slash registry resolves primary commands and aliases" {
     const registry = testSlashRegistry();
-    const image = registry.lookup("/img") orelse return error.TestExpectedEqual;
-    try std.testing.expectEqual(SlashKind.image, image.kind);
+    const hook = registry.lookup("/hooks") orelse return error.TestExpectedEqual;
+    try std.testing.expectEqual(SlashKind.hook, hook.kind);
 
     const quit = registry.matchExact("/exit\t") orelse return error.TestExpectedEqual;
     try std.testing.expectEqual(SlashKind.quit, quit.command.kind);
@@ -3054,8 +2562,8 @@ test "slash specs keep unique commands and aliases" {
 }
 
 test "slash prefix matcher accepts tab boundary and rejects newline boundary" {
-    try std.testing.expectEqualStrings("/image", matchedSlashPrefix(testSlashRegistry(), "/image\tshot.png", .image).?);
-    try std.testing.expect(matchedSlashPrefix(testSlashRegistry(), "/image\nshot.png", .image) == null);
+    try std.testing.expectEqualStrings("/reload", matchedSlashPrefix(testSlashRegistry(), "/reload\tshell", .reload).?);
+    try std.testing.expect(matchedSlashPrefix(testSlashRegistry(), "/reload\nshell", .reload) == null);
 }
 
 test "slash completion prefix normalizes leading whitespace and preserves argument queries" {
@@ -3075,107 +2583,25 @@ test "slash completion prefix yields to no-argument command submission" {
     try std.testing.expect(slashCompletionPrefix(registry, "/exit\t") == null);
 }
 
-test "slash completions include allowlist staged arguments" {
-    try std.testing.expectEqual(@as(usize, 6), slashCompletionCount(testSlashRegistry(), "/allowlist "));
-    try std.testing.expectEqualStrings("/allowlist view", nthSlashCompletion(testSlashRegistry(), "/allowlist ", 0).?);
-    try std.testing.expectEqualStrings("/allowlist add", nthSlashCompletion(testSlashRegistry(), "/allowlist ", 1).?);
-    try std.testing.expectEqualStrings("/allowlist remove", nthSlashCompletion(testSlashRegistry(), "/allowlist ", 2).?);
-    try std.testing.expectEqualStrings("/allowlist reset", nthSlashCompletion(testSlashRegistry(), "/allowlist ", 3).?);
-    try std.testing.expectEqualStrings("/allowlist workspace", nthSlashCompletion(testSlashRegistry(), "/allowlist ", 4).?);
-    try std.testing.expectEqualStrings("/allowlist global", nthSlashCompletion(testSlashRegistry(), "/allowlist ", 5).?);
-    try std.testing.expectEqual(@as(usize, 1), slashCompletionCount(testSlashRegistry(), "/allowlist a"));
-    try std.testing.expectEqualStrings("/allowlist add", nthSlashCompletion(testSlashRegistry(), "/allowlist a", 0).?);
-    try std.testing.expectEqual(@as(usize, 1), slashCompletionCount(testSlashRegistry(), "/allowlist v"));
-    try std.testing.expectEqualStrings("/allowlist view", nthSlashCompletion(testSlashRegistry(), "/allowlist v", 0).?);
-    try std.testing.expectEqual(@as(usize, 2), slashCompletionCount(testSlashRegistry(), "/allowlist re"));
-    try std.testing.expectEqualStrings("/allowlist remove", nthSlashCompletion(testSlashRegistry(), "/allowlist re", 0).?);
-    try std.testing.expectEqualStrings("/allowlist reset", nthSlashCompletion(testSlashRegistry(), "/allowlist re", 1).?);
-    try std.testing.expectEqual(@as(usize, 0), slashCompletionCount(testSlashRegistry(), "/allowlist nope "));
-
-    try std.testing.expectEqual(@as(usize, 4), slashCompletionCount(testSlashRegistry(), "/allowlist add "));
-    try std.testing.expectEqualStrings("/allowlist add command", nthSlashCompletion(testSlashRegistry(), "/allowlist add ", 0).?);
-    try std.testing.expectEqualStrings("/allowlist add tool", nthSlashCompletion(testSlashRegistry(), "/allowlist add ", 1).?);
-    try std.testing.expectEqualStrings("/allowlist add url", nthSlashCompletion(testSlashRegistry(), "/allowlist add ", 2).?);
-    try std.testing.expectEqualStrings("/allowlist add web-fetch-domain", nthSlashCompletion(testSlashRegistry(), "/allowlist add ", 3).?);
-    try std.testing.expectEqual(@as(usize, 1), slashCompletionCount(testSlashRegistry(), "/allowlist add u"));
-    try std.testing.expectEqualStrings("/allowlist add url", nthSlashCompletion(testSlashRegistry(), "/allowlist add u", 0).?);
-    try std.testing.expectEqual(@as(usize, allowlist_add_tool_source.len), slashCompletionCount(testSlashRegistry(), "/allowlist add tool "));
-    try std.testing.expectEqualStrings("/allowlist add tool read_file", nthSlashCompletion(testSlashRegistry(), "/allowlist add tool ", 0).?);
-    try std.testing.expectEqual(@as(usize, 1), slashCompletionCount(testSlashRegistry(), "/allowlist add tool write"));
-    try std.testing.expectEqualStrings("/allowlist add tool write_file", nthSlashCompletion(testSlashRegistry(), "/allowlist add tool write", 0).?);
-
-    try std.testing.expectEqual(@as(usize, 4), slashCompletionCount(testSlashRegistry(), "/allowlist remove "));
-    try std.testing.expectEqualStrings("/allowlist remove command", nthSlashCompletion(testSlashRegistry(), "/allowlist remove ", 0).?);
-    try std.testing.expectEqualStrings("/allowlist remove tool", nthSlashCompletion(testSlashRegistry(), "/allowlist remove ", 1).?);
-    try std.testing.expectEqualStrings("/allowlist remove url", nthSlashCompletion(testSlashRegistry(), "/allowlist remove ", 2).?);
-    try std.testing.expectEqualStrings("/allowlist remove web-fetch-domain", nthSlashCompletion(testSlashRegistry(), "/allowlist remove ", 3).?);
-    try std.testing.expectEqual(@as(usize, allowlist_remove_tool_source.len), slashCompletionCount(testSlashRegistry(), "/allowlist remove tool "));
-    try std.testing.expectEqualStrings("/allowlist remove tool read_file", nthSlashCompletion(testSlashRegistry(), "/allowlist remove tool ", 0).?);
-    try std.testing.expectEqual(@as(usize, 1), slashCompletionCount(testSlashRegistry(), "/allowlist remove tool skill"));
-    try std.testing.expectEqualStrings("/allowlist remove tool skill", nthSlashCompletion(testSlashRegistry(), "/allowlist remove tool skill", 0).?);
-
-    try std.testing.expectEqual(@as(usize, 5), slashCompletionCount(testSlashRegistry(), "/allowlist reset "));
-    try std.testing.expectEqualStrings("/allowlist reset commands", nthSlashCompletion(testSlashRegistry(), "/allowlist reset ", 0).?);
-    try std.testing.expectEqualStrings("/allowlist reset tools", nthSlashCompletion(testSlashRegistry(), "/allowlist reset ", 1).?);
-    try std.testing.expectEqualStrings("/allowlist reset urls", nthSlashCompletion(testSlashRegistry(), "/allowlist reset ", 2).?);
-    try std.testing.expectEqualStrings("/allowlist reset web-fetch-domains", nthSlashCompletion(testSlashRegistry(), "/allowlist reset ", 3).?);
-    try std.testing.expectEqualStrings("/allowlist reset all", nthSlashCompletion(testSlashRegistry(), "/allowlist reset ", 4).?);
-    try std.testing.expectEqual(@as(usize, 1), slashCompletionCount(testSlashRegistry(), "/allowlist reset c"));
-    try std.testing.expectEqualStrings("/allowlist reset commands", nthSlashCompletion(testSlashRegistry(), "/allowlist reset c", 0).?);
-
-    try std.testing.expectEqual(@as(usize, 3), slashCompletionCount(testSlashRegistry(), "/allowlist view "));
-    try std.testing.expectEqualStrings("/allowlist view effective", nthSlashCompletion(testSlashRegistry(), "/allowlist view ", 0).?);
-    try std.testing.expectEqualStrings("/allowlist view workspace", nthSlashCompletion(testSlashRegistry(), "/allowlist view ", 1).?);
-    try std.testing.expectEqualStrings("/allowlist view global", nthSlashCompletion(testSlashRegistry(), "/allowlist view ", 2).?);
-
-    try std.testing.expectEqual(@as(usize, 3), slashCompletionCount(testSlashRegistry(), "/allowlist global "));
-    try std.testing.expectEqualStrings("/allowlist global add", nthSlashCompletion(testSlashRegistry(), "/allowlist global ", 0).?);
-    try std.testing.expectEqualStrings("/allowlist global remove", nthSlashCompletion(testSlashRegistry(), "/allowlist global ", 1).?);
-    try std.testing.expectEqualStrings("/allowlist global reset", nthSlashCompletion(testSlashRegistry(), "/allowlist global ", 2).?);
-    try std.testing.expectEqual(@as(usize, 4), slashCompletionCount(testSlashRegistry(), "/allowlist global add "));
-    try std.testing.expectEqualStrings("/allowlist global add command", nthSlashCompletion(testSlashRegistry(), "/allowlist global add ", 0).?);
-    try std.testing.expectEqual(@as(usize, allowlist_add_tool_source.len), slashCompletionCount(testSlashRegistry(), "/allowlist global add tool "));
-    try std.testing.expectEqualStrings("/allowlist global add tool read_file", nthSlashCompletion(testSlashRegistry(), "/allowlist global add tool ", 0).?);
-    try std.testing.expectEqual(@as(usize, 5), slashCompletionCount(testSlashRegistry(), "/allowlist workspace reset "));
-    try std.testing.expectEqualStrings("/allowlist workspace reset all", nthSlashCompletion(testSlashRegistry(), "/allowlist workspace reset ", 4).?);
+test "removed command names and arguments never open the slash menu" {
+    const registry = testSlashRegistry();
+    for ([_][]const u8{ "/allowlist ", "/allowlist workspace add tool ", "/workspace ", "/permissions ", "/shell reload", "/copy all", "/IMG file.png" }) |text| {
+        try std.testing.expectEqual(@as(usize, 0), argCompletionAnchor(text));
+        try std.testing.expectEqual(@as(usize, 0), slashCompletionCount(registry, text));
+        try std.testing.expect(slashCompletionPrefix(registry, text) == null);
+        try std.testing.expectEqualStrings(text, resolveSlashSubmission(registry, text, 0));
+    }
 }
 
-test "slash completions include web_fetch allowlist domain forms" {
-    try std.testing.expectEqualStrings("/allowlist add web-fetch-domain", nthSlashCompletion(testSlashRegistry(), "/allowlist add web-", 0).?);
-    try std.testing.expectEqualStrings("web-fetch-domain", nthSlashCompletionLabel(testSlashRegistry(), "/allowlist add web-", 0).?);
-    try std.testing.expect(slashCompletionHasArgs(testSlashRegistry(), "/allowlist add web-fetch-domain"));
-
-    try std.testing.expectEqualStrings("/allowlist remove web-fetch-domain", nthSlashCompletion(testSlashRegistry(), "/allowlist remove web-", 0).?);
-    try std.testing.expectEqualStrings("web-fetch-domain", nthSlashCompletionLabel(testSlashRegistry(), "/allowlist remove web-", 0).?);
-    try std.testing.expect(slashCompletionHasArgs(testSlashRegistry(), "/allowlist remove web-fetch-domain"));
-
-    try std.testing.expectEqualStrings("/allowlist reset web-fetch-domains", nthSlashCompletion(testSlashRegistry(), "/allowlist reset web-", 0).?);
-    try std.testing.expectEqualStrings("web-fetch-domains", nthSlashCompletionLabel(testSlashRegistry(), "/allowlist reset web-", 0).?);
-    try std.testing.expect(!slashCompletionHasArgs(testSlashRegistry(), "/allowlist reset web-fetch-domains"));
-}
-
-test "allowlist staged completions with more arguments append space on tab" {
-    try std.testing.expect(slashCompletionHasArgs(testSlashRegistry(), "/allowlist add"));
-    try std.testing.expect(slashCompletionHasArgs(testSlashRegistry(), "/allowlist remove"));
-    try std.testing.expect(slashCompletionHasArgs(testSlashRegistry(), "/allowlist reset"));
-    try std.testing.expect(slashCompletionHasArgs(testSlashRegistry(), "/allowlist add command"));
-    try std.testing.expect(slashCompletionHasArgs(testSlashRegistry(), "/allowlist remove url"));
-    try std.testing.expect(slashCompletionHasArgs(testSlashRegistry(), "/allowlist global"));
-    try std.testing.expect(slashCompletionHasArgs(testSlashRegistry(), "/allowlist global add"));
-    try std.testing.expect(slashCompletionHasArgs(testSlashRegistry(), "/allowlist workspace remove tool"));
-    try std.testing.expect(slashCompletionHasArgs(testSlashRegistry(), "/allowlist view"));
-    try std.testing.expect(!slashCompletionHasArgs(testSlashRegistry(), "/allowlist view global"));
-    try std.testing.expect(!slashCompletionHasArgs(testSlashRegistry(), "/allowlist reset all"));
-}
-
-test "workspace completions expose actions and keep path actions open" {
-    try std.testing.expectEqual(@as(usize, 4), slashCompletionCount(testSlashRegistry(), "/workspace "));
-    try std.testing.expectEqualStrings("/workspace list", nthSlashCompletion(testSlashRegistry(), "/workspace ", 0).?);
-    try std.testing.expectEqualStrings("/workspace add", nthSlashCompletion(testSlashRegistry(), "/workspace a", 0).?);
-    try std.testing.expectEqualStrings("add", nthSlashCompletionLabel(testSlashRegistry(), "/workspace a", 0).?);
-    try std.testing.expect(slashCompletionHasArgs(testSlashRegistry(), "/workspace add"));
-    try std.testing.expect(slashCompletionHasArgs(testSlashRegistry(), "/workspace remove"));
-    try std.testing.expect(!slashCompletionHasArgs(testSlashRegistry(), "/workspace clear"));
+test "slash completions offer shell for reload without changing a bare reload" {
+    const registry = testSlashRegistry();
+    try std.testing.expectEqual(@as(usize, 1), slashCompletionCount(registry, "/reload "));
+    try std.testing.expectEqualStrings("/reload shell", nthSlashCompletion(registry, "/reload sh", 0).?);
+    try std.testing.expectEqual(@as(usize, 0), slashCompletionCount(registry, "/reload bad"));
+    try std.testing.expectEqual(@as(usize, "/reload ".len), argCompletionAnchor("/reload "));
+    for ([_][]const u8{ "/reload", "/reload ", "/reload\t", "/reload sh", "/reload shell", "/reload bad" }) |text| {
+        try std.testing.expectEqualStrings(text, resolveSlashSubmission(registry, text, 0));
+    }
 }
 
 test "slash completions include sound controls" {
@@ -3190,42 +2616,8 @@ test "slash completions include sound controls" {
     try std.testing.expectEqual(@as(usize, "/sound ".len), argCompletionAnchor("/sound "));
 }
 
-test "slash completions list permission modes and rule management" {
-    try std.testing.expectEqual(@as(usize, 6), slashCompletionCount(testSlashRegistry(), "/permissions "));
-    try std.testing.expectEqualStrings("/permissions ask", nthSlashCompletion(testSlashRegistry(), "/permissions ", 0).?);
-    try std.testing.expectEqualStrings("/permissions auto", nthSlashCompletion(testSlashRegistry(), "/permissions ", 1).?);
-    try std.testing.expectEqualStrings("/permissions remember", nthSlashCompletion(testSlashRegistry(), "/permissions ", 2).?);
-    try std.testing.expectEqualStrings("/permissions revoke", nthSlashCompletion(testSlashRegistry(), "/permissions ", 3).?);
-    try std.testing.expectEqualStrings("/permissions full-access", nthSlashCompletion(testSlashRegistry(), "/permissions ", 4).?);
-    try std.testing.expectEqualStrings("/permissions reset", nthSlashCompletion(testSlashRegistry(), "/permissions ", 5).?);
-    try std.testing.expectEqual(@as(usize, 2), slashCompletionCount(testSlashRegistry(), "/permissions a"));
-    try std.testing.expectEqual(@as(usize, 1), slashCompletionCount(testSlashRegistry(), "/permissions as"));
-    try std.testing.expectEqualStrings("/permissions ask", nthSlashCompletion(testSlashRegistry(), "/permissions as", 0).?);
-    try std.testing.expectEqual(@as(usize, 1), slashCompletionCount(testSlashRegistry(), "/permissions au"));
-    try std.testing.expectEqualStrings("/permissions auto", nthSlashCompletion(testSlashRegistry(), "/permissions au", 0).?);
-    try std.testing.expectEqual(@as(usize, 1), slashCompletionCount(testSlashRegistry(), "/permissions f"));
-    try std.testing.expectEqualStrings("/permissions full-access", nthSlashCompletion(testSlashRegistry(), "/permissions f", 0).?);
-    try std.testing.expectEqual(@as(usize, 3), slashCompletionCount(testSlashRegistry(), "/permissions r"));
-    try std.testing.expectEqualStrings("/permissions remember", nthSlashCompletion(testSlashRegistry(), "/permissions r", 0).?);
-    try std.testing.expectEqualStrings("/permissions revoke", nthSlashCompletion(testSlashRegistry(), "/permissions r", 1).?);
-    try std.testing.expectEqualStrings("/permissions reset", nthSlashCompletion(testSlashRegistry(), "/permissions r", 2).?);
-    try std.testing.expectEqual(@as(usize, 0), slashCompletionCount(testSlashRegistry(), "/permissions x"));
-}
-
 test "slash completion labels strip argument prefixes" {
-    try std.testing.expectEqualStrings("ask", nthSlashCompletionLabel(testSlashRegistry(), "/permissions ", 0).?);
-    try std.testing.expectEqualStrings("auto", nthSlashCompletionLabel(testSlashRegistry(), "/permissions ", 1).?);
-    try std.testing.expectEqualStrings("remember", nthSlashCompletionLabel(testSlashRegistry(), "/permissions ", 2).?);
-    try std.testing.expectEqualStrings("revoke", nthSlashCompletionLabel(testSlashRegistry(), "/permissions ", 3).?);
-    try std.testing.expectEqualStrings("full-access", nthSlashCompletionLabel(testSlashRegistry(), "/permissions ", 4).?);
-    try std.testing.expectEqualStrings("reset", nthSlashCompletionLabel(testSlashRegistry(), "/permissions ", 5).?);
-    try std.testing.expectEqualStrings("view", nthSlashCompletionLabel(testSlashRegistry(), "/allowlist ", 0).?);
-    try std.testing.expectEqualStrings("add", nthSlashCompletionLabel(testSlashRegistry(), "/allowlist ", 1).?);
-    try std.testing.expectEqualStrings("command", nthSlashCompletionLabel(testSlashRegistry(), "/allowlist add ", 0).?);
-    try std.testing.expectEqualStrings("write_file", nthSlashCompletionLabel(testSlashRegistry(), "/allowlist add tool write", 0).?);
-    try std.testing.expectEqualStrings("url", nthSlashCompletionLabel(testSlashRegistry(), "/allowlist remove u", 0).?);
-    try std.testing.expectEqualStrings("read_file", nthSlashCompletionLabel(testSlashRegistry(), "/allowlist remove tool ", 0).?);
-    try std.testing.expectEqualStrings("commands", nthSlashCompletionLabel(testSlashRegistry(), "/allowlist reset c", 0).?);
+    try std.testing.expectEqualStrings("shell", nthSlashCompletionLabel(testSlashRegistry(), "/reload ", 0).?);
     try std.testing.expectEqualStrings("/help", nthSlashCompletionLabel(testSlashRegistry(), "/he", 0).?);
 }
 
@@ -3236,19 +2628,15 @@ test "slash completion descriptions follow completion matches" {
     try std.testing.expectEqualStrings("choose what model and reasoning effort to use", nthSlashCompletionDescription(testSlashRegistry(), "/mo", 0).?);
     try std.testing.expectEqualStrings("start a fresh conversation while keeping managed processes", nthSlashCompletionDescription(testSlashRegistry(), "/cl", 0).?);
     try std.testing.expectEqualStrings("undo the latest tracked file operation", nthSlashCompletionDescription(testSlashRegistry(), "/un", 0).?);
-    try std.testing.expectEqualStrings("open the fx feedback form", nthSlashCompletionDescription(testSlashRegistry(), "/fee", 0).?);
-    try std.testing.expectEqualStrings("copy a private diagnostic trace as JSONL", nthSlashCompletionDescription(testSlashRegistry(), "/tr", 0).?);
+    try std.testing.expectEqualStrings("browse conversation branches and continue from a turn", nthSlashCompletionDescription(testSlashRegistry(), "/tr", 0).?);
     try std.testing.expectEqualStrings("/tree", firstSlashCompletion(testSlashRegistry(), "/tre").?);
     try std.testing.expectEqualStrings("summarize context into a fresh window", nthSlashCompletionDescription(testSlashRegistry(), "/comp", 0).?);
     try std.testing.expectEqualStrings("toggle Fast mode when supported", nthSlashCompletionDescription(testSlashRegistry(), "/fa", 0).?);
 }
 
 test "slash completion aliases participate in ranked order" {
-    try std.testing.expectEqualStrings("/balance", firstSlashCompletion(testSlashRegistry(), "/ba").?);
-    try std.testing.expectEqual(@as(usize, 2), slashCompletionCount(testSlashRegistry(), "/ba"));
-    try std.testing.expectEqualStrings("/balance", nthSlashCompletion(testSlashRegistry(), "/ba", 0).?);
-    try std.testing.expectEqualStrings("/feedback", nthSlashCompletion(testSlashRegistry(), "/ba", 1).?);
-    try std.testing.expectEqualStrings("/balance", firstSlashCompletion(testSlashRegistry(), "/bal").?);
+    try std.testing.expectEqualStrings("/exit", firstSlashCompletion(testSlashRegistry(), "/ex").?);
+    try std.testing.expectEqualStrings("/exit", nthSlashCompletion(testSlashRegistry(), "/ex", 0).?);
 }
 
 test "rendered slash welcome excludes non-welcome help entries" {
@@ -3263,8 +2651,8 @@ test "rendered slash welcome excludes non-welcome help entries" {
     try std.testing.expect(std.mem.find(u8, welcome_text, "/background") == null);
     try std.testing.expect(std.mem.find(u8, welcome_text, "/pr") == null);
     try std.testing.expect(std.mem.find(u8, welcome_text, "/issue") == null);
-    try std.testing.expect(std.mem.find(u8, welcome_text, "/permissions") != null);
-    try std.testing.expect(std.mem.find(u8, welcome_text, "/allowlist") != null);
+    try std.testing.expect(std.mem.find(u8, welcome_text, "/permissions") == null);
+    try std.testing.expect(std.mem.find(u8, welcome_text, "/allowlist") == null);
     try std.testing.expect(std.mem.find(u8, welcome_text, "/quit") != null);
 }
 
