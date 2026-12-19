@@ -16049,7 +16049,7 @@ test "main's waiting row holds its place until the turn a subagent's message sta
     try flushFrameForTest(&app);
     const idle = try screenRowsForTest(alloc, &app);
     defer alloc.free(idle);
-    const footer = "run /login · ask                                     1 subagent working · main ↓\n";
+    const footer = "run /login                                           1 subagent working · main ↓\n";
     const summary_to_wait =
         "previous answer\n" ++
         "previous answer\n" ++
@@ -27393,7 +27393,7 @@ test "monitor activity: VT grid renders single and mixed wait rows, switchKey fo
     try std.testing.expect(std.mem.find(u8, mon_screen, "* waiting on 1 monitor (18m4") != null);
     try std.testing.expect(std.mem.find(u8, mon_screen, ") · ↓ to view") != null);
     // Hint row must not duplicate "1 monitor".
-    const mon_hint_start = std.mem.find(u8, mon_screen, "run /login · ask").?;
+    const mon_hint_start = std.mem.find(u8, mon_screen, "run /login") orelse return error.MissingStatusLine;
     const mon_hint_end = std.mem.findPos(u8, mon_screen, mon_hint_start, "\n") orelse mon_screen.len;
     try std.testing.expect(std.mem.find(u8, mon_screen[mon_hint_start..mon_hint_end], "1 monitor") == null);
     try std.testing.expect(std.mem.find(u8, mon_screen[mon_hint_start..mon_hint_end], "1 reminder") != null);
@@ -27426,7 +27426,7 @@ test "monitor activity: VT grid renders single and mixed wait rows, switchKey fo
     const mixed_screen = try screenRowsForTest(alloc, &app);
     defer alloc.free(mixed_screen);
     try std.testing.expect(std.mem.find(u8, mixed_screen, "* waiting on 1 subagent and 1 monitor (18m4") != null);
-    const mixed_hint_start = std.mem.find(u8, mixed_screen, "run /login · ask").?;
+    const mixed_hint_start = std.mem.find(u8, mixed_screen, "run /login") orelse return error.MissingStatusLine;
     const mixed_hint_end = std.mem.findPos(u8, mixed_screen, mixed_hint_start, "\n") orelse mixed_screen.len;
     try std.testing.expect(std.mem.find(u8, mixed_screen[mixed_hint_start..mixed_hint_end], "1 subagent working") != null);
     try std.testing.expect(std.mem.find(u8, mixed_screen[mixed_hint_start..mixed_hint_end], "1 monitor") == null);
