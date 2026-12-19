@@ -55,6 +55,7 @@ pub const SlashKind = enum {
     resume_session,
     rename_session,
     fork_session,
+    session_tree,
     help,
     login,
     logout,
@@ -2885,8 +2886,8 @@ test "/theme completes the app's theme list with its descriptions" {
 test "help catalog groups visible commands and searches all command metadata" {
     const registry = testSlashRegistry();
 
-    try std.testing.expectEqual(@as(usize, 46), helpCatalogCount(registry, ""));
-    try std.testing.expectEqual(@as(usize, 45), helpCatalogCount(registry.withoutMonitorInMenu(), ""));
+    try std.testing.expectEqual(@as(usize, 47), helpCatalogCount(registry, ""));
+    try std.testing.expectEqual(@as(usize, 46), helpCatalogCount(registry.withoutMonitorInMenu(), ""));
     try std.testing.expectEqualStrings("/help", registry.commandText(helpCatalogSpecAt(registry, "", 0).?.*));
     try std.testing.expectEqual(@as(usize, 5), helpCatalogCategoryCount(registry, "", .general));
     try std.testing.expectEqual(@as(usize, 4), helpCatalogCount(registry, "appearance"));
@@ -3237,6 +3238,7 @@ test "slash completion descriptions follow completion matches" {
     try std.testing.expectEqualStrings("undo the latest tracked file operation", nthSlashCompletionDescription(testSlashRegistry(), "/un", 0).?);
     try std.testing.expectEqualStrings("open the fx feedback form", nthSlashCompletionDescription(testSlashRegistry(), "/fee", 0).?);
     try std.testing.expectEqualStrings("copy a private diagnostic trace as JSONL", nthSlashCompletionDescription(testSlashRegistry(), "/tr", 0).?);
+    try std.testing.expectEqualStrings("/tree", firstSlashCompletion(testSlashRegistry(), "/tre").?);
     try std.testing.expectEqualStrings("summarize context into a fresh window", nthSlashCompletionDescription(testSlashRegistry(), "/comp", 0).?);
     try std.testing.expectEqualStrings("toggle Fast mode when supported", nthSlashCompletionDescription(testSlashRegistry(), "/fa", 0).?);
 }

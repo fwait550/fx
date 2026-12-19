@@ -3442,6 +3442,17 @@ pub fn Runtime(comptime App: type) type {
         fn submitForkMenuSelection(app: *App, agent: *AppAgent, bring: ?bool, max_input_len: usize) !bool {
             if (comptime !@hasDecl(App, "submitForkMenu")) return false;
             if (!forkMenuActive(agent)) return false;
+            const menu = &agent.session_persistence.fork_menu;
+            if (menu.tree) |tree| {
+                if (!menu.loadingTree() and tree.rows[menu.selected] == .before_prompt and tree.rows[menu.selected].before_prompt.text.len > max_input_len) {
+                    try app.writeDomainNotice(.{
+                        .topic = "session",
+                        .tone = .warning,
+                        .body = "This prompt is too long to edit. Choose another point in the tree.",
+                    }, true);
+                    return true;
+                }
+            }
             const forked = app.submitForkMenu(agent, bring) catch |err| {
                 debug_trace.logf("session", "fork failed err={s}", .{@errorName(err)});
                 try app.writeDomainNotice(.{

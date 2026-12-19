@@ -460,6 +460,7 @@ pub fn Handlers(comptime App: type) type {
                 .show_agents = commandShowAgents,
                 .reset_session = commandResetSession,
                 .resume_session = commandResumeSession,
+                .session_tree = commandSessionTree,
                 .fork_session = commandForkSession,
 
                 .show_help = commandShowHelp,
@@ -744,6 +745,19 @@ pub fn Handlers(comptime App: type) type {
 
         fn openSessionPickerOnScreen(app: *App) !void {
             try app_session_runtime.Runtime(App).openSessionPicker(app, agents.screenAgentOf(app));
+        }
+
+        fn commandSessionTree(ctx: *anyopaque) !void {
+            const app: *App = @ptrCast(@alignCast(ctx));
+            if (comptime !runtime_profile.allows(App, .durable_sessions)) {
+                return app.writeDomainNotice(.{
+                    .topic = "session",
+                    .tone = .warning,
+                    .body = "/tree needs local session storage",
+                }, true);
+            }
+            closeFooterMenus(app);
+            try app_session_runtime.Runtime(App).openTreeMenu(app, agents.screenAgentOf(app));
         }
 
         fn commandForkSession(ctx: *anyopaque) !void {

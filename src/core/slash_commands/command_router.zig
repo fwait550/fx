@@ -16,6 +16,7 @@ pub const ParsedCommand = union(enum) {
     resume_session,
     rename_session: []const u8,
     fork_session,
+    session_tree,
     help,
     login,
     logout: []const u8,
@@ -128,6 +129,7 @@ pub const CommandHandlers = struct {
     reset_session: *const fn (ctx: *anyopaque) anyerror!void,
     resume_session: *const fn (ctx: *anyopaque) anyerror!void,
     fork_session: *const fn (ctx: *anyopaque) anyerror!void,
+    session_tree: *const fn (ctx: *anyopaque) anyerror!void,
     show_help: *const fn (ctx: *anyopaque) anyerror!void,
     login: *const fn (ctx: *anyopaque) anyerror!void,
     logout: *const fn (ctx: *anyopaque, rest: []const u8) anyerror!void,
@@ -192,6 +194,7 @@ fn parsedCommand(kind: SlashKind, payload: []const u8) ParsedCommand {
         .resume_session => .resume_session,
         .rename_session => .{ .rename_session = payload },
         .fork_session => .fork_session,
+        .session_tree => .session_tree,
         .help => .help,
         .login => .login,
         .logout => .{ .logout = payload },
@@ -264,6 +267,7 @@ pub fn route(registry: SlashRegistry, handlers: *const CommandHandlers, cmd: []c
         .resume_session => try handlers.resume_session(handlers.ctx),
         .rename_session => |rest| try handlers.rename_session(handlers.ctx, rest),
         .fork_session => try handlers.fork_session(handlers.ctx),
+        .session_tree => try handlers.session_tree(handlers.ctx),
         .help => try handlers.show_help(handlers.ctx),
         .login => try handlers.login(handlers.ctx),
         .logout => |rest| try handlers.logout(handlers.ctx, rest),
@@ -359,8 +363,10 @@ test "parse recognizes interactive resume" {
     try std.testing.expectEqual(ParsedCommand.resume_session, parse(testSlashRegistry(), "/resume"));
 }
 
-test "parse recognizes fork without a payload" {
+test "parse recognizes tree and fork without a payload" {
     try std.testing.expectEqual(ParsedCommand.fork_session, parse(testSlashRegistry(), "/fork"));
+    try std.testing.expectEqual(ParsedCommand.session_tree, parse(testSlashRegistry(), "/tree"));
+    try std.testing.expectEqual(ParsedCommand.unknown, parse(testSlashRegistry(), "/tree 2"));
     try std.testing.expectEqual(ParsedCommand.unknown, parse(testSlashRegistry(), "/fork 2"));
 }
 
@@ -658,6 +664,7 @@ fn testHandlers(ctx: *TestContext) CommandHandlers {
         .reset_session = unexpectedNoPayload,
         .resume_session = unexpectedNoPayload,
         .fork_session = unexpectedNoPayload,
+        .session_tree = unexpectedNoPayload,
         .show_help = unexpectedNoPayload,
         .login = unexpectedNoPayload,
         .logout = unexpectedPayload,

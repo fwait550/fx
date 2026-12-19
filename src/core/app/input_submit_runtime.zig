@@ -1336,7 +1336,7 @@ pub fn SubmitRuntime(comptime App: type) type {
             if (comptime !@hasDecl(App, "subagentOnScreen")) return false;
             if (!app.subagentOnScreen()) return false;
             switch (command.kind) {
-                .new_session, .resume_session, .fork_session, .clear_screen, .reset_session => {},
+                .new_session, .resume_session, .session_tree, .fork_session, .clear_screen, .reset_session => {},
                 else => return false,
             }
             // The composer is cleared first, so the key the notice names is

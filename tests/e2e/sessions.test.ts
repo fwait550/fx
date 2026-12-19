@@ -3556,6 +3556,61 @@ test.skipIf(!tmuxAvailable())(forkShrinkTest, async () => {
 }, TIMEOUT * 6);
 
 
+test.skipIf(!tmuxAvailable())("/tree branches before a prompt, returns to the original and continues after a reply", async () => {
+  const fixture = createFixture("fx-session-tree-");
+  const gateway = replyToLatest([["First tree prompt.", "TREE_FIRST"], ["Rewrite this prompt.", "TREE_ORIGINAL"], ["Other path.", "TREE_ALTERNATIVE"]]);
+  let running: TmuxSession | undefined;
+  try {
+    const app = await startApp(fixture, gateway, []);
+    const session = app.session;
+    running = session;
+    const openTree = async () => {
+      await session.sendText("/tree");
+      return session.waitForPane((pane) => pane.includes("Session tree") && pane.includes("Current session"), TIMEOUT);
+    };
+    await session.sendText("First tree prompt.");
+    await session.waitForReplyAndTurnEnd("TREE_FIRST", TIMEOUT);
+    await session.sendText("Rewrite this prompt.");
+    await session.waitForReplyAndTurnEnd("TREE_ORIGINAL", TIMEOUT);
+    const source = onlySessionId(fixture.home);
+    expect(await openTree()).toContain("Before prompt");
+    await session.sendKeys("Escape");
+    await session.waitForPane((pane) => !pane.includes("Session tree"), TIMEOUT);
+    expect(onlySessionId(fixture.home)).toBe(source);
+    await openTree();
+    await session.sendKeys("Up");
+    await session.sendKeys("Up");
+    await session.sendKeys("Enter");
+    await waitForForkNotice(session, source, "Rewrite this prompt.");
+    await session.sendKeys("C-u");
+    await session.sendText("Other path.");
+    await session.waitForReplyAndTurnEnd("TREE_ALTERNATIVE", TIMEOUT);
+    const branch = rootSessionIds(fixture.home).find((id) => id !== source)!;
+    expect(readFileSync(join(sessionDir(fixture.home, branch), "log.jsonl"), "utf8")).not.toContain("TREE_ORIGINAL");
+    await openTree();
+    await session.waitForText("Branch", TIMEOUT);
+    await session.sendKeys("Down");
+    await session.sendKeys("Enter");
+    await session.waitForPane((pane) => !pane.includes("Session tree") && pane.includes("TREE_ORIGINAL"), TIMEOUT);
+    expect(rootSessionIds(fixture.home)).toHaveLength(2);
+    expect(await openTree()).toContain("After reply");
+    await session.sendKeys("Up");
+    await session.sendKeys("Enter");
+    await session.waitForPane((pane) => !pane.includes("Session tree") && pane.includes(`fx --resume ${source}`) && hasEmptyComposer(pane), TIMEOUT);
+    const roots = rootSessionIds(fixture.home);
+    expect(roots).toHaveLength(3);
+    const after = roots.find((id) => id !== source && id !== branch)!;
+    expect(logLines(fixture.home, after).filter((line) => line.kind === "turn_committed")).toHaveLength(2);
+    await quitApp(app);
+    running = undefined;
+    for (const id of roots) expectWholeLog(fixture, id);
+  } finally {
+    await running?.kill();
+    gateway.stop();
+    rmSync(fixture.root, { recursive: true, force: true });
+  }
+}, TIMEOUT * 5);
+
 const forkTest = "/fork starts a session before a chosen prompt and leaves the source as it was";
 test.skipIf(!tmuxAvailable())(forkTest, async () => {
   const fixture = createFixture("fx-v2-app-fork-");

@@ -30,13 +30,24 @@ const as_it_stands_label = "Fork at this exact point";
 const min_text_cols_with_number: u16 = 4;
 
 /// The keys the prompt list takes, strictly widest to narrowest.
-pub const list_hint_variants = [_][]const u8{
+const list_hint_variants = [_][]const u8{
     "↑↓ navigate     enter fork     esc close",
     "↑↓ navigate  enter fork  esc close",
     "↑↓ move  enter fork  esc",
     "enter fork  esc close",
     "enter esc",
 };
+
+pub fn listHints(projection: ForkMenuProjection) []const []const u8 {
+    const tree = projection.tree orelse return &list_hint_variants;
+    if (tree.len == 0) return &.{"esc close"};
+    return switch (tree[projection.selected]) {
+        .current => &.{ "↑↓ navigate     enter or esc close", "↑↓ move  esc close", "esc close" },
+        .branch => &.{ "↑↓ navigate     enter resume     esc close", "↑↓ move  enter resume  esc", "enter resume", "enter esc" },
+        .before_prompt => &.{ "↑↓ navigate     enter fork and edit     esc close", "↑↓ move  enter fork and edit  esc", "enter fork", "enter esc" },
+        .after_reply => &list_hint_variants,
+    };
+}
 
 /// The keys the question takes, widest first.
 pub const question_hint_variants = [_][]const u8{
@@ -127,6 +138,11 @@ fn isAsItStands(projection: ForkMenuProjection, index: usize) bool {
 
 /// What row `index` shows: a prompt, or the row below the newest one.
 fn rowLabel(projection: ForkMenuProjection, index: usize) []const u8 {
+    if (projection.tree) |tree| return switch (tree[index]) {
+        .before_prompt => |message| message.preview,
+        .after_reply => |message| message.text,
+        .current, .branch => "",
+    };
     return if (isAsItStands(projection, index)) as_it_stands_label else projection.points[index].prompt;
 }
 
@@ -205,7 +221,7 @@ const QuestionLayout = struct {
     columns: Columns = .{ .indent = 0, .number_digits = 0, .number_col = 0, .text_width = 0, .question_width = 0 },
 
     fn build(projection: ForkMenuProjection, count: usize, width: u16, row_budget: u16) QuestionLayout {
-        if (width == 0 or row_budget == 0 or projection.points.len == 0) return .{};
+        if (width == 0 or row_budget == 0 or !projection.active()) return .{};
         const columns = Columns.of(projection.points.len, width);
         var q_buf: [64]u8 = undefined;
         const q_text = questionText(&q_buf, count);
@@ -256,6 +272,11 @@ const QuestionLayout = struct {
 pub fn menuRowCount(projection: ForkMenuProjection, width: u16, row_budget: u16) u16 {
     if (projection.question) |count| {
         return QuestionLayout.build(projection, count, width, row_budget).row_count;
+    }
+    if (projection.tree) |tree| {
+        if (width == 0 or row_budget == 0) return 0;
+        if (tree.len == 0) return 1;
+        return @intCast(@min(row_budget, header_rows + tree.len));
     }
     return ListLayout.build(projection, width, row_budget).row_count;
 }
@@ -383,7 +404,58 @@ fn listWindowStart(projection: ForkMenuProjection, list: ListLayout) usize {
 /// The first prompt line shown: `projection.window_start`, moved only as far as
 /// it takes to show the whole selected prompt, so the list scrolls at its edges.
 pub fn windowStart(projection: ForkMenuProjection, width: u16, row_budget: u16) usize {
+    if (projection.tree) |tree| {
+        const rows = if (row_budget > 1) row_budget - header_rows else row_budget;
+        const initial = if (projection.window_start == std.math.maxInt(usize)) projection.selected -| (rows / 2) else projection.window_start;
+        return @import("../../core/shared/list_window.zig").updateEdgeStart(initial, tree.len, projection.selected, rows);
+    }
     return listWindowStart(projection, ListLayout.build(projection, width, row_budget));
+}
+
+fn composeTreeRow(alloc: Allocator, projection: ForkMenuProjection, row_index: u16, width: u16, row_budget: u16) !std.ArrayList(u8) {
+    const tree = projection.tree.?;
+    const header: u16 = @intFromBool(row_budget > 1);
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(alloc);
+    var selected = true;
+    if (tree.len == 0) {
+        if (row_index != 0) return .empty;
+        try text.appendSlice(alloc, "Loading session tree…");
+    } else if (row_index < header) {
+        try text.appendSlice(alloc, "Session tree");
+    } else {
+        const index = windowStart(projection, width, row_budget) + row_index - header;
+        if (index >= tree.len) return .empty;
+        selected = index == projection.selected;
+        switch (tree[index]) {
+            .before_prompt => |message| try text.print(alloc, "  Before prompt {d}  {s}", .{ message.turn, message.preview }),
+            .after_reply => |message| try text.print(alloc, "  After reply {d}  {s}", .{ message.turn, message.text }),
+            .current, .branch => {
+                const origin = switch (tree[index]) {
+                    .current => |session| blk: {
+                        try text.print(alloc, "● Current session  {f}", .{text_utils.terminalSafeTextLine(session.id)});
+                        break :blk session.origin;
+                    },
+                    .branch => |branch| blk: {
+                        const max_indent_levels = 8;
+                        try text.appendNTimes(alloc, ' ', @min(branch.depth, max_indent_levels) * 2);
+                        if (branch.origin != null) try text.appendSlice(alloc, "└─ ");
+                        try text.print(alloc, "Branch  {f}", .{text_utils.terminalSafeTextLine(branch.summary.id)});
+                        if (branch.summary.title) |title| try text.print(alloc, "  {f}", .{text_utils.terminalSafeTextLine(title)});
+                        break :blk branch.origin;
+                    },
+                    else => unreachable,
+                };
+                if (origin) |from| try text.print(alloc, "  ← {f} #{d}", .{ text_utils.terminalSafeTextLine(from.id), from.seq });
+            },
+        }
+    }
+    var row: std.ArrayList(u8) = .empty;
+    errdefer row.deinit(alloc);
+    try row.appendSlice(alloc, if (selected) ui_render.selected_completion_style else ui_render.dim_style);
+    try row_text.appendSingleLineEllipsized(alloc, &row, text.items, width);
+    try row.appendSlice(alloc, ui_render.reset_style);
+    return row;
 }
 
 fn appendNumberGutter(alloc: Allocator, row: *std.ArrayList(u8), columns: Columns, index: usize, first_line: bool) !void {
@@ -411,6 +483,7 @@ pub fn composeForkMenuRow(
     if (projection.question) |count| {
         return composeQuestionRow(alloc, projection, count, row_index, width, row_budget);
     }
+    if (projection.tree != null) return composeTreeRow(alloc, projection, row_index, width, row_budget);
     const list = ListLayout.build(projection, width, row_budget);
     if (row_index >= list.row_count) return .empty;
     if (list.show_header and row_index == 0) return composeHeaderRow(alloc, projection.points.len, width);
@@ -493,6 +566,32 @@ fn gridRow(grid: vt_emulator.Grid, alloc: Allocator, row_index: usize) ![]u8 {
     errdefer out.deinit(alloc);
     try grid.rowTextTrimmed(@intCast(row_index + 1), &out);
     return out.toOwnedSlice(alloc);
+}
+
+test "/tree shows one row per node, including the selection in a one-line window" {
+    const alloc = std.testing.allocator;
+    const rows = [_]@import("../../core/session/session_adapter.zig").SessionTree.Row{
+        .{ .before_prompt = .{ .turn = 1, .text = "prompt", .preview = "prompt" } },
+        .{ .after_reply = .{ .turn = 1, .text = "reply" } },
+        .{ .current = .{ .id = "current" } },
+    };
+    var projection: ForkMenuProjection = .{ .tree = &rows, .selected = 2 };
+    try std.testing.expect(projection.active());
+    try std.testing.expectEqual(@as(u16, 4), menuRowCount(projection, 72, 12));
+    for ([_][]const u8{ "Session tree", "Before prompt 1", "After reply 1", "Current session" }, 0..) |label, i| {
+        const row = try testRow(projection, @intCast(i), 72, 12);
+        defer alloc.free(row.text);
+        try std.testing.expect(std.mem.find(u8, row.text, label) != null);
+    }
+    const only = try testRow(projection, 0, 20, 1);
+    defer alloc.free(only.text);
+    try std.testing.expect(only.selected);
+    try std.testing.expect(std.mem.find(u8, only.text, "Current session") != null);
+    projection.selected = 1;
+    projection.question = 1;
+    try std.testing.expect(menuRowCount(projection, 72, 12) > 1);
+    projection = .{ .tree = &.{} };
+    try std.testing.expectEqual(@as(u16, 1), menuRowCount(projection, 72, 12));
 }
 
 test "fork menu shows each prompt in at most three lines, ending a cut one with an ellipsis" {

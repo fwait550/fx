@@ -193,6 +193,7 @@ pub const SessionMenuProjection = struct {
 pub const ForkMenuProjection = struct {
     /// The session's prompts, oldest first.
     points: []const session_adapter.Session.ForkPoint = &.{},
+    tree: ?[]const session_adapter.SessionTree.Row = null,
     selected: usize = 0,
     window_start: usize = 0,
     /// While the menu asks whether the fork takes copies of the session's
@@ -200,7 +201,7 @@ pub const ForkMenuProjection = struct {
     question: ?usize = null,
 
     pub fn active(self: ForkMenuProjection) bool {
-        return self.points.len > 0;
+        return self.tree != null or self.points.len > 0;
     }
 };
 

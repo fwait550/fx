@@ -147,6 +147,7 @@ const resumePageLimitForRows = session_persistence.resumePageLimitForRows;
 pub fn forkMenuProjection(menu: *const session_persistence.ForkMenu) render_input.ForkMenuProjection {
     return .{
         .points = menu.points,
+        .tree = if (menu.tree) |tree| tree.rows else null,
         .selected = menu.selected,
         .window_start = menu.window_start,
         .question = if (menu.question) |children| copyableCount(children) else null,
@@ -2961,11 +2962,32 @@ pub fn Runtime(comptime App: type) type {
         /// (`tests/tla/session_picker/SessionOpen.tla`).
         pub fn pollSessionPickerOpen(app: *App, agent: *AppAgent) !void {
             const open = &agent.session_persistence.session_picker_open;
+            const menu = &agent.session_persistence.fork_menu;
+            if (!menu.loadingTree()) open.cancelTree();
             if (open.replaying()) |task| {
                 advancePickerReplay(app, agent, task) catch |err| failPickerOpen(app, agent, task, err);
                 return;
             }
             const task = open.completed() orelse return;
+            if (task.request.action == .tree) {
+                defer finishPickerOpen(app, agent);
+                if (task.abandoned or !menu.loadingTree()) return;
+                if (!optionalStringEql(pickerActiveId(agent), task.request.session_id)) return menu.close(app.alloc);
+                if (task.failure) |err| {
+                    menu.close(app.alloc);
+                    debug_trace.logf("session", "event=tree_load_failed err={s}", .{@errorName(err)});
+                    if (comptime @hasDecl(App, "writeDomainNotice")) try app.writeDomainNotice(.{
+                        .topic = "session",
+                        .tone = .warning,
+                        .body = "Unable to read the session tree. Your session is still open.",
+                    }, true);
+                    return;
+                }
+                menu.tree = task.tree;
+                task.tree = null;
+                menu.selected = menu.tree.?.current;
+                return;
+            }
             if (task.request.action == .delete) {
                 const picker = &agent.session_persistence.session_picker;
                 const current = !task.abandoned and picker.active and picker.delete_feedback == .deleting;
@@ -3030,6 +3052,15 @@ pub fn Runtime(comptime App: type) type {
         fn finishPickerOpen(app: *App, agent: *AppAgent) void {
             agent.session_persistence.session_picker_open.finish() catch |err| {
                 debug_trace.logf("session", "event=picker_open_failed stage=start err={s}", .{@errorName(err)});
+                const menu = &agent.session_persistence.fork_menu;
+                if (menu.loadingTree()) {
+                    menu.close(app.alloc);
+                    if (comptime @hasDecl(App, "writeDomainNotice")) app.writeDomainNotice(.{
+                        .topic = "session",
+                        .tone = .warning,
+                        .body = "Unable to start reading the session tree.",
+                    }, true) catch |write_err| debug_trace.logf("session", "event=tree_notice_dropped err={s}", .{@errorName(write_err)});
+                }
                 const picker = &agent.session_persistence.session_picker;
                 if (picker.active) picker.selection_failure = session_catalog.classifyResumeFailure(err);
             };
@@ -3286,6 +3317,35 @@ pub fn Runtime(comptime App: type) type {
             startPendingResume(app, agent);
         }
 
+        pub fn openTreeMenu(app: *App, agent: *AppAgent) !void {
+            const persistence = &agent.session_persistence;
+            const source = persistence.v2 orelse return app.writeDomainNotice(.{
+                .topic = "session",
+                .tone = .warning,
+                .body = "/tree needs a saved session",
+            }, true);
+            if (agent.stream.active) return showTreeWaitsForTurn(app);
+            const open = &persistence.session_picker_open;
+            open.cancelTree();
+            const request = try session_persistence.SessionPickerOpen.Request.forTree(source);
+            if (!try open.enter(source.store, request)) return status_note.showOn(app, .{
+                .topic = "session",
+                .tone = .neutral,
+                .body = "Wait for the session picker to finish before opening /tree",
+            });
+            persistence.fork_menu.close(app.alloc);
+            persistence.fork_menu.tree = .{};
+            requestPickerFrame(app);
+        }
+
+        fn showTreeWaitsForTurn(app: *App) !void {
+            return status_note.showOn(app, .{
+                .topic = "session",
+                .tone = .neutral,
+                .body = "/tree is available once the current turn finishes",
+            });
+        }
+
         /// Opens `/fork`'s menu of the session's prompts with the row below
         /// the newest one selected, which forks the session as it stands
         /// (D119), or says why it cannot (D58).
@@ -3348,9 +3408,37 @@ pub fn Runtime(comptime App: type) type {
         /// each of them or of none. The row below the newest prompt forks
         /// only while no turn runs, and says so otherwise (D119).
         pub fn submitForkMenu(app: *App, agent: *AppAgent, bring: ?bool) !ForkMenuOutcome {
+            const menu = &agent.session_persistence.fork_menu;
+            if (menu.tree) |tree| {
+                if (menu.loadingTree()) return .menu_open;
+                if (tree.rows[menu.selected] == .current) {
+                    menu.close(app.alloc);
+                    return .as_it_stands;
+                }
+                if (agent.stream.active) {
+                    menu.dropQuestion(app.alloc);
+                    try showTreeWaitsForTurn(app);
+                    return .menu_open;
+                }
+                if (tree.rows[menu.selected] == .branch) {
+                    // Give the regular resume picker the exact row. Its busy,
+                    // cancel and workspace prompts still apply to this pick.
+                    const picker = &agent.session_persistence.session_picker;
+                    picker.deinit(app.alloc);
+                    try picker.appendSummary(app.alloc, tree.rows[menu.selected].branch.summary);
+                    picker.active = true;
+                    picker.scope = .all_workspaces;
+                    picker.load_state = .ready;
+                    // A shortcut may open the tree over a draft. Don't use
+                    // it as a search query for the branch being opened.
+                    if (comptime @hasDecl(@TypeOf(app.input_runtime), "setDraftAsideForQueryMenu")) app.input_runtime.setDraftAsideForQueryMenu();
+                    menu.close(app.alloc);
+                    _ = try resumeSelectedSession(app, agent);
+                    return .as_it_stands;
+                }
+            }
             // The fork is the choice, also while it asks about subagents.
             noteConversationChoice(app);
-            const menu = &agent.session_persistence.fork_menu;
             if (menu.forksAsItStands() and agent.stream.active) {
                 // A turn started while the menu was open. A question it asked
                 // closes, so every key and a sign-in picker it covered work
@@ -3396,18 +3484,19 @@ pub fn Runtime(comptime App: type) type {
         /// caller owns.
         fn forkAtSelection(app: *App, agent: *AppAgent, copies: []const session_adapter.Session.ChildCopy) !ForkMenuOutcome {
             const menu = &agent.session_persistence.fork_menu;
-            const points = menu.points;
             const at = menu.target();
             const outcome: ForkMenuOutcome = switch (at) {
-                .before_turn => .{ .before_prompt = try app.alloc.dupe(u8, points[menu.selected].prompt) },
-                .now, .pinned => .as_it_stands,
+                .before_turn => .{ .before_prompt = try app.alloc.dupe(u8, if (menu.tree) |tree|
+                    tree.rows[menu.selected].before_prompt.text
+                else
+                    menu.points[menu.selected].prompt) },
+                .after_turn, .now, .pinned => .as_it_stands,
             };
             errdefer if (outcome == .before_prompt) app.alloc.free(outcome.before_prompt);
             // `copies` borrow the question's children until the fork is made.
-            const question = menu.question;
+            var chosen = menu.*;
             menu.* = .{};
-            defer session_adapter.Session.freeForkPoints(app.alloc, points);
-            defer if (question) |children| session_adapter.freeChildren(app.alloc, children);
+            defer chosen.close(app.alloc);
             const source = agent.session_persistence.v2 orelse return error.SessionStoreUnavailable;
             const source_id = try app.alloc.dupe(u8, source.id());
             defer app.alloc.free(source_id);
@@ -11601,6 +11690,78 @@ test "/fork's row below the newest prompt waits for a running turn, then forks e
     try std.testing.expectEqual(@as(usize, 2), history.len);
     try std.testing.expectEqualStrings("second", history[1].assistant.user.text);
     try std.testing.expectEqualStrings("the last reply", history[1].assistant.assistant);
+}
+
+test "/tree cancels a read, forks at both edges, and resumes the original without losing later turns" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const paths = try testPaths(alloc, &tmp);
+    defer {
+        alloc.free(paths.home);
+        alloc.free(paths.workspace);
+    }
+    const home = try TestHome.install(alloc, paths.home);
+    defer home.deinit();
+    var app = try TestApp.init(alloc, paths.workspace);
+    defer app.deinit();
+    try configureTestPreferences(&app);
+    const Run = Runtime(TestApp);
+    const agent = app.agent();
+    try Run.initializePersistence(&app, agent, true);
+    try Run.beginFresh(&app, agent, .later, null);
+    const persistence = &agent.session_persistence;
+    const menu = &persistence.fork_menu;
+    const original = try alloc.dupe(u8, persistence.v2.?.id());
+    defer alloc.free(original);
+    for ([_][]const u8{ "first", "second\nline" }) |prompt| {
+        try persistence.v2.?.commitTurn(.{ .assistant = .{
+            .user = .{ .text = @constCast(prompt) },
+            .assistant = @constCast("reply"),
+        } }, types.ConversationLanguage.default());
+    }
+    try Run.openTreeMenu(&app, agent);
+    try std.testing.expect(menu.loadingTree());
+    menu.close(alloc);
+    try waitForSessionPickerOpen(&app);
+    try std.testing.expect(!menu.active());
+    try Run.openTreeMenu(&app, agent);
+    try waitForSessionPickerOpen(&app);
+    try std.testing.expectEqual(@as(usize, 4), menu.selected);
+    menu.move(100);
+    try std.testing.expectEqual(@as(usize, 4), menu.selected);
+    try std.testing.expect(try Run.submitForkMenu(&app, agent, null) == .as_it_stands);
+    try std.testing.expect(!menu.active());
+    try std.testing.expectEqualStrings(original, persistence.v2.?.id());
+
+    try Run.openTreeMenu(&app, agent);
+    try waitForSessionPickerOpen(&app);
+    menu.move(-3);
+    try std.testing.expectEqual(@as(u64, 1), menu.target().after_turn);
+    try std.testing.expect(try Run.submitForkMenu(&app, agent, null) == .as_it_stands);
+    try std.testing.expect(!std.mem.eql(u8, original, persistence.v2.?.id()));
+    var fork = try persistence.v2.?.durableState(alloc, paths.workspace);
+    defer fork.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 1), fork.state.history.len);
+    try std.testing.expectEqualStrings("reply", fork.state.history[0].assistant.assistant);
+
+    try Run.openTreeMenu(&app, agent);
+    try waitForSessionPickerOpen(&app);
+    menu.move(1);
+    try std.testing.expectEqualStrings(original, menu.tree.?.rows[menu.selected].branch.summary.id);
+    _ = try Run.submitForkMenu(&app, agent, null);
+    try waitForSessionPickerOpen(&app);
+    try std.testing.expectEqualStrings(original, persistence.v2.?.id());
+    try Run.openTreeMenu(&app, agent);
+    try waitForSessionPickerOpen(&app);
+    menu.move(-2);
+    const outcome = try Run.submitForkMenu(&app, agent, null);
+    try std.testing.expect(outcome == .before_prompt);
+    defer alloc.free(outcome.before_prompt);
+    try std.testing.expectEqualStrings("second\nline", outcome.before_prompt);
+    var before = try persistence.v2.?.durableState(alloc, paths.workspace);
+    defer before.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 1), before.state.history.len);
 }
 
 const fork_test_kid = "1786460757753-kid";

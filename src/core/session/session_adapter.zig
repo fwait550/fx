@@ -6103,6 +6103,8 @@ pub const Session = struct {
         /// Before the prompt that opened this turn (a `ForkPoint.turn`): the
         /// fork holds every turn before it (D58).
         before_turn: u64,
+        /// Through the reply's last turn, including a continued turn.
+        after_turn: u64,
         /// The session as it stands: every turn, and every line after the
         /// last one, up to a turn that still runs (D119).
         now,
@@ -6114,6 +6116,7 @@ pub const Session = struct {
         fn point(at: ForkAt) error{InvalidForkPoint}!sm.ForkPoint {
             return switch (at) {
                 .before_turn => |turn| if (turn == 0) error.InvalidForkPoint else .{ .turn = turn - 1 },
+                .after_turn => |turn| if (turn == 0) error.InvalidForkPoint else .{ .turn = turn },
                 .now => .now,
                 .pinned => |line| .{ .line = line },
             };
@@ -6871,6 +6874,161 @@ const Source = struct {
     }
 };
 
+/// The visible history of one session, then the other saved sessions in
+/// its fork family. All slices belong to the result's arena.
+pub const SessionTree = struct {
+    arena: ?std.heap.ArenaAllocator = null,
+    rows: []const Row = &.{},
+    current: usize = 0,
+
+    const Origin = struct { id: []const u8, seq: u64 };
+    const Message = struct { turn: u64, text: []const u8 };
+    pub const Row = union(enum) {
+        before_prompt: struct { turn: u64, text: []const u8, preview: []const u8 },
+        after_reply: Message,
+        current: struct { id: []const u8, origin: ?Origin = null },
+        branch: struct { summary: *const session_store.SessionSummary, origin: ?Origin, depth: usize },
+    };
+
+    pub fn deinit(self: *SessionTree) void {
+        if (self.arena) |*arena| arena.deinit();
+        self.* = .{};
+    }
+
+    const Sink = struct {
+        alloc: Allocator,
+        arena: Allocator,
+        rows: std.ArrayList(Row) = .empty,
+        last_turn: ?u64 = null,
+
+        fn turn(self: *Sink, value: types.HistoryTurn, number: ?u64) !void {
+            defer types.freeHistoryTurn(self.alloc, value);
+            const user = switch (value) {
+                .assistant => |entry| entry.user,
+                .interrupted => |entry| entry.user,
+                .compacted_summary => return,
+            };
+            if (user.author == .child) return;
+            const first = number orelse return error.InvalidConversationFrame;
+            // Only the preview is escaped. The composer gets the full input,
+            // including line endings and tabs, just as it does for `/fork`.
+            const prompt = try self.arena.dupe(u8, user.text);
+            const shown = try self.preview(prompt);
+            try self.rows.append(self.arena, .{ .before_prompt = .{ .turn = first, .text = prompt, .preview = shown } });
+            // An interrupted turn has no complete answer to continue from.
+            if (value != .assistant) return;
+            const last = self.last_turn orelse return error.InvalidConversationFrame;
+            const reply = try self.preview(value.assistant.assistant);
+            try self.rows.append(self.arena, .{ .after_reply = .{ .turn = last, .text = reply } });
+        }
+
+        fn preview(self: *Sink, text: []const u8) ![]const u8 {
+            const preview_bytes = 512;
+            const shown = try text_utils.dupeTerminalSafeText(self.arena, text_utils.utf8PrefixByBytes(text, preview_bytes));
+            std.mem.replaceScalar(u8, shown, '\t', ' ');
+            return shown;
+        }
+
+        fn summary(_: *Sink, _: []const u8) !void {}
+    };
+
+    const Node = struct {
+        item: ?sm.Summary = null,
+        parent: ?*Node = null,
+        first_child: ?*Node = null,
+        sibling: ?*Node = null,
+        origin: ?Origin = null,
+
+        fn get(nodes: *collections.StringArrayMap(*Node), scratch: Allocator, id: []const u8) !*Node {
+            if (nodes.get(id)) |node| return node;
+            const node = try scratch.create(Node);
+            node.* = .{};
+            try nodes.put(scratch, id, node);
+            return node;
+        }
+
+        fn link(node: *Node, nodes: *collections.StringArrayMap(*Node), scratch: Allocator, src: Source) !void {
+            var first = try src.read(src.store.manager.gpa, .start, 1);
+            defer first.deinit();
+            if (first.entries.len == 0) return error.InvalidSessionFormat;
+            const body = first.entries[0].body orelse return error.InvalidSessionFormat;
+            if (body != .session_created or body.session_created.role != .root or
+                !std.mem.eql(u8, body.session_created.id, src.id)) return error.InvalidSessionFormat;
+            const origin = body.session_created.forked_from orelse return;
+            if (!sm.validId(origin.id) or origin.seq == 0 or std.mem.eql(u8, origin.id, src.id)) return error.InvalidSessionFormat;
+            const id = try scratch.dupe(u8, origin.id);
+            const parent = try get(nodes, scratch, id);
+            node.origin = .{ .id = id, .seq = origin.seq };
+            node.parent = parent;
+            node.sibling = parent.first_child;
+            parent.first_child = node;
+        }
+
+        fn copyOrigin(node: *Node, arena: Allocator) !?Origin {
+            const from = node.origin orelse return null;
+            return .{ .id = try arena.dupe(u8, from.id), .seq = from.seq };
+        }
+    };
+
+    fn addBranches(src: Source, alloc: Allocator, arena: Allocator, rows: *std.ArrayList(Row), current: usize, cancelled: *const std.atomic.Value(bool)) !void {
+        var tmp = std.heap.ArenaAllocator.init(alloc);
+        defer tmp.deinit();
+        const scratch = tmp.allocator();
+        var nodes: collections.StringArrayMap(*Node) = .empty;
+        // The active session may not yet have a catalog entry.
+        const here = try Node.get(&nodes, scratch, src.id);
+        try here.link(&nodes, scratch, src);
+        rows.items[current].current.origin = try here.copyOrigin(arena);
+        if (cancelled.load(.acquire)) return error.Cancelled;
+        var page = try src.store.manager.list(alloc, .all, null, std.math.maxInt(usize));
+        defer page.deinit();
+        // Prepending oldest first keeps siblings in the catalog's order.
+        var i = page.items.len;
+        while (i > 0) {
+            if (cancelled.load(.acquire)) return error.Cancelled;
+            i -= 1;
+            const item = page.items[i];
+            if (item.role != .root or !sm.validId(item.id) or std.mem.eql(u8, item.id, src.id)) continue;
+            const node = try Node.get(&nodes, scratch, item.id);
+            node.link(&nodes, scratch, .{ .store = src.store, .id = item.id }) catch |err| switch (err) {
+                error.OutOfMemory => return err,
+                // A stale catalog entry or unreadable header proves no edge.
+                else => continue,
+            };
+            node.item = item;
+        }
+        // A missing parent can still connect siblings, but has no row of
+        // its own. Never recurse through a malformed chain of log headers.
+        var root = here;
+        var hops: usize = 0;
+        while (root.parent) |parent| : (hops += 1) {
+            if (hops >= nodes.count()) return error.InvalidSessionFormat;
+            root = parent;
+        }
+        var cursor = root;
+        var depth: usize = 0;
+        while (true) {
+            if (cancelled.load(.acquire)) return error.Cancelled;
+            if (cursor.item) |item| {
+                const summary = try arena.create(session_store.SessionSummary);
+                summary.* = try summaryOf(arena, scratch, item);
+                const origin = try cursor.copyOrigin(arena);
+                try rows.append(arena, .{ .branch = .{ .summary = summary, .origin = origin, .depth = depth } });
+            }
+            if (cursor.first_child) |child| {
+                cursor = child;
+                depth += 1;
+                continue;
+            }
+            while (cursor.sibling == null) {
+                cursor = cursor.parent orelse return;
+                depth -= 1;
+            }
+            cursor = cursor.sibling.?;
+        }
+    }
+};
+
 /// A session's log as a background thread reads it (`Session.cycleReader`).
 /// It holds the session's blob host, so it reads through the open session
 /// while it is open and through the process's manager after it closes, as a
@@ -6890,6 +7048,24 @@ pub const CycleReader = struct {
 
     fn source(self: *const CycleReader) Source {
         return .{ .store = self.store, .id = self.host.id, .host = self.host, .files_path = self.files_path };
+    }
+
+    /// Read-only snapshot for `/tree`. The caller owns the returned arena.
+    pub fn sessionTree(self: *const CycleReader, alloc: Allocator, cancelled: *const std.atomic.Value(bool)) !SessionTree {
+        if (cancelled.load(.acquire)) return error.Cancelled;
+        var arena = std.heap.ArenaAllocator.init(alloc);
+        errdefer arena.deinit();
+        const a = arena.allocator();
+        var sink: SessionTree.Sink = .{ .alloc = alloc, .arena = a };
+        var callback = ReplaySink.init(&sink);
+        callback.last_turn = &sink.last_turn;
+        callback.cancelled = cancelled;
+        const src = self.source();
+        try replay(src, alloc, .start, null, callback);
+        const current = sink.rows.items.len;
+        try sink.rows.append(a, .{ .current = .{ .id = try a.dupe(u8, src.id) } });
+        try SessionTree.addBranches(src, alloc, a, &sink.rows, current, cancelled);
+        return .{ .arena = arena, .rows = sink.rows.items, .current = current };
     }
 
     /// `visitHistory` over one compaction cycle: the turns after the
@@ -8443,6 +8619,10 @@ const ReplaySink = struct {
     /// The replay reads only the lines before this offset and ends there as
     /// it ends at the log's end. Null reads to the end.
     stop_offset: ?u64 = null,
+    /// `/tree` needs both ends of a continued turn. The callback's number
+    /// identifies its first turn, while this records the final turn.
+    last_turn: ?*?u64 = null,
+    cancelled: ?*const std.atomic.Value(bool) = null,
 
     fn init(sink: anytype) ReplaySink {
         const SinkPtr = @TypeOf(sink);
@@ -8707,6 +8887,7 @@ fn endStayingTurn(
     switch (end) {
         .final => {
             countKept(sink, kept or joined.held_kept);
+            if (sink.last_turn) |last| last.* = number;
             try sink.turn(joined.turn, joined.number);
         },
         .held => |fallback| held.* = .{ .turn = joined.turn, .number = joined.number orelse fallback, .kept = kept or joined.held_kept },
@@ -8971,6 +9152,7 @@ noinline fn replay(
     var prefixes: std.ArrayList(RunningPrefix) = .empty;
     var from = start;
     reading: while (true) {
+        if (sink.cancelled) |flag| if (flag.load(.acquire)) return error.Cancelled;
         var page = try src.read(src.store.manager.gpa, from, replay_page_lines);
         defer page.deinit();
         for (page.entries) |entry| {
@@ -20233,6 +20415,74 @@ test "a resumed continuation that fails after the close's mark is not dropped: t
     c.close();
     try testing.expectEqual(@as(usize, 0), try countItems(t.store.manager, id, superseded_type));
     try testing.expectEqual(marks_before + 1, try countItems(t.store.manager, id, closing_type));
+}
+
+test "/tree cuts a continued reply at the final turn while editing starts before the first" {
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    const alloc = testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const id = try writeThreeYields(&t, arena.allocator());
+    defer alloc.free(id);
+    const session = try Session.resumeSession(alloc, &t.store, .{ .id = id }, "/w", .app);
+    defer session.close();
+    const base: types.ExecutionMemory = .{ .tool_steps = try stepsUpTo(arena.allocator(), 4) };
+    session.setContinuesYielded(&base, 0);
+    try session.commitTurn(.{ .assistant = .{
+        .user = .{ .text = @constCast("work") },
+        .assistant = @constCast("finished"),
+        .execution = base,
+    } }, types.ConversationLanguage.default());
+    var reader = try session.cycleReader(alloc);
+    defer reader.deinit();
+    const cancel = std.atomic.Value(bool).init(false);
+    var tree = try reader.sessionTree(alloc, &cancel);
+    defer tree.deinit();
+    try testing.expectEqual(@as(usize, 2), tree.current);
+    try testing.expectEqual(@as(u64, 1), tree.rows[0].before_prompt.turn);
+    try testing.expectEqual(@as(u64, 5), tree.rows[1].after_reply.turn);
+    try testing.expectEqualStrings("finished", tree.rows[1].after_reply.text);
+}
+
+test "/tree follows only saved fork origins through siblings and descendants" {
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    const alloc = testing.allocator;
+    var model = "m".*;
+    const root = try Session.create(alloc, &t.store, "/w", .app, testSeed(&model));
+    defer root.close();
+    try commitPrompt(root, "shared prompt");
+    const unrelated = try Session.create(alloc, &t.store, "/w", .app, testSeed(&model));
+    defer unrelated.close();
+    try commitPrompt(unrelated, "shared prompt");
+    const here = try root.fork(alloc, .{ .at = .now, .workspace = "/w", .host = .app });
+    defer here.close();
+    const sibling = try root.fork(alloc, .{ .at = .now, .workspace = "/w", .host = .app });
+    defer sibling.close();
+    const nested = try sibling.fork(alloc, .{ .at = .now, .workspace = "/w", .host = .app });
+    defer nested.close();
+    const prompt = "unfinished\r\nnext\tline\x1b[2J";
+    try here.commitTurn(.{ .interrupted = .{ .user = .{ .text = @constCast(prompt) } } }, types.ConversationLanguage.default());
+    var reader = try here.cycleReader(alloc);
+    defer reader.deinit();
+    var cancel = std.atomic.Value(bool).init(false);
+    var tree = try reader.sessionTree(alloc, &cancel);
+    defer tree.deinit();
+    try testing.expectEqual(@as(usize, 3), tree.current);
+    try testing.expectEqualStrings(prompt, tree.rows[2].before_prompt.text);
+    try testing.expect(std.mem.findScalar(u8, tree.rows[2].before_prompt.preview, 0x1b) == null);
+    try testing.expectEqualStrings(root.id(), tree.rows[3].current.origin.?.id);
+    try testing.expectEqual(@as(usize, 7), tree.rows.len);
+    try testing.expectEqualStrings(root.id(), tree.rows[4].branch.summary.id);
+    try testing.expectEqualStrings(sibling.id(), tree.rows[5].branch.summary.id);
+    try testing.expectEqualStrings(nested.id(), tree.rows[6].branch.summary.id);
+    try testing.expectEqualStrings(sibling.id(), tree.rows[6].branch.origin.?.id);
+    try testing.expectEqual(@as(usize, 2), tree.rows[6].branch.depth);
+    cancel.store(true, .release);
+    try testing.expectError(error.Cancelled, reader.sessionTree(alloc, &cancel));
 }
 
 test "fork points list every turn's prompt, an interrupted one included (D58)" {

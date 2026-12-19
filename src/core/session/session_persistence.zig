@@ -269,7 +269,10 @@ pub const SessionPicker = struct {
 /// the newest one a row that forks the session as it stands (D119).
 pub const ForkMenu = struct {
     points: []const session_adapter.Session.ForkPoint = &.{},
-    /// A prompt's index, or `points.len` for the row below the newest one.
+    /// `/tree` has explicit rows, including the current session. An empty
+    /// tree holds the menu open while its background read runs.
+    tree: ?session_adapter.SessionTree = null,
+    /// A tree row, a prompt's index, or `points.len` for `/fork`'s last row.
     selected: usize = 0,
     /// The first menu line shown. It starts past the end, which shows the
     /// newest prompts, and moves only as far as keeps the selection whole.
@@ -284,7 +287,11 @@ pub const ForkMenu = struct {
     pinned: ?u64 = null,
 
     pub fn active(self: *const ForkMenu) bool {
-        return self.points.len > 0;
+        return self.tree != null or self.points.len > 0;
+    }
+
+    pub fn loadingTree(self: *const ForkMenu) bool {
+        return if (self.tree) |tree| tree.rows.len == 0 else false;
     }
 
     pub fn asking(self: *const ForkMenu) bool {
@@ -294,20 +301,27 @@ pub const ForkMenu = struct {
     /// Moves the selection, stopping at the oldest prompt and at the row
     /// below the newest one. The question keeps the chosen row.
     pub fn move(self: *ForkMenu, delta: i32) void {
-        if (self.points.len == 0 or self.asking()) return;
+        if (!self.active() or self.asking() or self.loadingTree()) return;
+        const last = if (self.tree) |tree| tree.rows.len - 1 else self.points.len;
         const next = @as(i64, @intCast(self.selected)) + delta;
-        self.selected = @intCast(std.math.clamp(next, 0, @as(i64, @intCast(self.points.len))));
+        self.selected = @intCast(std.math.clamp(next, 0, @as(i64, @intCast(last))));
     }
 
     /// Whether the row below the newest prompt is selected.
     pub fn forksAsItStands(self: *const ForkMenu) bool {
-        return self.selected >= self.points.len;
+        return self.tree == null and self.selected >= self.points.len;
     }
 
     /// Where Enter forks: before the selected prompt, or the session as it
     /// stands on the row below the newest prompt, as it stood when Enter
     /// pinned it.
     pub fn target(self: *const ForkMenu) session_adapter.Session.ForkAt {
+        if (self.tree) |tree| return switch (tree.rows[self.selected]) {
+            .before_prompt => |entry| .{ .before_turn = entry.turn },
+            .after_reply => |entry| .{ .after_turn = entry.turn },
+            // These rows close the menu or resume, and never fork.
+            .current, .branch => unreachable,
+        };
         if (!self.forksAsItStands()) return .{ .before_turn = self.points[self.selected].turn };
         return if (self.pinned) |line| .{ .pinned = line } else .now;
     }
@@ -321,6 +335,7 @@ pub const ForkMenu = struct {
 
     pub fn close(self: *ForkMenu, alloc: Allocator) void {
         session_adapter.Session.freeForkPoints(alloc, self.points);
+        if (self.tree) |*tree| tree.deinit();
         if (self.question) |children| session_adapter.freeChildren(alloc, children);
         self.* = .{};
     }
@@ -1048,7 +1063,14 @@ pub const SessionPickerOpen = struct {
         stay_here: bool = false,
         /// A delete owns a snapshot of the current ID. The worker cannot
         /// read the UI's session pointer, which may change as the picker closes.
-        action: union(enum) { open, fork, delete: ?[]u8 } = .open,
+        action: union(enum) { open, fork, delete: ?[]u8, tree: session_adapter.CycleReader } = .open,
+
+        pub fn forTree(session: *session_adapter.Session) !Request {
+            var request = try init(session.id(), "");
+            errdefer request.deinit();
+            request.action = .{ .tree = try session.cycleReader(Task.alloc) };
+            return request;
+        }
 
         pub fn forDelete(session_id: []const u8, current: ?[]const u8) !Request {
             var request = try init(session_id, "");
@@ -1066,6 +1088,7 @@ pub const SessionPickerOpen = struct {
         pub fn deinit(self: *Request) void {
             Task.alloc.free(self.session_id);
             Task.alloc.free(self.workspace_root);
+            if (self.action == .tree) self.action.tree.deinit();
             if (self.action == .delete) {
                 if (self.action.delete) |id| Task.alloc.free(id);
             }
@@ -1121,6 +1144,7 @@ pub const SessionPickerOpen = struct {
         /// writes it during the read; the UI thread reads it once the task
         /// is done.
         forked_id: ?[]u8 = null,
+        tree: ?session_adapter.SessionTree = null,
         failure: ?anyerror = null,
         started_ns: i128,
         read_ns: i128 = 0,
@@ -1200,6 +1224,10 @@ pub const SessionPickerOpen = struct {
             if (self.request.action == .delete) {
                 if (optionalStringEql(self.request.action.delete, self.request.session_id)) return error.Busy;
                 try self.store.deleteSession(self.request.session_id);
+                return;
+            }
+            if (self.request.action == .tree) {
+                self.tree = try self.request.action.tree.sessionTree(alloc, &self.cancel_requested);
                 return;
             }
             if (self.request.action == .fork) {
@@ -1324,6 +1352,7 @@ pub const SessionPickerOpen = struct {
             self.notices.deinit(alloc);
             if (self.other_folder) |folder| alloc.free(folder);
             if (self.forked_id) |id| alloc.free(id);
+            if (self.tree) |*tree| tree.deinit();
             if (self.replay) |replay| replay.deinit_fn(replay.state);
             for (self.cycle.items) |turn| types.freeHistoryTurn(alloc, turn);
             self.cycle.deinit(alloc);
@@ -1407,11 +1436,17 @@ pub const SessionPickerOpen = struct {
         };
     }
 
+    /// A closed or reopened tree drops only its own background read.
+    pub fn cancelTree(self: *SessionPickerOpen) void {
+        const request = if (self.pending) |*pending| pending else if (self.task) |task| &task.request else return;
+        if (request.action == .tree) self.cancel("tree_closed");
+    }
+
     /// The session the picker shows as opening, or null.
     pub fn openingId(self: *const SessionPickerOpen) ?[]const u8 {
-        if (self.pending) |request| return if (request.action == .delete) null else request.session_id;
+        if (self.pending) |request| return if (request.action == .tree or request.action == .delete) null else request.session_id;
         const task = self.task orelse return null;
-        return if (task.abandoned or task.request.action == .delete) null else task.request.session_id;
+        return if (task.abandoned or task.request.action == .delete or task.request.action == .tree) null else task.request.session_id;
     }
 
     /// Whether anything of the open is left: work, or a question.
