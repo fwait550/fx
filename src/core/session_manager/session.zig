@@ -3120,22 +3120,32 @@ pub fn childrenOf(env: *const Env, id_: []const u8) DeleteError![][]u8 {
 /// calls `purgeTrashed`; owned children are deleted first (`childrenOf`),
 /// so a Busy child never leaves an orphan.
 pub fn trashSession(env: *const Env, id_: []const u8) DeleteError!void {
+    const lock = try lockForDelete(env, id_);
+    defer if (lock) |file| env.s.closeFile(file);
+    try trashLocked(env, id_);
+}
+
+/// The caller holds the file through the rename. A missing lock file also
+/// prevents openParts from opening this session for writing.
+pub fn lockForDelete(env: *const Env, id_: []const u8) DeleteError!?storage.File {
     const s = env.s;
     if (!schema.validId(id_)) return error.NotFound;
     const dir = s.openDir(env.root, id_) catch |err| return notFoundOr(err);
-    var dir_open = true;
-    defer if (dir_open) s.closeDir(dir);
-    const lock = s.openFile(dir, "lock", .read_write) catch |err| switch (err) {
+    defer s.closeDir(dir);
+    const lock = s.openFile(dir, "lock", .read_write) catch |err| return switch (err) {
         error.NotFound => null,
-        else => |io_err| return storage.ioFault(io_err),
+        else => |io_err| storage.ioFault(io_err),
     };
-    defer if (lock) |l| s.closeFile(l);
-    if (lock) |l| if (!(s.tryLock(l) catch |io_err| return storage.ioFault(io_err))) return error.Busy;
+    errdefer s.closeFile(lock);
+    if (!(s.tryLock(lock) catch |io_err| return storage.ioFault(io_err))) return error.Busy;
+    return lock;
+}
+
+pub fn trashLocked(env: *const Env, id_: []const u8) DeleteError!void {
+    const s = env.s;
     const trash = s.ensureDir(env.root, ".trash") catch |io_err| return storage.ioFault(io_err);
     defer s.closeDir(trash);
     s.deleteTree(trash, id_) catch |io_err| return storage.ioFault(io_err);
-    s.closeDir(dir);
-    dir_open = false;
     s.rename(env.root, id_, trash, id_) catch |err| return notFoundOr(err);
     s.syncDir(env.root) catch |io_err| return storage.ioFault(io_err);
     env.observeCatalog(id_, .trashed);

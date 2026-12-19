@@ -563,24 +563,53 @@ pub const Manager = struct {
     pub fn delete(m: *Manager, id: []const u8) DeleteError!void {
         try checkId(id);
         if (!try readyToRead(m)) return error.NotFound;
-        return m.deleteDepth(id, 0);
+        var locked: std.ArrayList(DeleteMember) = .empty;
+        defer {
+            for (locked.items) |member| {
+                if (member.lock) |lock| m.env.s.closeFile(lock);
+                m.gpa.free(member.id);
+            }
+            locked.deinit(m.gpa);
+        }
+        // Acquire every lock before trashing anything. An open parent or
+        // sibling must leave the whole family available for resume.
+        try m.lockDeleteFamily(&locked, id, null, 0);
+        var i = locked.items.len;
+        while (i > 0) {
+            i -= 1;
+            const member = locked.items[i];
+            try session_mod.trashLocked(&m.env, member.id);
+            m.catalog().del(member.id, m.nowMs()) catch m.indexStale(member.id);
+            try session_mod.purgeTrashed(&m.env, member.id);
+        }
     }
 
-    fn deleteDepth(m: *Manager, id: []const u8, depth: usize) DeleteError!void {
+    const DeleteMember = struct { id: []u8, lock: ?storage.File };
+
+    fn lockDeleteFamily(m: *Manager, locked: *std.ArrayList(DeleteMember), id: []const u8, parent: ?[]const u8, depth: usize) DeleteError!void {
+        try locked.ensureUnusedCapacity(m.gpa, 1);
+        const lock = session_mod.lockForDelete(&m.env, id) catch |err| {
+            if (err == error.NotFound and parent != null) return;
+            return err;
+        };
+        {
+            errdefer if (lock) |file| m.env.s.closeFile(file);
+            const copy = try m.gpa.dupe(u8, id);
+            locked.appendAssumeCapacity(.{ .id = copy, .lock = lock });
+        }
+        if (parent) |owner| {
+            // A child_spawned line alone cannot authorize deleting another root.
+            var summary = session_mod.readSummary(&m.env, id) catch return error.Io;
+            defer summary.deinit(m.gpa);
+            if (summary.identity.role != .child or !std.mem.eql(u8, summary.identity.parent orelse return error.Io, owner)) return error.Io;
+        }
+        if (depth == 8) return;
         const children = try session_mod.childrenOf(&m.env, id);
         defer {
             for (children) |c| m.gpa.free(c);
             m.gpa.free(children);
         }
-        if (depth < 8) for (children) |child| {
-            m.deleteDepth(child, depth + 1) catch |err| switch (err) {
-                error.NotFound => {},
-                else => return err,
-            };
-        };
-        try session_mod.trashSession(&m.env, id);
-        m.catalog().del(id, m.nowMs()) catch m.indexStale(id);
-        try session_mod.purgeTrashed(&m.env, id);
+        for (children) |child| try m.lockDeleteFamily(locked, child, id, depth + 1);
     }
 
     /// Doctor: checks every line and snapshot of one session.
@@ -1906,6 +1935,10 @@ const api_tests = struct {
         for (ids) |id| try testing.expect(!std.mem.eql(u8, id, c_id));
 
         try testing.expectError(error.Busy, m.delete(p_id));
+        // A refusal must leave the open session's children intact too.
+        var child = try m.peek(gpa, c_id);
+        defer child.deinit(gpa);
+        try testing.expectEqualStrings(p_id, child.parent.?);
         p.release();
         released = true;
         try m.delete(p_id);

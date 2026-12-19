@@ -89,6 +89,8 @@ CDPATH='' cd -- "$(dirname -- "$0")/."
 
 sim="-simulate num=${SIM_RUNS:-20000} -depth 20 -seed 1"
 tlc_verdicts "$@" <<EOF2
+SessionDelete delete -
+SessionDelete mutant-delete-early SafeDelete
 SessionOpen design-b -
 SessionOpen design-b-busy-launch -
 SessionOpen current UiNeverSlow

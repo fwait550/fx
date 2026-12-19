@@ -551,6 +551,22 @@ pub const Store = struct {
         return ids.items;
     }
 
+    /// Deletes only a saved root. The manager takes the family's writer locks
+    /// before any mutation, even if a picker read the catalog much earlier.
+    pub fn deleteSession(store: *Store, id: []const u8) !void {
+        if (!sm.validId(id)) return error.InvalidArgument;
+        const alloc = store.manager.gpa;
+        var peeked = store.manager.peek(alloc, id) catch |err| {
+            if (err == error.NotFound and try v1_conversion.hasFolder(store.home, id)) return error.UnsupportedVersion;
+            return err;
+        };
+        defer peeked.deinit(alloc);
+        if (peeked.role != .root) return error.ChildSession;
+        io_mod.e2eFailIfDurableMutationAttempted();
+        try store.manager.delete(id);
+        store.removeFiles(id, "picker_delete");
+    }
+
     /// Whether another process has session `id` open; true when unsure.
     pub fn sessionBusy(store: *Store, id: []const u8) bool {
         return store.manager.isBusy(id) catch true;
@@ -11654,6 +11670,24 @@ const TestHome = struct {
         t.tmp.cleanup();
     }
 };
+
+test "picker deletion rejects an open session and removes it after the writer leaves" {
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    var model = "test-model".*;
+    const id = blk: {
+        const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
+        defer s.close();
+        try s.commitTurn(assistantTurn("question", "answer"), types.ConversationLanguage.default());
+        try testing.expectError(error.Busy, t.store.deleteSession(s.id()));
+        break :blk try testing.allocator.dupe(u8, s.id());
+    };
+    defer testing.allocator.free(id);
+    try testing.expectError(error.InvalidArgument, t.store.deleteSession("../outside"));
+    try t.store.deleteSession(id);
+    try testing.expectError(error.NotFound, t.store.deleteSession(id));
+}
 
 test "a session's folder is the one it last worked in" {
     var t: TestHome = undefined;
