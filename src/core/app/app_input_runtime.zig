@@ -2237,12 +2237,26 @@ pub fn Runtime(comptime App: type) type {
                 .mouse_wheel,
                 .mouse_pointer,
                 => {},
-                .toggle_permission_mode => {
-                    const screen_agent = agents.screenAgentOf(app);
-                    if (waitCardHoldsKeys(app, screen_agent)) {
-                        debug_trace.logf("input", "shift+tab ignored reason=wait_card_holds_keys", .{});
-                    } else if (!try tabOpenSurface(app, screen_agent, -1)) {
-                        try app_permission_runtime.Runtime(App).toggleMode(app, screen_agent);
+                .cycle_effort, .toggle_thinking => {
+                    const agent = agents.screenAgentOf(app);
+                    const key = if (resolved == .cycle_effort) "shift+tab" else "ctrl+t";
+                    if (waitCardHoldsKeys(app, agent)) {
+                        debug_trace.logf("input", "{s} ignored reason=wait_card_holds_keys", .{key});
+                        return .done;
+                    }
+                    if (resolved == .cycle_effort and composerPickerSurfaceVisible(app, agent) and
+                        try tabOpenSurface(app, agent, -1)) return .done;
+                    if (!composerOwnsKeyboard(app, agent) or completion_rt.hasFileQuery(app) or
+                        completion_rt.hasCopyQuery(app) or provider_picker_rt.hasQuery(app))
+                    {
+                        debug_trace.logf("input", "{s} ignored reason=surface_owns_input", .{key});
+                        return .done;
+                    }
+                    if (resolved == .toggle_thinking) {
+                        try app.toggleThinking();
+                    } else {
+                        try session_commands.Commands(App).cycleEffort(app, agent);
+                        app.shell.render_requests.request(.footer);
                     }
                 },
                 .open_all_sessions => {
@@ -2292,18 +2306,6 @@ pub fn Runtime(comptime App: type) type {
                     }
                     try openModelCatalogKey(app, screen_agent);
                 },
-                .cycle_effort => {
-                    // Ctrl+T sets the effort of the agent on screen, as
-                    // `/effort` does.
-                    const agent = agents.screenAgentOf(app);
-                    if (effortCycleShortcutBlocked(app, agent)) return .done;
-                    // The `/effort` menu marks the level that was in use
-                    // when it opened, so Ctrl+T closes it without applying
-                    // its highlight.
-                    _ = cancelEffortMenu(app, "ctrl_t_cycle");
-                    try session_commands.Commands(App).cycleEffort(app, agent);
-                    app.shell.render_requests.request(.footer);
-                },
                 .ignore => {},
             }
             return .done;
@@ -2346,8 +2348,8 @@ pub fn Runtime(comptime App: type) type {
             return true;
         }
 
-        /// Whether the composer's pickers show, for Ctrl+J, Ctrl+K, and
-        /// Ctrl+L. A wait card lets Ctrl+L through (`routeComposerShortcutAction`).
+        /// Whether the composer's pickers show for Shift+Tab, Ctrl+J, Ctrl+K,
+        /// and Ctrl+L. A wait card lets Ctrl+L through (`routeComposerShortcutAction`).
         fn composerPickerSurfaceVisible(app: *App, agent: *AppAgent) bool {
             if (decisionPromptShows(app, agent)) return false;
             if (comptime @hasField(App, "terminal")) {
@@ -4094,24 +4096,6 @@ pub fn Runtime(comptime App: type) type {
             return modelPickerShortcutBlockReason(app, agent) != null;
         }
 
-        /// Ctrl+T is a no-op while another surface owns the keyboard, and
-        /// while the model picker or an `/effort ` query previews a level in
-        /// the status line that is not the one in use.
-        fn effortCycleShortcutBlocked(app: *App, agent: *AppAgent) bool {
-            const reason: []const u8 = if (waitCardHoldsKeys(app, agent))
-                "wait_card_holds_keys"
-            else if (modelPickerShortcutBlocked(app, agent))
-                "surface_owns_input"
-            else if (modelMenuActive(app) or modelPickerDraftStashed(app))
-                "model_picker_open"
-            else if (completion_rt.hasModelQuery(app))
-                "model_query"
-            else
-                return false;
-            debug_trace.logf("input", "ctrl+t effort cycle ignored reason={s}", .{reason});
-            return true;
-        }
-
         fn toggleSessionPickerScopeIfActive(app: *App, agent: *AppAgent) !bool {
             if (comptime !runtime_profile.allows(App, .durable_sessions)) return false;
             if (comptime !agents.hasAgentField(App, "session_persistence")) return false;
@@ -4954,15 +4938,15 @@ pub fn Runtime(comptime App: type) type {
             /// The menu owns the key but has no tabs.
             ignored,
             /// The key goes on, to the composer's completions or, for
-            /// Shift+Tab, the permission mode.
+            /// Shift+Tab, the effort cycle.
             passed,
         };
 
         /// Tab (`delta` 1) and Shift+Tab (-1) on the surface on top: the
         /// sign-in picker, the menu that holds the composer, a `$` skill list,
         /// or the fork menu. True when one took the key. The sign-in picker
-        /// takes only Tab, which moves its selection down; Shift+Tab goes on
-        /// to the permission mode there, whatever menu it covers.
+        /// takes only Tab, which moves its selection down. Its presence
+        /// blocks the effort cycle, whatever menu it covers.
         fn tabOpenSurface(app: *App, agent: *AppAgent, delta: i32) !bool {
             if (composer_menus.signInOnTop(app, agent)) return tabAuthPicker(app, agent, delta);
             if (composer_menus.keyMenu(app, agent)) |menu| {
@@ -6098,6 +6082,7 @@ const RoutingFakeApp = struct {
     last_preference_fast_mode: ?bool = null,
     permission_mode_preference_commit_count: usize = 0,
     last_preference_permission_mode: ?types.PermissionMode = null,
+    thinking_toggles: usize = 0,
     model_completion_values: []const []const u8 = &.{},
     gateway_metadata_model: ?[]const u8 = null,
     gateway_metadata: model_capabilities.GatewayMetadata = .{},
@@ -6592,6 +6577,10 @@ const RoutingFakeApp = struct {
         self.last_preference_effort = patch.effort;
         self.last_preference_fast_mode = patch.fast_mode;
         return .{};
+    }
+
+    pub fn toggleThinking(self: *RoutingFakeApp) !void {
+        self.thinking_toggles += 1;
     }
 
     pub fn persistPermissionModePreference(
@@ -7319,12 +7308,12 @@ test "the sign-in picker the footer draws over a surface takes every key, and th
                     try feedRoutingBytes(&app, if (key == .tab) "\t" else "\x1b[B");
                     try std.testing.expect(app.auth.pickerView().selectedIndex() != 1);
                 },
-                // The picker takes only Tab: Shift+Tab changes the permission
-                // mode, as over the picker alone.
+                // The sign-in picker leaves Shift+Tab unused.
                 .shift_tab => {
                     try feedRoutingBytes(&app, "\x1b[Z");
                     try std.testing.expectEqual(@as(usize, 1), app.auth.pickerView().selectedIndex());
-                    try std.testing.expect(app.permission_engine.mode != .auto);
+                    try std.testing.expectEqual(types.PermissionMode.auto, app.permission_engine.mode);
+                    try std.testing.expectEqual(@as(usize, 0), app.notice_write_count);
                 },
                 // Ctrl+C and Ctrl+D step the picker back, as Esc does, and
                 // go no further: the exit is not armed, fx does not exit, and
@@ -8766,49 +8755,23 @@ test "app_input_runtime Tab toggles session picker scope before autocomplete" {
     try std.testing.expectEqualStrings("/sk", app.input_runtime.edit_state.input.items);
 }
 
-test "app_input_runtime Shift+Tab cycles permission mode and queued prompts" {
-    const alloc = std.testing.allocator;
-    var app = try RoutingFakeApp.init(alloc);
+test "app_input_runtime selecting a permission mode updates queued prompts and persists" {
+    var app = try RoutingFakeApp.init(std.testing.allocator);
     defer app.deinit();
-
     try std.testing.expectEqual(types.PermissionMode.ask, app.permission_engine.mode);
-    app.shell.render_requests.clearReason(.footer);
 
-    try Runtime(RoutingFakeApp).handleByte(&app, 0x1b, RoutingFakeApp.input_byte_limit, 100);
-    try Runtime(RoutingFakeApp).handleByte(&app, '[', RoutingFakeApp.input_byte_limit, 100);
-    try Runtime(RoutingFakeApp).handleByte(&app, 'Z', RoutingFakeApp.input_byte_limit, 100);
-
-    try std.testing.expectEqual(types.PermissionMode.auto, app.permission_engine.mode);
-    try std.testing.expectEqual(@as(?types.PermissionMode, .auto), app.agent().worker.synced_permission_mode);
-    try std.testing.expectEqual(@as(usize, 1), app.agent().worker.permission_mode_sync_count);
-    try std.testing.expectEqual(@as(?types.PermissionMode, .auto), app.last_preference_permission_mode);
-    try std.testing.expectEqual(@as(usize, 1), app.permission_mode_preference_commit_count);
-    try std.testing.expect(app.shell.render_requests.hasReason(.footer));
-    try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
-
-    app.shell.render_requests.clearReason(.footer);
-    try Runtime(RoutingFakeApp).handleByte(&app, 0x1b, RoutingFakeApp.input_byte_limit, 100);
-    try Runtime(RoutingFakeApp).handleByte(&app, '[', RoutingFakeApp.input_byte_limit, 100);
-    try Runtime(RoutingFakeApp).handleByte(&app, 'Z', RoutingFakeApp.input_byte_limit, 100);
-
-    try std.testing.expectEqual(types.PermissionMode.yolo, app.permission_engine.mode);
-    try std.testing.expectEqual(@as(?types.PermissionMode, .yolo), app.agent().worker.synced_permission_mode);
-    try std.testing.expectEqual(@as(usize, 2), app.agent().worker.permission_mode_sync_count);
-    try std.testing.expectEqual(@as(?types.PermissionMode, .yolo), app.last_preference_permission_mode);
-    try std.testing.expectEqual(@as(usize, 2), app.permission_mode_preference_commit_count);
-    try std.testing.expect(app.shell.render_requests.hasReason(.footer));
-
-    app.shell.render_requests.clearReason(.footer);
-    try Runtime(RoutingFakeApp).handleByte(&app, 0x1b, RoutingFakeApp.input_byte_limit, 100);
-    try Runtime(RoutingFakeApp).handleByte(&app, '[', RoutingFakeApp.input_byte_limit, 100);
-    try Runtime(RoutingFakeApp).handleByte(&app, 'Z', RoutingFakeApp.input_byte_limit, 100);
-
-    try std.testing.expectEqual(types.PermissionMode.ask, app.permission_engine.mode);
-    try std.testing.expectEqual(@as(?types.PermissionMode, .ask), app.agent().worker.synced_permission_mode);
-    try std.testing.expectEqual(@as(usize, 3), app.agent().worker.permission_mode_sync_count);
-    try std.testing.expectEqual(@as(?types.PermissionMode, .ask), app.last_preference_permission_mode);
-    try std.testing.expectEqual(@as(usize, 3), app.permission_mode_preference_commit_count);
-    try std.testing.expect(app.shell.render_requests.hasReason(.footer));
+    for ([_]types.PermissionMode{ .auto, .yolo, .ask }, 1..) |mode, count| {
+        app.shell.render_requests.clearReason(.footer);
+        const result = try app_permission_runtime.Runtime(RoutingFakeApp).trySelectMode(&app, app.agent(), mode, .typed);
+        try std.testing.expectEqual(app_permission_runtime.ModeChange.applied, result);
+        try std.testing.expectEqual(mode, app.permission_engine.mode);
+        try std.testing.expectEqual(mode, app.agent().worker.synced_permission_mode.?);
+        try std.testing.expectEqual(count, app.agent().worker.permission_mode_sync_count);
+        try std.testing.expectEqual(mode, app.last_preference_permission_mode.?);
+        try std.testing.expectEqual(count, app.permission_mode_preference_commit_count);
+        try std.testing.expect(app.shell.render_requests.hasReason(.footer));
+        try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
+    }
 }
 
 test "app_input_runtime Shift+Tab reverses skills source without changing permission mode" {
@@ -14912,7 +14875,7 @@ const routing_cycle_efforts = [_]types.ReasoningEffort{
     types.ReasoningEffort.literal("high"),
 };
 
-test "app_input_runtime ctrl+t steps from default through the model's effort levels and back to default" {
+test "app_input_runtime Shift+Tab steps from default through the model's effort levels and back to default" {
     const alloc = std.testing.allocator;
     var app = try RoutingFakeApp.init(alloc);
     defer app.deinit();
@@ -14925,12 +14888,16 @@ test "app_input_runtime ctrl+t steps from default through the model's effort lev
     const expected = routing_cycle_efforts ++ [_]types.ReasoningEffort{ .auto, routing_cycle_efforts[0] };
     for (expected, 1..) |effort, press| {
         app.shell.render_requests.clearReason(.footer);
-        try feedRoutingBytes(&app, "\x14");
+        try feedRoutingBytes(&app, "\x1b[Z");
 
         try std.testing.expectEqual(effort, app.agent().effort);
         try std.testing.expectEqual(effort, app.last_preference_effort.?);
         try std.testing.expectEqual(press, app.preference_commit_count);
         try std.testing.expect(app.shell.render_requests.hasReason(.footer));
+        try std.testing.expectEqual(types.PermissionMode.ask, app.permission_engine.mode);
+        try std.testing.expectEqual(@as(usize, 0), app.agent().worker.permission_mode_sync_count);
+        try std.testing.expectEqual(@as(usize, 0), app.permission_mode_preference_commit_count);
+        try std.testing.expectEqual(@as(usize, 0), app.thinking_toggles);
     }
 
     // The status line names the level; the draft and the transcript are
@@ -14943,22 +14910,30 @@ test "app_input_runtime ctrl+t steps from default through the model's effort lev
     try std.testing.expectEqualStrings("", app.last_preference_model.items);
 }
 
-test "app_input_runtime ctrl+t reported as a key or after a bare escape still cycles the effort" {
+test "app_input_runtime raw and reported Ctrl+T toggle thinking without changing effort, permissions, or the draft" {
     const alloc = std.testing.allocator;
     var app = try RoutingFakeApp.init(alloc);
     defer app.deinit();
     app.setGatewayControls("test/model", &routing_cycle_efforts, false);
+    app.agent().effort = routing_cycle_efforts[1];
+    try app.input_runtime.textReplacementState().replace(alloc, "keep this draft");
+    app.input_runtime.edit_state.cursor = 4;
 
-    // The kitty keyboard protocol reports Ctrl+T as a key.
-    try feedRoutingBytes(&app, "\x1b[116;5u");
-    try std.testing.expectEqual(routing_cycle_efforts[0], app.agent().effort);
-
-    try feedRoutingBytes(&app, "\x1b\x14");
-    try std.testing.expectEqual(routing_cycle_efforts[1], app.agent().effort);
-    try std.testing.expectEqual(@as(usize, 2), app.preference_commit_count);
+    // Raw Ctrl+T during a turn, a Kitty key report, and the byte replayed after Esc.
+    for ([_][]const u8{ "\x14", "\x1b[116;5u", "\x1b\x14" }, 1..) |bytes, count| {
+        app.agent().stream.active = count == 1;
+        try feedRoutingBytes(&app, bytes);
+        try std.testing.expectEqual(count, app.thinking_toggles);
+        try std.testing.expectEqual(routing_cycle_efforts[1], app.agent().effort);
+        try std.testing.expectEqual(@as(usize, 0), app.preference_commit_count);
+        try std.testing.expectEqual(types.PermissionMode.ask, app.permission_engine.mode);
+        try std.testing.expectEqual(@as(usize, 0), app.permission_mode_preference_commit_count);
+        try std.testing.expectEqualStrings("keep this draft", app.input_runtime.edit_state.input.items);
+        try std.testing.expectEqual(@as(usize, 4), app.input_runtime.edit_state.cursor);
+    }
 }
 
-test "app_input_runtime ctrl+t steps on from the level a level the model does not offer runs at, and toggles an only level" {
+test "app_input_runtime Shift+Tab handles an unsupported saved effort and a model with only one level" {
     const alloc = std.testing.allocator;
     var app = try RoutingFakeApp.init(alloc);
     defer app.deinit();
@@ -14967,7 +14942,7 @@ test "app_input_runtime ctrl+t steps on from the level a level the model does no
     // the next level is the first.
     app.agent().effort = types.ReasoningEffort.literal("saved-for-another-model");
 
-    try feedRoutingBytes(&app, "\x14");
+    try feedRoutingBytes(&app, "\x1b[Z");
     try std.testing.expectEqual(routing_cycle_efforts[0], app.agent().effort);
     try std.testing.expectEqual(routing_cycle_efforts[0], app.last_preference_effort.?);
     try std.testing.expectEqual(@as(usize, 1), app.preference_commit_count);
@@ -14975,27 +14950,27 @@ test "app_input_runtime ctrl+t steps on from the level a level the model does no
     // A model with one level switches between it and `default`.
     app.setGatewayControls("test/model", routing_cycle_efforts[0..1], false);
     for ([_]types.ReasoningEffort{ .auto, routing_cycle_efforts[0] }, 2..) |effort, commits| {
-        try feedRoutingBytes(&app, "\x14");
+        try feedRoutingBytes(&app, "\x1b[Z");
         try std.testing.expectEqual(effort, app.agent().effort);
         try std.testing.expectEqual(commits, app.preference_commit_count);
     }
     try std.testing.expectEqual(@as(usize, 0), app.notice_write_count);
 }
 
-test "app_input_runtime ctrl+t on a model without levels says why and changes nothing" {
+test "app_input_runtime shift+tab on a model without levels says why and changes nothing" {
     const alloc = std.testing.allocator;
     var app = try RoutingFakeApp.init(alloc);
     defer app.deinit();
     try app.input_runtime.textReplacementState().replace(alloc, "draft");
 
-    try feedRoutingBytes(&app, "\x14");
+    try feedRoutingBytes(&app, "\x1b[Z");
     try std.testing.expectEqualStrings("effort", app.notice_topic.items);
     try std.testing.expectEqualStrings("test/model has no levels to choose from", app.notice_body.items);
 
     app.model_cache_loading = true;
-    try feedRoutingBytes(&app, "\x14");
+    try feedRoutingBytes(&app, "\x1b[Z");
     try std.testing.expectEqualStrings(
-        "levels for test/model are still loading; try ctrl+t again in a moment",
+        "levels for test/model are still loading; try shift+tab again in a moment",
         app.notice_body.items,
     );
 
@@ -15005,7 +14980,7 @@ test "app_input_runtime ctrl+t on a model without levels says why and changes no
     try std.testing.expectEqualStrings("draft", app.input_runtime.edit_state.input.items);
 }
 
-test "app_input_runtime ctrl+t leaves the effort alone when a decision owns input" {
+test "app_input_runtime effort and thinking shortcuts stay inactive when a decision owns input" {
     const alloc = std.testing.allocator;
     for ([_]RoutingDecisionKind{ .question, .approval }) |kind| {
         var app = try RoutingFakeApp.init(alloc);
@@ -15013,7 +14988,8 @@ test "app_input_runtime ctrl+t leaves the effort alone when a decision owns inpu
         app.setGatewayControls("test/model", &routing_cycle_efforts, false);
         try activateRoutingDecision(&app, kind);
 
-        try feedRoutingBytes(&app, "\x14");
+        try feedRoutingBytes(&app, "\x1b[Z\x14");
+        try std.testing.expectEqual(@as(usize, 0), app.thinking_toggles);
 
         try std.testing.expectEqual(types.ReasoningEffort.auto, app.agent().effort);
         try std.testing.expectEqual(@as(usize, 0), app.preference_commit_count);
@@ -15021,7 +14997,7 @@ test "app_input_runtime ctrl+t leaves the effort alone when a decision owns inpu
     }
 }
 
-test "app_input_runtime ctrl+t leaves the effort alone while the model picker previews one" {
+test "app_input_runtime effort and thinking shortcuts stay inactive while the model picker previews an effort" {
     const alloc = std.testing.allocator;
     const Stage = enum { catalog, inline_effort };
     for ([_]Stage{ .catalog, .inline_effort }) |stage| {
@@ -15042,7 +15018,8 @@ test "app_input_runtime ctrl+t leaves the effort alone while the model picker pr
         const borrowed_composer = try alloc.dupe(u8, app.input_runtime.edit_state.input.items);
         defer alloc.free(borrowed_composer);
 
-        try feedRoutingBytes(&app, "\x14");
+        try feedRoutingBytes(&app, "\x1b[Z\x14");
+        try std.testing.expectEqual(@as(usize, 0), app.thinking_toggles);
 
         // The picker keeps the keyboard and its stashed draft.
         try std.testing.expectEqual(types.ReasoningEffort.auto, app.agent().effort);
@@ -15054,10 +15031,10 @@ test "app_input_runtime ctrl+t leaves the effort alone while the model picker pr
     }
 }
 
-test "app_input_runtime ctrl+t leaves the effort alone while another surface owns the keyboard" {
+test "app_input_runtime effort and thinking shortcuts stay inactive while another surface owns the keyboard" {
     const alloc = std.testing.allocator;
-    const Surface = enum { effort_query, model_query, auth_picker, settings_menu, help_menu };
-    for ([_]Surface{ .effort_query, .model_query, .auth_picker, .settings_menu, .help_menu }) |surface| {
+    const Surface = enum { effort_query, model_query, file_query, slash_query, copy_query, provider_query, auth_picker, settings_menu, help_menu };
+    for (std.enums.values(Surface)) |surface| {
         var app = try RoutingFakeApp.init(alloc);
         defer app.deinit();
         app.setGatewayControls("test/model", &routing_cycle_efforts, false);
@@ -15066,6 +15043,10 @@ test "app_input_runtime ctrl+t leaves the effort alone while another surface own
             // a level in the status line.
             .effort_query => try app.input_runtime.textReplacementState().replace(alloc, "/effort "),
             .model_query => try app.input_runtime.textReplacementState().replace(alloc, "/model test"),
+            .file_query => try app.input_runtime.textReplacementState().replace(alloc, "@src"),
+            .slash_query => try app.input_runtime.textReplacementState().replace(alloc, "/hel"),
+            .copy_query => try app.input_runtime.textReplacementState().replace(alloc, "/copy "),
+            .provider_query => try app.input_runtime.textReplacementState().replace(alloc, "/provider "),
             .auth_picker => try openRoutingAuthPicker(&app),
             .settings_menu => app.input_runtime.settings_menu.open(),
             .help_menu => app.input_runtime.help_menu.open(),
@@ -15076,7 +15057,8 @@ test "app_input_runtime ctrl+t leaves the effort alone while another surface own
         const composer = try alloc.dupe(u8, app.input_runtime.edit_state.input.items);
         defer alloc.free(composer);
 
-        try feedRoutingBytes(&app, "\x14");
+        try feedRoutingBytes(&app, "\x1b[Z\x14");
+        try std.testing.expectEqual(@as(usize, 0), app.thinking_toggles);
 
         try std.testing.expectEqual(types.ReasoningEffort.auto, app.agent().effort);
         try std.testing.expectEqual(@as(usize, 0), app.preference_commit_count);
@@ -15085,7 +15067,27 @@ test "app_input_runtime ctrl+t leaves the effort alone while another surface own
     }
 }
 
-test "app_input_runtime ctrl+t closes the open effort menu and cycles from the level in use" {
+test "app_input_runtime the full transcript blocks both shortcuts and keeps Shift+Tab out of a hidden menu" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var sink = try tmp.dir.createFile(std.testing.io, "full-transcript.out", .{ .read = true });
+    defer sink.close(std.testing.io);
+    var app = try RoutingFakeApp.init(std.testing.allocator);
+    defer app.deinit();
+    app.setGatewayControls("test/model", &routing_cycle_efforts, false);
+    try openRoutingFullTranscript(&app, sink);
+    try feedRoutingBytes(&app, "\x1b[Z\x14");
+    try std.testing.expectEqual(types.ReasoningEffort.auto, app.agent().effort);
+    try std.testing.expectEqual(@as(usize, 0), app.thinking_toggles);
+
+    app.input_runtime.settings_menu.open();
+    const category = app.input_runtime.settings_menu.category;
+    try feedRoutingBytes(&app, "\x1b[Z");
+    try std.testing.expectEqual(category, app.input_runtime.settings_menu.category);
+    try std.testing.expect(app.terminal.fullTranscriptScreenActive());
+}
+
+test "app_input_runtime the effort menu holds both shortcuts until Esc discards its highlight" {
     const alloc = std.testing.allocator;
     var app = try RoutingFakeApp.init(alloc);
     defer app.deinit();
@@ -15097,12 +15099,20 @@ test "app_input_runtime ctrl+t closes the open effort menu and cycles from the l
         app.resolvedModelCapabilities("test/model"),
         app.agent().effort,
     );
-    // The highlight is not the level in use, and Ctrl+T does not apply it.
     app.input_runtime.effort_menu.move(-1);
+    const highlighted = app.input_runtime.effort_menu.selected;
 
-    try feedRoutingBytes(&app, "\x14");
+    try feedRoutingBytes(&app, "\x14\x1b[Z");
+    try std.testing.expect(app.input_runtime.effort_menu.active);
+    try std.testing.expectEqual(highlighted, app.input_runtime.effort_menu.selected);
+    try std.testing.expectEqual(@as(usize, 0), app.thinking_toggles);
+    try std.testing.expectEqual(routing_cycle_efforts[1], app.agent().effort);
+    try std.testing.expectEqual(@as(usize, 0), app.preference_commit_count);
 
+    try feedRoutingBytes(&app, "\x1b");
+    try Runtime(RoutingFakeApp).flushPendingEscape(&app, app.agent(), 0);
     try std.testing.expect(!app.input_runtime.effort_menu.active);
+    try feedRoutingBytes(&app, "\x1b[9;2u");
     try std.testing.expectEqual(routing_cycle_efforts[2], app.agent().effort);
     try std.testing.expectEqual(@as(usize, 1), app.preference_commit_count);
     try std.testing.expectEqual(@as(usize, 0), app.notice_write_count);
@@ -15153,7 +15163,7 @@ test "app_input_runtime shift+tab leaves the permission mode alone while the eff
         app.agent().effort,
     );
 
-    _ = try Runtime(RoutingFakeApp).routeResolvedEscapeAction(&app, .toggle_permission_mode, null, null, null, false, RoutingFakeApp.input_byte_limit);
+    _ = try Runtime(RoutingFakeApp).routeResolvedEscapeAction(&app, .cycle_effort, null, null, null, false, RoutingFakeApp.input_byte_limit);
 
     try std.testing.expectEqual(types.PermissionMode.auto, app.permission_engine.mode);
     try std.testing.expect(app.input_runtime.effort_menu.active);
@@ -15170,8 +15180,10 @@ test "app_input_runtime blocks shift+tab, Super+R, and stray edits while fork me
     points[1] = .{ .turn = 2, .prompt = try alloc.dupe(u8, "second") };
     app.agent().session_persistence.fork_menu = .{ .points = points, .selected = 1 };
 
-    // Shift+Tab must not toggle permission mode while /fork is open.
-    _ = try Runtime(RoutingFakeApp).routeResolvedEscapeAction(&app, .toggle_permission_mode, null, null, null, false, RoutingFakeApp.input_byte_limit);
+    app.setGatewayControls("test/model", &routing_cycle_efforts, false);
+    try feedRoutingBytes(&app, "\x1b[Z\x14");
+    try std.testing.expectEqual(types.ReasoningEffort.auto, app.agent().effort);
+    try std.testing.expectEqual(@as(usize, 0), app.thinking_toggles);
     try std.testing.expectEqual(types.PermissionMode.auto, app.permission_engine.mode);
     try std.testing.expect(app.agent().session_persistence.fork_menu.active());
 
@@ -15593,8 +15605,8 @@ test "wait card blocks Shift+Tab, Super+R, Ctrl+P, Ctrl+T, and Shift/Alt+Enter" 
         try app.input_runtime.textReplacementState().replace(alloc, "keep draft");
         app.agent().wait_card_prompt.active = true;
 
-        // Shift+Tab must not toggle permission mode behind the card.
-        _ = try Runtime(RoutingFakeApp).routeResolvedEscapeAction(&app, .toggle_permission_mode, null, null, null, false, RoutingFakeApp.input_byte_limit);
+        // The wait card blocks the effort cycle.
+        _ = try Runtime(RoutingFakeApp).routeResolvedEscapeAction(&app, .cycle_effort, null, null, null, false, RoutingFakeApp.input_byte_limit);
         try std.testing.expectEqual(types.PermissionMode.auto, app.permission_engine.mode);
 
         // Ctrl+P must not open the model catalog behind the card.
@@ -15603,8 +15615,8 @@ test "wait card blocks Shift+Tab, Super+R, Ctrl+P, Ctrl+T, and Shift/Alt+Enter" 
         try std.testing.expect(app.input_runtime.model_picker_draft == null);
         try std.testing.expectEqualStrings("keep draft", app.input_runtime.edit_state.input.items);
 
-        // Ctrl+T must not cycle effort behind the card.
-        _ = try Runtime(RoutingFakeApp).routeResolvedEscapeAction(&app, .cycle_effort, null, null, null, false, RoutingFakeApp.input_byte_limit);
+        try feedRoutingBytes(&app, "\x14");
+        try std.testing.expectEqual(@as(usize, 0), app.thinking_toggles);
         try std.testing.expectEqual(types.ReasoningEffort.auto, app.agent().effort);
 
         // Shift+Enter and Alt+Enter must not insert a newline into the hidden draft.
@@ -15841,7 +15853,9 @@ test "wait card holds Left and Right before hidden usage, settings, and mcp menu
                 return .{};
             }
 
-            pub fn persistPermissionModePreference(_: *@This(), _: types.PermissionMode) !void {}
+            pub fn toggleThinking(_: *@This()) !void {
+                return error.UnexpectedThinkingToggle;
+            }
 
             pub fn mcpHostMenuKey(self: *@This(), _: @import("../mcp_host/menu.zig").Key) !void {
                 self.mcp.key_calls += 1;
@@ -16110,6 +16124,7 @@ test "wait card over hidden /statusline drops Shift+Tab, Ctrl+P, Ctrl+T, Super+R
 
     try std.testing.expectEqual(types.PermissionMode.auto, app.permission_engine.mode);
     try std.testing.expectEqual(effort_before, app.agent().effort);
+    try std.testing.expectEqual(@as(usize, 0), app.thinking_toggles);
     try std.testing.expect(!app.model_cache.menu.active);
     try std.testing.expect(!app.agent().session_persistence.session_picker.active);
     try std.testing.expect(app.input_runtime.statusline_menu.active);
@@ -16123,7 +16138,7 @@ test "wait card over hidden /statusline drops Shift+Tab, Ctrl+P, Ctrl+T, Super+R
     for ([_][]const u8{
         "shift+tab ignored reason=wait_card_holds_keys",
         "open_model_catalog ignored reason=wait_card_holds_keys",
-        "ctrl+t effort cycle ignored reason=wait_card_holds_keys",
+        "ctrl+t ignored reason=wait_card_holds_keys",
         "open_all_sessions ignored reason=wait_card_holds_keys",
         "wait card dropped shortcut reason=card_holds_keys",
     }) |line| {
@@ -16336,7 +16351,7 @@ test "app_input_runtime Enter on a typed /model <id> <effort> in a card's model 
     try std.testing.expectEqualStrings("keep my draft", app.input_runtime.edit_state.input.items);
 }
 
-test "app_input_runtime a card's model picker keeps Ctrl+T and bound chords out until its draft comes back" {
+test "app_input_runtime a card's model picker keeps Shift+Tab, Ctrl+T, and bound chords out until its draft comes back" {
     const alloc = std.testing.allocator;
     var app = try RoutingFakeApp.init(alloc);
     defer app.deinit();
@@ -16348,8 +16363,13 @@ test "app_input_runtime a card's model picker keeps Ctrl+T and bound chords out 
     app.input_runtime.picker.dismissInlinePicker(&app.input_runtime.edit_state, .model);
     try std.testing.expect(!input_completion_runtime.CompletionRuntime(RoutingFakeApp).hasModelQuery(&app));
 
-    try std.testing.expect(Runtime(RoutingFakeApp).effortCycleShortcutBlocked(&app, app.agent()));
     try std.testing.expect(!Runtime(RoutingFakeApp).composerOwnsKeyboard(&app, app.agent()));
+    app.setGatewayControls("test/model", &routing_cycle_efforts, false);
+    for ([_]input_action.Action{ .cycle_effort, .toggle_thinking }) |action| {
+        _ = try Runtime(RoutingFakeApp).routeResolvedEscapeAction(&app, action, null, null, null, false, RoutingFakeApp.input_byte_limit);
+    }
+    try std.testing.expectEqual(@as(usize, 0), app.thinking_toggles);
+    try std.testing.expectEqual(types.ReasoningEffort.auto, app.agent().effort);
 }
 
 test "app_input_runtime Esc over a card's model picker gives the draft back, so the next Enter submits it" {

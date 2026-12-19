@@ -87,11 +87,11 @@ pub const Action = union(enum) {
     delete_to_line_start,
     delete_to_line_end,
     toggle_full_transcript,
-    toggle_permission_mode,
+    /// Ctrl+T shows or hides thinking in the transcript.
+    toggle_thinking,
     open_all_sessions,
     open_model_catalog,
-    /// Ctrl+T: moves the current model to its next reasoning effort: from
-    /// `default` through each level it lists, then back to `default`.
+    /// Shift+Tab moves to the previous menu tab or cycles reasoning effort.
     cycle_effort,
     /// Ctrl+X: opens the agent list whatever the composer holds, or goes
     /// back from it while it is open.

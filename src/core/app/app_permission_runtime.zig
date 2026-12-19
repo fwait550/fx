@@ -26,8 +26,8 @@ pub const yolo_warning_compact_text = "Full access";
 /// What a permission-mode change did. `pending`: a hook check runs, and the change applies when its answer comes (R2.1).
 pub const ModeChange = enum { applied, refused, pending };
 
-/// Where a mode change came from. A typed `/permissions` prints its notice when the change applies; Shift+Tab prints none.
-const ChangeOrigin = enum { typed, shortcut };
+/// A typed `/permissions` prints a notice when the change applies.
+const ChangeOrigin = enum { typed, silent };
 
 const yolo_warning_visible_ms: i64 = 4000;
 
@@ -416,7 +416,7 @@ pub fn Runtime(comptime App: type) type {
         }
 
         pub fn selectMode(app: *App, agent: *AppAgent, mode: types.PermissionMode) !void {
-            _ = try trySelectMode(app, agent, mode, .shortcut);
+            _ = try trySelectMode(app, agent, mode, .silent);
         }
 
         /// Sets `mode` and saves it, as `selectMode` does. When a ConfigChange hook would run for the change,
@@ -445,19 +445,10 @@ pub fn Runtime(comptime App: type) type {
             try finalizeModePreference(app);
         }
 
-        pub fn toggleMode(app: *App, agent: *AppAgent) !void {
-            if (comptime !@hasField(App, "permission_engine")) return;
-            try selectMode(app, agent, switch (modeOf(app, agent)) {
-                .ask => .auto,
-                .auto => .yolo,
-                .yolo => .ask,
-            });
-        }
-
         /// `/permissions reset` on `agent`'s screen: its permission owner goes
         /// back to ask with no session approvals.
         pub fn reset(app: *App, agent: *AppAgent) !void {
-            _ = try tryReset(app, agent, .shortcut);
+            _ = try tryReset(app, agent, .silent);
         }
 
         /// Resets as `reset` does. The mode change the reset makes (to ask) waits for a ConfigChange hook as
@@ -863,11 +854,11 @@ test "failed yolo acknowledgment is attempted at most once per process" {
     try std.testing.expect(app.permission_state.yolo_warning.active);
 }
 
-test "app_permission_runtime toggleMode cycles ask auto yolo and persists" {
+test "app_permission_runtime selectMode applies ask auto yolo and persists" {
     var app = TestApp{ .alloc = std.testing.allocator };
     defer app.deinit();
 
-    try Runtime(TestApp).toggleMode(&app, (&app).agent());
+    try Runtime(TestApp).selectMode(&app, (&app).agent(), .auto);
 
     try std.testing.expectEqual(types.PermissionMode.auto, app.permission_engine.mode);
     try std.testing.expectEqual(@as(?types.PermissionMode, .auto), app.agent().worker.synced_mode);
@@ -879,7 +870,7 @@ test "app_permission_runtime toggleMode cycles ask auto yolo and persists" {
     try std.testing.expectEqual(@as(?types.PermissionMode, .auto), app.permission_commit_snapshot.?.synced_mode);
 
     app.shell.render_requests.clearReason(.footer);
-    try Runtime(TestApp).toggleMode(&app, (&app).agent());
+    try Runtime(TestApp).selectMode(&app, (&app).agent(), .yolo);
 
     try std.testing.expectEqual(types.PermissionMode.yolo, app.permission_engine.mode);
     try std.testing.expectEqual(@as(?types.PermissionMode, .yolo), app.agent().worker.synced_mode);
@@ -889,7 +880,7 @@ test "app_permission_runtime toggleMode cycles ask auto yolo and persists" {
     try std.testing.expectEqual(@as(?types.PermissionMode, .yolo), app.permission_commit_snapshot.?.synced_mode);
 
     app.shell.render_requests.clearReason(.footer);
-    try Runtime(TestApp).toggleMode(&app, (&app).agent());
+    try Runtime(TestApp).selectMode(&app, (&app).agent(), .ask);
 
     try std.testing.expectEqual(types.PermissionMode.ask, app.permission_engine.mode);
     try std.testing.expectEqual(@as(?types.PermissionMode, .ask), app.agent().worker.synced_mode);

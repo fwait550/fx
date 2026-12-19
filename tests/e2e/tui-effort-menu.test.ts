@@ -1,6 +1,6 @@
 // `/effort` opens a footer menu of the current model's reasoning effort
 // levels, like the `/model` menu, and `/effort <level>` applies one directly.
-// Ctrl+T steps through default and the model's levels without opening anything.
+// Shift+Tab steps through default and the model's levels without opening anything.
 // Every view of the menu is read back from the recorded tape through
 // `fx replay`, and the highlight from the bytes fx wrote for it, so these
 // tests check what the terminal showed, not the live pane alone.
@@ -1482,23 +1482,28 @@ test.skipIf(!tmuxAvailable())("a model without levels opens no /effort column, a
   expect(columnViews(current, "plain-column")).toEqual([]);
 }, TIMEOUT);
 
-test.skipIf(!tmuxAvailable())("Ctrl+T steps from default through the model's levels and back to default, and the next request carries the one in use", async () => {
+test.skipIf(!tmuxAvailable())("Shift+Tab steps from default through the model's levels and back to default, and the next request carries the one in use", async () => {
   const current = await launch();
   const { session, gateway } = current;
-  // Over the open /effort menu, Ctrl+T closes it and steps from the level in
-  // use, here from default to the lowest, whatever the menu highlights.
+  // The open menu keeps Shift+Tab. Esc discards its highlight, so the
+  // next Shift+Tab starts from the level in use.
   await session.sendText("/effort");
   await waitForEffortMenu(current);
   await press(session, "Up");
-  await session.sendKeys("C-t");
-  await session.waitForPane((pane) => !pane.includes("Effort 5") && pane.includes("auto · thinker · low"), 5_000);
+  await session.sendKeys("BTab");
+  await press(session, "Down");
+  await session.sendKeys("Escape");
+  await session.waitForPane((pane) => !pane.includes("Effort 5") && /^auto · thinker *$/m.test(pane), 5_000);
+  expect(savedEffort(current)).toBeUndefined();
+  await session.sendKeys("BTab");
+  await session.waitForText("auto · thinker · low", 5_000);
   expect(savedEffort(current)).toBe("low");
 
   // The status line names each level, and the draft stays as typed. After
   // the highest level comes default, which the status line leaves out.
   await session.sendLiteral("keep this draft");
   for (const level of ["medium", "high", "xhigh", "default", "low", "medium"]) {
-    await session.sendKeys("C-t");
+    await session.sendKeys("BTab");
     if (level === "default") {
       await session.waitForPane((pane) => /^auto · thinker *$/m.test(pane), 5_000);
       expect(savedEffort(current)).toBe("auto");
@@ -1528,11 +1533,11 @@ test.skipIf(!tmuxAvailable())("Ctrl+T steps from default through the model's lev
   expect(views.every((view) => view.menu.current === "default")).toBe(true);
 }, TIMEOUT);
 
-test.skipIf(!tmuxAvailable())("Ctrl+T on a model without levels says why and saves nothing", async () => {
+test.skipIf(!tmuxAvailable())("Shift+Tab on a model without levels says why and saves nothing", async () => {
   const current = await launch({ model: PLAIN_MODEL });
   const { session } = current;
   await session.sendLiteral("keep this draft");
-  await session.sendKeys("C-t");
+  await session.sendKeys("BTab");
   await session.waitForText("acme/plain has no levels to choose from", 5_000);
   expect(await session.capturePane()).toMatch(/^┃ keep this draft$/m);
   expect(savedEffort(current)).toBeUndefined();

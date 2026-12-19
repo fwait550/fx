@@ -547,6 +547,7 @@ pub fn Bindings(comptime App: type) type {
                     null,
                 .propagate_grant = agentPropagateGrant,
                 .push_event = agentPushEvent,
+                .push_reasoning_delta = if (@hasDecl(App, "toggleThinking")) agentPushThinking else null,
                 .push_text = agentPushText,
                 .push_tool_lifecycle = agentPushToolLifecycle,
                 .early_tool_request_notices = true,
@@ -1653,6 +1654,12 @@ pub fn Bindings(comptime App: type) type {
                 }
             }
             try app_worker_runtime.Runtime(App).pushEvent(app, agent, owned_event);
+        }
+
+        fn agentPushThinking(ctx: *anyopaque, delta: []const u8) !void {
+            if (delta.len == 0) return;
+            const agent: *AppAgent = @ptrCast(@alignCast(ctx));
+            try app_worker_runtime.Runtime(App).pushEvent(appOf(agent), agent, .{ .thinking_delta = delta });
         }
 
         fn agentPushText(ctx: *anyopaque, emission: agent_runtime.TextEmission) !void {

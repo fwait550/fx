@@ -3131,7 +3131,7 @@ test "input escape parser handles shift+tab sequences" {
                 );
             }
             try std.testing.expectEqual(
-                @as(?InputEscapeAction, .toggle_permission_mode),
+                @as(?InputEscapeAction, .cycle_effort),
                 consumeInputEscapeByte(&stage, &param, &param2, sequence[sequence.len - 1]),
             );
             try std.testing.expectEqual(@as(u8, 0), stage);
@@ -3371,8 +3371,8 @@ test "input escape parser admits raw ctrl+p control byte" {
     try std.testing.expectEqual(@as(?InputEscapeAction, null), controlByteFeatureAction(14));
 }
 
-test "input escape parser admits ctrl+t, raw or reported as a key, as the effort cycle" {
-    try std.testing.expectEqual(@as(?InputEscapeAction, .cycle_effort), controlByteFeatureAction(20));
+test "input escape parser maps raw and reported ctrl+t to the thinking toggle" {
+    try std.testing.expectEqual(@as(?InputEscapeAction, .toggle_thinking), controlByteFeatureAction(20));
     try std.testing.expectEqual(@as(?InputEscapeAction, null), controlByteFeatureAction(19));
     try std.testing.expectEqual(@as(?InputEscapeAction, null), controlByteFeatureAction(21));
     // The kitty keyboard protocol reports Ctrl+T as a key, which replays as

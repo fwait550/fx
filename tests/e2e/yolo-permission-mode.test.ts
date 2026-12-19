@@ -292,7 +292,7 @@ describe("yolo permission mode", () => {
 
 describe.skipIf(!tmuxAvailable())("yolo interactive mode", () => {
   test(
-    "Shift+Tab cycles through yolo and warning time pauses behind menus",
+    "/permissions switches to full access and warning time pauses behind menus",
     async () => {
       const fixture = createFixture("fx-yolo-tui-");
       const stderrPath = join(fixture.root, "stderr.log");
@@ -321,9 +321,9 @@ describe.skipIf(!tmuxAvailable())("yolo interactive mode", () => {
       });
 
       await session.waitForText("ask ·", TIMEOUT);
-      await session.sendKeys("BTab");
+      await session.sendText("/permissions auto");
       await session.waitForText("auto ·", TIMEOUT);
-      await session.sendKeys("BTab");
+      await session.sendText("/permissions full-access");
       const warningPane = await session.waitForText(WARNING, TIMEOUT);
       expect(warningPane).toContain("full access ·");
 
@@ -349,7 +349,7 @@ describe.skipIf(!tmuxAvailable())("yolo interactive mode", () => {
         yolo_acknowledged: true,
       });
 
-      await session.sendKeys("BTab");
+      await session.sendText("/permissions ask");
       await session.waitForText("ask ·", TIMEOUT);
       const panel = await readStatusPanel(session, TIMEOUT);
       expect(panel.fields.Permissions).toBe("ask");
@@ -362,7 +362,7 @@ describe.skipIf(!tmuxAvailable())("yolo interactive mode", () => {
         await session.waitForText("mode set to full access", TIMEOUT);
         await session.waitForText("full access ·", TIMEOUT);
         expect(JSON.parse(readFileSync(fixture.settingsPath, "utf8")).permission_mode).toBe("full-access");
-        await session.sendKeys("BTab");
+        await session.sendText("/permissions ask");
         await session.waitForText("ask ·", TIMEOUT);
       }
       expect(readFileSync(stderrPath, "utf8")).toBe("");
@@ -414,7 +414,7 @@ describe.skipIf(!tmuxAvailable())("yolo interactive mode", () => {
   );
 
   test(
-    "Shift+Tab applies auto to a later tool call in the active turn",
+    "/permissions applies auto to a later tool call in the active turn",
     async () => {
       const fixture = createFixture("fx-live-permission-auto-");
       const markerPath = join(fixture.workspace, "auto-marker.txt");
@@ -469,7 +469,7 @@ describe.skipIf(!tmuxAvailable())("yolo interactive mode", () => {
       await session.waitForText("ask ·", TIMEOUT);
       await session.sendText("Run the requested marker command.");
       await waitForGatewayRequestCount(fake, 1);
-      await session.sendKeys("BTab");
+      await session.sendText("/permissions auto");
       await session.waitForText("auto ·", TIMEOUT);
       releaseToolCall?.();
 
@@ -493,7 +493,7 @@ describe.skipIf(!tmuxAvailable())("yolo interactive mode", () => {
   );
 
   test(
-    "Shift+Tab tightening to ask gates a later tool call in the active turn",
+    "/permissions ask gates a later tool call in the active turn",
     async () => {
       const fixture = createFixture("fx-live-permission-ask-");
       const markerPath = join(fixture.workspace, "ask-marker.txt");
@@ -548,9 +548,9 @@ describe.skipIf(!tmuxAvailable())("yolo interactive mode", () => {
       await session.waitForText("auto ·", TIMEOUT);
       await session.sendText("Run the requested marker command.");
       await waitForGatewayRequestCount(fake, 1);
-      await session.sendKeys("BTab");
+      await session.sendText("/permissions full-access");
       await session.waitForText("full access ·", TIMEOUT);
-      await session.sendKeys("BTab");
+      await session.sendText("/permissions ask");
       await session.waitForText("ask ·", TIMEOUT);
       releaseToolCall?.();
 

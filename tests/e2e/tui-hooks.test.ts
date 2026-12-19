@@ -722,13 +722,13 @@ test.skipIf(!tmuxAvailable())(
   TEST_TIMEOUT,
 );
 
-// A trusted ConfigChange hook with one id. Shift+Tab changes the permission mode through it.
+// A trusted ConfigChange hook with one id. /permissions changes the permission mode through it.
 function configChangeHooks(id: string, command: string) {
   return { hooks: { ConfigChange: [{ hooks: [{ type: "command", id, command, timeout: 60 }] }] } };
 }
 
 test.skipIf(!tmuxAvailable())(
-  "Shift+Tab waits for a ConfigChange hook: the working line shows, typing still works, and the mode changes when the hook allows",
+  "/permissions waits for a ConfigChange hook: the working line shows, typing still works, and the mode changes when the hook allows",
   async () => {
     const fixture = makeFixture();
     const gate = join(fixture.workspace, "gate-open");
@@ -737,7 +737,7 @@ test.skipIf(!tmuxAvailable())(
     const { session } = await launch(fixture, [fakeGatewayFinalText("unused")]);
     await session.waitForText("full access ·", TIMEOUT);
 
-    await session.sendKeys("BTab");
+    await session.sendText("/permissions ask");
     await session.waitForText("Checking hooks for the permission mode", 5_000);
     // The UI thread keeps reading keys while the hook waits (R2.1).
     await session.sendLiteralText("typed while the check runs");
@@ -752,7 +752,7 @@ test.skipIf(!tmuxAvailable())(
 );
 
 test.skipIf(!tmuxAvailable())(
-  "Esc twice stops a Shift+Tab check: its hook group ends, the mode keeps its value, and the notice says it was cancelled",
+  "Esc twice stops a /permissions check: its hook group ends, the mode keeps its value, and the notice says it was cancelled",
   async () => {
     const fixture = makeFixture();
     const pidFile = join(fixture.workspace, "config-hook.pid");
@@ -765,7 +765,7 @@ test.skipIf(!tmuxAvailable())(
 
     // The reader must be open before the hook opens the FIFO's write end.
     const hookGone = untilWritersGone(fifo);
-    await session.sendKeys("BTab");
+    await session.sendText("/permissions ask");
     await untilChange(fixture.workspace, () => pidWritten(pidFile));
     const pid = Number(readFileSync(pidFile, "utf8").trim());
     expect(processGroupAlive(pid)).toBe(true);
@@ -792,7 +792,7 @@ test.skipIf(!tmuxAvailable())(
     const { session } = await launch(fixture, [fakeGatewayFinalText("unused")]);
     await session.waitForText("full access ·", TIMEOUT);
 
-    await session.sendKeys("BTab");
+    await session.sendText("/permissions ask");
     await session.waitForText("A hook refused this setting change: no mode change", TIMEOUT);
     expect(await session.capturePane()).toContain("full access ·");
   },
@@ -800,7 +800,7 @@ test.skipIf(!tmuxAvailable())(
 );
 
 test.skipIf(!tmuxAvailable())(
-  "a second Shift+Tab while a hook check waits is refused with a notice, and starts nothing",
+  "a second /permissions command while a hook check waits is refused with a notice, and starts nothing",
   async () => {
     const fixture = makeFixture();
     const gate = join(fixture.workspace, "gate-never");
@@ -809,9 +809,9 @@ test.skipIf(!tmuxAvailable())(
     const { session } = await launch(fixture, [fakeGatewayFinalText("unused")]);
     await session.waitForText("full access ·", TIMEOUT);
 
-    await session.sendKeys("BTab");
+    await session.sendText("/permissions ask");
     await session.waitForText("Checking hooks for the permission mode", 5_000);
-    await session.sendKeys("BTab");
+    await session.sendText("/permissions ask");
     await session.waitForText("A hook check is still running. Press Esc twice to stop it.", 5_000);
 
     // Esc twice stops the first check, so the test ends with no hook left running.
@@ -834,7 +834,7 @@ test.skipIf(!tmuxAvailable())(
     const { session } = await launch(fixture, [fakeGatewayFinalText("unused")]);
     await session.waitForText("full access ·", TIMEOUT);
 
-    await session.sendKeys("BTab");
+    await session.sendText("/permissions ask");
     await session.waitForText("A hook refused this setting change: \\x1b[31mred alert\\x1b[0m", TIMEOUT);
     // The hook's sequence is text on the screen. No raw escape from the hook reaches the terminal as a color (R4.6).
     expect(await session.capturePaneEscapes()).not.toContain("\x1b[31mred alert");
@@ -1634,7 +1634,7 @@ test.skipIf(!tmuxAvailable())(
 
 // SessionEnd reports the mode the session works in when it ends, not the one it started in.
 test.skipIf(!tmuxAvailable())(
-  "SessionEnd after a Shift+Tab switch reports the mode the session ends in",
+  "SessionEnd after a /permissions change reports the mode the session ends in",
   async () => {
     const fixture = makeFixture();
     const payload = join(fixture.workspace, "session-end.json");
@@ -1645,9 +1645,9 @@ test.skipIf(!tmuxAvailable())(
     await session.waitForText("full access ·", TIMEOUT);
     // SessionEnd covers a session that had a turn in this process, so the test sends one first.
     await session.sendText("first turn");
-    await session.waitForText("first answer", TIMEOUT);
+    await session.waitForReplyAndTurnEnd("first answer", TIMEOUT);
 
-    await session.sendKeys("BTab");
+    await session.sendText("/permissions ask");
     await session.waitForText("ask ·", 10_000);
     await session.sendText("/new");
     await untilChange(fixture.workspace, () => existsSync(payload));

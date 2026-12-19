@@ -142,7 +142,7 @@ pub const reserved = [_]Reserved{
     .{ .chord = .{ .key = .{ .char = 'g' }, .ctrl = true }, .why = "restarts for an update, or cancels the waiting restart" },
     .{ .chord = .{ .key = .{ .char = 'o' }, .ctrl = true }, .why = "opens the full transcript" },
     .{ .chord = .{ .key = .{ .char = 'p' }, .ctrl = true }, .why = "opens the model catalog" },
-    .{ .chord = .{ .key = .{ .char = 't' }, .ctrl = true }, .why = "cycles the reasoning effort" },
+    .{ .chord = .{ .key = .{ .char = 't' }, .ctrl = true }, .why = "shows or hides thinking in the transcript" },
     .{ .chord = .{ .key = .{ .char = 'x' }, .ctrl = true }, .why = "opens the agent list" },
     .{ .chord = .{ .key = .{ .named = .enter }, .ctrl = true }, .why = "submits the prompt" },
     .{ .chord = .{ .key = .{ .named = .enter }, .alt = true }, .why = "inserts a newline" },
@@ -362,6 +362,10 @@ test "reservedMessage names the chord and why fx keeps it" {
     try std.testing.expectEqualStrings(
         "ctrl+g is reserved for fx: restarts for an update, or cancels the waiting restart",
         ctrl_g.reservedMessage(&buf).?,
+    );
+    try std.testing.expectEqualStrings(
+        "ctrl+t is reserved for fx: shows or hides thinking in the transcript",
+        fromControlByte(20).?.reservedMessage(&buf).?,
     );
     const ctrl_f: Chord = .{ .key = .{ .char = 'f' }, .ctrl = true };
     try std.testing.expect(ctrl_f.reservedMessage(&buf) == null);

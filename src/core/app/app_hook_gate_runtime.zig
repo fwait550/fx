@@ -19,7 +19,7 @@ const hooks_host = @import("../hooks_host/hooks_host.zig");
 
 /// A permission mode change: from `old` to `target`. A reset (`/permissions reset`) goes to ask and
 /// clears the session grants. `typed` is whether a person typed `/permissions`: that command prints a
-/// notice when its change applies, and Shift+Tab prints none.
+/// notice when its change applies.
 pub const PermissionModeChange = struct {
     old: types.PermissionMode,
     target: types.PermissionMode,

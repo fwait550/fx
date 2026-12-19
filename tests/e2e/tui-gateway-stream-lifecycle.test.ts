@@ -3930,6 +3930,36 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
   );
 
   test(
+    "Ctrl+T shows and folds provider thinking during and after a turn",
+    async () => {
+      const hold: TokenProgressHoldState = { started: false, cancelled: false };
+      const thought = "FX_THINKING_SENTINEL";
+      const answer = "FX_VISIBLE_ANSWER";
+      const { queuedGateway, stderrPath } = await launchRouteRecoveryTui(
+        "fx-tui-toggle-thinking-",
+        [() => stagedTokenProgressResponse(hold, thought, answer)],
+      );
+      await session!.sendText("Answer this question.");
+      expect(await session!.waitForText("Thinking", TIMEOUT)).not.toContain(thought);
+      await session!.sendKeys("C-t");
+      await session!.waitForText(thought, TIMEOUT);
+      await session!.sendKeys("C-t");
+      await session!.waitForPane((pane) => !pane.includes(thought), TIMEOUT);
+      hold.sendContent!();
+      hold.sendMoreContent!();
+      hold.finish!();
+      await session!.waitForReplyAndTurnEnd(answer, TIMEOUT);
+      await session!.sendKeys("C-t");
+      expect(await session!.waitForText(thought, TIMEOUT)).toContain(answer);
+      await session!.sendKeys("C-t");
+      await session!.waitForPane((pane) => pane.includes(answer) && !pane.includes(thought), TIMEOUT);
+      expect(queuedGateway.requests).toHaveLength(1);
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+    },
+    TIMEOUT * 2,
+  );
+
+  test(
     "live token counter includes submitted input, reasoning, and streamed text",
     async () => {
       const hold: TokenProgressHoldState = { started: false, cancelled: false };

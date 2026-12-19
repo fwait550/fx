@@ -842,7 +842,7 @@ const top_level_flags_src = [_]TopLevelFlag{
     },
     .{
         .usage = "--effort <level>",
-        .description = "Override the reasoning effort for an interactive session" ++ saved_choice,
+        .description = "Override the reasoning effort for an interactive session" ++ saved_choice ++ ". Shift+Tab cycles levels. Ctrl+T shows or hides thinking text from the model.",
     },
     .{
         .usage = "--profile <name>",

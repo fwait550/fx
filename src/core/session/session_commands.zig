@@ -1251,19 +1251,16 @@ pub fn Commands(comptime App: type) type {
             try applyEffort(app, agent, effort, report, true);
         }
 
-        /// Ctrl+T: moves `agent`'s model to the next effort in the cycle
-        /// `default`, then each level the model lists in its order, then
-        /// `default` again (`model_capabilities.nextReasoningEffort`). Saves
-        /// the effort as `/effort` does and, unless saving fails or leaves a
-        /// warning, writes nothing to the transcript, as Shift+Tab does for
-        /// the permission mode: the status line names the level in use. A
-        /// running turn keeps the effort it started with. A model without
-        /// levels gets a notice saying so.
+        /// Shift+Tab cycles from `default` through each level the model lists
+        /// and back to `default` (`model_capabilities.nextReasoningEffort`).
+        /// Saves the effort as `/effort` does. The status line shows the new
+        /// level. The transcript gets a notice only on a warning, a save failure,
+        /// or a model with no levels. A running turn keeps its initial effort.
         pub fn cycleEffort(app: *App, agent: *AppAgent) !void {
             const model = provider_runtime.modelOf(app, agent);
             const capabilities = model_capabilities.resolveForApp(App, app, model);
             const next = model_capabilities.nextReasoningEffort(capabilities, agent.effort) orelse {
-                try writeNoEffortLevelsNotice(app, model, "ctrl+t", capabilities.catalog_loading and !capabilities.catalog_listed);
+                try writeNoEffortLevelsNotice(app, model, "shift+tab", capabilities.catalog_loading and !capabilities.catalog_listed);
                 return;
             };
             if (try holdEffortChange(app, agent, next, .none, null)) return;
@@ -4317,7 +4314,7 @@ test "session_commands selectModelFromPicker persists portable Gateway reasoning
     try std.testing.expectEqual(false, app.last_preference_fast_mode.?);
 }
 
-test "session_commands /effort and ctrl+t say why a model offers no levels" {
+test "session_commands /effort and shift+tab say why a model offers no levels" {
     const alloc = std.testing.allocator;
     var app = try FakeApp.init(alloc, "/tmp/workspace", "provider/plain");
     defer app.deinit();
@@ -4339,7 +4336,7 @@ test "session_commands /effort and ctrl+t say why a model offers no levels" {
     app.clearTranscript();
     try Commands(FakeApp).cycleEffort(&app, (&app).agent());
     try std.testing.expectEqualStrings(
-        "» effort: levels for provider/plain are still loading; try ctrl+t again in a moment\n",
+        "» effort: levels for provider/plain are still loading; try shift+tab again in a moment\n",
         app.text(),
     );
 
@@ -4360,7 +4357,7 @@ test "session_commands model and effort notices draw escapes in the model id as 
     app.model_cache_loading = true;
     app.clearTranscript();
     try Commands(FakeApp).cycleEffort(&app, (&app).agent());
-    try std.testing.expectEqualStrings("» effort: levels for acme/\\x1b[31mred are still loading; try ctrl+t again in a moment\n", app.text());
+    try std.testing.expectEqualStrings("» effort: levels for acme/\\x1b[31mred are still loading; try shift+tab again in a moment\n", app.text());
     app.model_cache_loading = false;
 
     // A level the model does not list, no level, and one it lists.
@@ -4380,7 +4377,7 @@ test "session_commands model and effort notices draw escapes in the model id as 
     try std.testing.expect(std.mem.find(u8, app.text(), "\x1b[31m") == null);
 }
 
-test "session_commands /effort and ctrl+t say a listed model has no levels while its catalog reloads" {
+test "session_commands /effort and shift+tab say a listed model has no levels while its catalog reloads" {
     const alloc = std.testing.allocator;
     var app = try FakeApp.init(alloc, "/tmp/workspace", "provider/plain");
     defer app.deinit();
@@ -4395,7 +4392,7 @@ test "session_commands /effort and ctrl+t say a listed model has no levels while
     try std.testing.expectEqualStrings("» effort: provider/plain has no levels to choose from\n", app.text());
 }
 
-test "session_commands effort cycle via ctrl+t says still loading from the read it refused on" {
+test "session_commands effort cycle via shift+tab says still loading from the read it refused on" {
     const alloc = std.testing.allocator;
     var app = try FakeApp.init(alloc, "/tmp/workspace", "openai/gpt-6-astra");
     defer app.deinit();
@@ -4406,7 +4403,7 @@ test "session_commands effort cycle via ctrl+t says still loading from the read 
 
     try std.testing.expectEqual(@as(usize, 1), app.capability_reads);
     try std.testing.expectEqualStrings(
-        "» effort: levels for openai/gpt-6-astra are still loading; try ctrl+t again in a moment\n",
+        "» effort: levels for openai/gpt-6-astra are still loading; try shift+tab again in a moment\n",
         app.text(),
     );
 }

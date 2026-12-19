@@ -689,7 +689,7 @@ test "a saved effort the model does not list runs at the highest listed level at
         }
     }
 
-    // Menus and Ctrl+T stand on the level the model runs at, not on default.
+    // Menus and Shift+Tab start from the level the model runs at.
     const neon_caps = Capabilities{ .reasoning_efforts = .fromSlice(&neon) };
     try std.testing.expectEqual(@as(usize, 4), reasoningEffortIndex(neon_caps, effort("max")));
     try std.testing.expect(nextReasoningEffort(neon_caps, effort("max")).?.eql(.auto));

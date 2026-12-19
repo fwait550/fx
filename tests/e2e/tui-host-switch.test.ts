@@ -3936,7 +3936,7 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
         // before the subagent's write, which then runs without asking.
         await session.sendText("SWITCH_USER");
         await until("the subagent's first request", () => childCalls === 1);
-        await session.sendKeys("BTab");
+        await session.sendText("/permissions auto");
         await session.waitForText("auto ·", 10_000);
         first.release();
         // Main's turn ended with the receipt; the report comes once the

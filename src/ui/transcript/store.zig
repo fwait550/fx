@@ -21,6 +21,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const testing_allocator = @import("../../core/shared/testing_allocator.zig");
 const debug_trace = @import("../../core/shared/debug_trace.zig");
+const text_utils = @import("../../core/shared/text_utils.zig");
 const display_width = @import("../../core/shared/display_width.zig");
 const shared_theme = @import("../../core/shared/theme.zig");
 const theme_retint = @import("../../core/shared/theme_retint.zig");
@@ -1035,6 +1036,80 @@ fn appendSemanticNoticeEntry(
     replaceable_line.end(&self.notebook);
     self.notebook.next_entry_id +%= 1;
     return entry_id;
+}
+
+const thinking_block_bytes = 64 * 1024;
+
+/// Provider text belongs only to the live notebook. The full transcript can
+/// show it even when the inline view is folded.
+pub fn appendThinking(self: anytype, alloc: Allocator, delta: []const u8) !void {
+    if (delta.len == 0) return;
+    try self.assertCanMutateTranscript();
+    const book = &self.notebook;
+    const tail = book.entries.getLastOrNull();
+    const continuing = if (tail) |entry| entry == .semantic_notice and entry.semantic_notice.thinking else false;
+    const old = if (continuing) tail.?.semantic_notice.detail else "";
+    // Only a truncated block has a marker beyond its text budget.
+    if (old.len > thinking_block_bytes) return;
+    const room = thinking_block_bytes - old.len;
+    const safe = try text_utils.dupeTerminalSafeText(alloc, text_utils.utf8PrefixByBytes(delta, room));
+    defer alloc.free(safe);
+    const part = text_utils.utf8PrefixByBytes(safe, room);
+    const suffix: []const u8 = if (delta.len > room or part.len < safe.len) "\n[thinking truncated]" else "";
+    const detail = try alloc.realloc(@constCast(old), old.len + part.len + suffix.len);
+    @memcpy(detail[old.len..][0..part.len], part);
+    @memcpy(detail[old.len + part.len ..], suffix);
+    if (continuing) {
+        derived.noteAt(book, book.entries.items.len - 1);
+    } else {
+        errdefer alloc.free(detail);
+        _ = try appendSemanticNoticeEntry(self, alloc, .{
+            .topic = "",
+            .tone = .neutral,
+            .body = "Thinking",
+            .visibility = if (book.thinking_expanded) .compact_and_full else .full_only,
+        }, false);
+        book.entries.items[book.entries.items.len - 1].semantic_notice.thinking = true;
+    }
+    book.entries.items[book.entries.items.len - 1].semantic_notice.detail = detail;
+    book.transcript_cache_origin_untrimmed = false;
+    requestTranscriptPaintFrom(self, book.entries.getLast().id());
+}
+
+test "thinking blocks mark overflow once and keep the last complete character" {
+    const Runtime = @import("runtime.zig").TranscriptRuntime;
+    const alloc = std.testing.allocator;
+    const text = try alloc.alloc(u8, thinking_block_bytes);
+    defer alloc.free(text);
+    @memset(text, 'a');
+    for (0..2) |remaining| {
+        var runtime = Runtime.init();
+        defer runtime.deinit(alloc);
+        const prefix = text[0 .. text.len - remaining];
+        try runtime.appendThinking(alloc, prefix);
+        try std.testing.expectEqualStrings(prefix, runtime.notebook.entries.items[0].semantic_notice.detail);
+        try runtime.appendThinking(alloc, "思");
+        try runtime.appendThinking(alloc, "ignored");
+        try std.testing.expectEqualStrings("\n[thinking truncated]", runtime.notebook.entries.items[0].semantic_notice.detail[prefix.len..]);
+    }
+}
+
+pub fn toggleThinking(self: anytype) !bool {
+    try self.assertCanMutateTranscript();
+    const book = &self.notebook;
+    book.thinking_expanded = !book.thinking_expanded;
+    var first: ?usize = null;
+    for (book.entries.items, 0..) |*entry, i| {
+        if (entry.* != .semantic_notice or !entry.semantic_notice.thinking) continue;
+        if (first == null) first = i;
+        entry.semantic_notice.visibility = if (book.thinking_expanded) .compact_and_full else .full_only;
+    }
+    if (first) |index| {
+        derived.noteMoved(book, index);
+        book.transcript_cache_origin_untrimmed = false;
+        requestTranscriptPaintFrom(self, book.entries.items[index].id());
+    }
+    return book.thinking_expanded;
 }
 
 pub fn appendSemanticNoticeAtomic(
@@ -2065,6 +2140,7 @@ fn cloneMutationStateCompacting(self: anytype, alloc: Allocator, compaction: ?*T
         .replaceable_last_line = self.notebook.replaceable_last_line,
         .replaceable_start = self.notebook.replaceable_start,
     } };
+    if (comptime hasNotebookField(Runtime, "thinking_expanded")) shadow.notebook.thinking_expanded = self.notebook.thinking_expanded;
     shadow.adoptTranscriptView(self);
     errdefer shadow.deinit(alloc);
     if (comptime hasNotebookField(Runtime, "command_output_block_cap")) {
@@ -2388,6 +2464,7 @@ pub fn cloneEntryForSnapshot(alloc: Allocator, entry: TranscriptEntry) !Transcri
                 .detail = owned.detail,
                 .detail_visibility = owned.detail_visibility,
                 .pending_replacement = notice.pending_replacement,
+                .thinking = notice.thinking,
             } };
         },
         .user_turn => |user| blk: {
@@ -4312,6 +4389,7 @@ fn sameNotice(a: TranscriptEntry.SemanticNoticeEntry, b: TranscriptEntry.Semanti
         a.visibility == b.visibility and
         a.detail_visibility == b.detail_visibility and
         a.pending_replacement == b.pending_replacement and
+        a.thinking == b.thinking and
         std.mem.eql(u8, a.topic, b.topic) and
         std.mem.eql(u8, a.body, b.body) and
         std.mem.eql(u8, a.detail, b.detail);

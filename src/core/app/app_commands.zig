@@ -2941,7 +2941,7 @@ pub fn settingsCatalogSnapshotFrom(app: anytype, screen_capabilities: ?model_cap
     if (comptime @hasDecl(App, "resolvedModelCapabilities") and provider_runtime.supported(App)) {
         const capabilities = screen_capabilities orelse app.resolvedModelCapabilities(provider_runtime.model(app));
         snapshot.reasoning_efforts = capabilities.reasoning_efforts;
-        // The level the model runs at, as Ctrl+T and the status line show it,
+        // The level the model runs at, as Shift+Tab and the status line show it,
         // so the row selects it and Right steps on from it.
         if (comptime agents.hasAgentField(App, "effort")) {
             const runs_at = model_capabilities.effectiveEffortLabel(capabilities, &agents.screenAgentOf(app).effort);

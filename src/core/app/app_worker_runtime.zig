@@ -781,6 +781,7 @@ pub fn Runtime(comptime App: type) type {
                 .open_provider_picker,
                 .semantic_notice,
                 .command_output,
+                .thinking_delta,
                 .turn_token_update,
                 .turn_phase_update,
                 .diff_block,
@@ -2282,6 +2283,11 @@ pub fn Runtime(comptime App: type) type {
                     },
                     .command_output_complete => |lifecycle_id| {
                         try handlers.command_output_complete(handlers.ctx, lifecycle_id);
+                    },
+                    .thinking_delta => |delta| {
+                        if (comptime @hasDecl(@TypeOf(app.shell), "appendThinking")) {
+                            if (agent.stream.active) try app.shell.appendThinking(app.alloc, delta);
+                        }
                     },
                     .turn_token_update => |update| {
                         applyTurnTokenProgress(app, agent, update);

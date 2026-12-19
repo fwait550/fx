@@ -126,7 +126,7 @@ test "composer shortcut table excludes app and terminal controls" {
         .paste_start,
         .paste_end,
         .toggle_full_transcript,
-        .toggle_permission_mode,
+        .toggle_thinking,
         .cycle_effort,
         .{ .mouse_wheel = .up },
         .{ .remapped_byte = 3 },

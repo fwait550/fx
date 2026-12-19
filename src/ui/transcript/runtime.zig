@@ -6202,6 +6202,7 @@ test "render diagnostic commit skips unchanged same-row paints" {
 /// output, and retention. It holds no drawing state; the runtime that
 /// shows it owns the cursor, viewport, commit anchor, and paint state.
 pub const TranscriptNotebook = struct {
+    thinking_expanded: bool = false,
     transcript: std.ArrayList(u8) = .empty,
     folded_command_blocks: std.ArrayList(FoldedCommandBlock) = .empty,
     command_output_blocks: std.ArrayList(CommandOutputBlock) = .empty,
@@ -15758,6 +15759,14 @@ pub const TranscriptRuntime = struct {
         };
     }
 
+    pub fn appendThinking(self: *TranscriptRuntime, alloc: Allocator, delta: []const u8) !void {
+        try transcript_store.appendThinking(self, alloc, delta);
+    }
+
+    pub fn toggleThinking(self: *TranscriptRuntime) !bool {
+        return transcript_store.toggleThinking(self);
+    }
+
     pub fn appendSemanticNotice(
         self: *TranscriptRuntime,
         alloc: Allocator,
@@ -17813,6 +17822,31 @@ pub const TranscriptRuntime = struct {
         self.cursor_col = 1;
     }
 };
+
+test "thinking blocks fold together, escape controls and stay separate from ordinary notices" {
+    const alloc = std.testing.allocator;
+    var runtime = TranscriptRuntime.init();
+    defer runtime.deinit(alloc);
+    try runtime.appendThinking(alloc, "");
+    try std.testing.expectEqual(0, runtime.notebook.entries.items.len);
+    try runtime.appendThinking(alloc, "first");
+    try runtime.appendThinking(alloc, " thought\x1b[2J");
+    try std.testing.expectEqual(1, runtime.notebook.entries.items.len);
+    const first = runtime.notebook.entries.items[0].semantic_notice;
+    try std.testing.expectEqual(.full_only, first.visibility);
+    try std.testing.expect(std.mem.startsWith(u8, first.detail, "first thought"));
+    try std.testing.expect(std.mem.findScalar(u8, first.detail, 0x1b) == null);
+    try std.testing.expect(try runtime.toggleThinking());
+    _ = try runtime.appendSemanticNotice(alloc, .{ .topic = "", .tone = .neutral, .body = "Thinking" });
+    try runtime.appendThinking(alloc, "second");
+    const entries = runtime.notebook.entries.items;
+    try std.testing.expectEqual(3, entries.len);
+    for (entries) |entry| try std.testing.expectEqual(.compact_and_full, entry.semantic_notice.visibility);
+    try std.testing.expect(!try runtime.toggleThinking());
+    try std.testing.expectEqual(.full_only, entries[0].semantic_notice.visibility);
+    try std.testing.expectEqual(.compact_and_full, entries[1].semantic_notice.visibility);
+    try std.testing.expectEqual(.full_only, entries[2].semantic_notice.visibility);
+}
 
 test "transcript runtime initializer preserves an empty compact source cache" {
     var runtime = TranscriptRuntime.init();

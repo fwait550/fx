@@ -454,6 +454,7 @@ pub const TranscriptEntry = union(enum) {
         // The producer will replace this entry in place; its bytes are not
         // final and must not be released into terminal history.
         pending_replacement: bool = false,
+        thinking: bool = false,
     };
 
     pub const UserTurnEntry = struct {

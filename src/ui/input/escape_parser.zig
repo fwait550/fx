@@ -252,7 +252,7 @@ fn kittyUnicodeKeyAction(keycode: u16, modifiers: u16, meta_prefixed: bool) Inpu
     if ((keycode == 'd' or keycode == 'D') and (meta_prefixed or (mods & 0x02) != 0)) return .delete_word_right;
     if (keycode == 'o' or keycode == 'O') return ctrlOKeyAction(meta_prefixed, mods);
     if ((keycode == 'r' or keycode == 'R') and (mods & 0x08) != 0) return .open_all_sessions;
-    if (keycode == 9 and (mods & 0x01) != 0) return .toggle_permission_mode;
+    if (keycode == 9 and (mods & 0x01) != 0) return .cycle_effort;
     if ((mods & 0x04) != 0) {
         if (keycode == '_') return .{ .remapped_byte = 31 };
         if (keycode >= 'a' and keycode <= 'z') return .{ .remapped_byte = @intCast(keycode - 96) };
@@ -270,7 +270,7 @@ pub fn controlByteFeatureAction(byte: u8) ?InputEscapeAction {
     return switch (byte) {
         15 => .toggle_full_transcript,
         16 => .open_model_catalog,
-        20 => .cycle_effort,
+        20 => .toggle_thinking,
         24 => .open_agent_list,
         else => null,
     };
@@ -620,7 +620,7 @@ pub fn consumeKeyReport(
                 else
                     plainNavigationAction(byte),
                 'H', 'F' => plainNavigationAction(byte),
-                'Z' => .toggle_permission_mode,
+                'Z' => .cycle_effort,
                 '<' => {
                     mouse.reset();
                     setBaseEscapeStage(stage, sgr_mouse_stage);
@@ -781,7 +781,7 @@ pub fn consumeKeyReport(
             chord.* = shortcut_rules.fromNavigationFinal(byte, modifiers, meta_prefixed);
             if (byte == 'Z' and modifiers != 0) {
                 resetMouseEscapeDecode(stage, param, param2, mouse);
-                return .toggle_permission_mode;
+                return .cycle_effort;
             }
             if (modifiedArrowAction(byte, modifiers, meta_prefixed)) |action| {
                 resetMouseEscapeDecode(stage, param, param2, mouse);

@@ -414,7 +414,7 @@ describe.skipIf(!tmuxAvailable())("config persistence", () => {
           stderrPath: stderrAPath,
         });
         await session.waitForText("Run /help", TIMEOUT);
-        await session.sendKeys("BTab");
+        await session.sendText("/permissions auto");
         await session.waitForText("auto ·", TIMEOUT);
         await session.pasteText("/model anthropic/claude-opus-4.7 auto normal");
         const beforeModelCommit = JSON.parse(

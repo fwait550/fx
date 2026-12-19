@@ -934,6 +934,7 @@ pub const WorkerEvent = union(enum) {
     /// The gateway provider that served a request in this turn (display-only,
     /// last value wins). Owned by the event; the consumer frees it.
     provider_resolved: []u8,
+    thinking_delta: []const u8,
     api_status_text: []u8,
     credential_refreshed: *const credentials.Credential,
     command_output: CommandOutputChunk,
@@ -8401,6 +8402,7 @@ pub fn dupeWorkerEvent(alloc: std.mem.Allocator, event: WorkerEvent) !WorkerEven
         .route_recovery_status => |status| .{ .route_recovery_status = try boxOrFree(alloc, status.*, freeNothing(types.RouteRecoveryStatus)) },
         .clear_route_recovery_status => .clear_route_recovery_status,
         .provider_resolved => |slug| .{ .provider_resolved = try alloc.dupe(u8, slug) },
+        .thinking_delta => |text| .{ .thinking_delta = try alloc.dupe(u8, text) },
         .api_status_text => |text| .{ .api_status_text = try alloc.dupe(u8, text) },
         .credential_refreshed => |credential| .{
             .credential_refreshed = try boxOrFree(alloc, try credential.clone(alloc), freeCredential),
@@ -8454,7 +8456,7 @@ pub fn freeWorkerEvent(alloc: std.mem.Allocator, event: WorkerEvent) void {
         .route_recovery_status => |status| alloc.destroy(status),
         .clear_route_recovery_status => {},
         .provider_resolved => |slug| alloc.free(slug),
-        .api_status_text => |text| alloc.free(text),
+        .thinking_delta, .api_status_text => |text| alloc.free(text),
         .credential_refreshed => |credential| freeBox(alloc, credential, freeCredential),
         .command_output => |chunk| {
             if (chunk.lifecycleId()) |id| alloc.free(@constCast(id.call_id));

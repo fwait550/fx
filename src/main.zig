@@ -3994,6 +3994,11 @@ const App = struct {
         }
     }
 
+    pub fn toggleThinking(self: *App) !void {
+        const expanded = try self.shell.toggleThinking();
+        self.showStatusNote(.{ .topic = "", .tone = .neutral, .body = if (expanded) "Thinking expanded" else "Thinking collapsed" });
+    }
+
     pub fn writeTranscript(self: *App, text: []const u8, record: bool) !void {
         try self.shell.writeTranscript(self.alloc, &self.metrics, text, record);
     }
