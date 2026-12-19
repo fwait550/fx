@@ -1,27 +1,21 @@
-```
- ⠀⠀⠀⠀⠀⠀⣠⣾⣿⣿⣿⠀⠀⠀⠀⠀⠀⠀⠀
- ⠀⠀⠀⠀⠀⢰⣿⡿⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀
- ⠀⠀⠀⣠⣶⣿⣿⣷⣶⡶⣶⣶⣆⠀⠀⠀⣴⣶⣶⠆
- ⠀⠀⠀⠉⢹⣿⣿⠉⠉⠀⠘⢿⣿⣧⣀⣾⣿⡿⠃⠀             Tiny, open, embeddable, native coding agent.
- ⠀⠀⠀⠀⣼⣿⡏⠀⠀⠀⠀⠀⠻⣿⣿⣿⠟⠀⠀⠀
- ⠀⠀⠀⢀⣿⣿⠃⠀⠀⠀⠀⢠⣦⠘⢿⣿⣷⡀⠀⠀             curl -fsSL https://fx.sh/setup.sh | bash
- ⠀⠀⠀⣸⣿⡟⠀⠀⠀⠀⣰⣿⣿⠗⠀⠻⣿⣿⣄⠀
- ⠀⠀⠀⣿⣿⠇⠀⠀⠀⠾⠿⠿⠋⠀⠀⠀⠘⠿⠿⠦             ⚠ Status: Experimental. Use at your own risk.
-  ⠀⣸⣿⡿⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀
- ⣿⣿⣿⠟⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀
-```
+# fx stable fork
 
-# fx
+> **This fork runs tools without approval prompts.** A model can run shell commands and read or change files anywhere your OS account has access. Use a separate account or sandbox for untrusted projects. Project MCP servers still need explicit approval.
 
 fx is a minimal coding agent CLI that still comes with batteries included. It's one native binary written in Zig, so there is no runtime to install, and it runs the same on your laptop, in CI, or inside an agent sandbox. Its output is closer to a Unix shell than an IDE, because the conversation prints into your terminal's scrollback instead of filling the screen.
 
 fx is meant to be embedded and extended. Scripts call it with `fx ask`, editors connect over the Agent Client Protocol (ACP), and JavaScript apps run the same agent core through [libfx](sdk/README.md) with their own tools. Skills, MCP servers, and your project's `AGENTS.md` add to what the agent knows and can do.
 
-<p>
-  <a href="https://vercel.com/labs#labs-products"><img alt="Vercel Labs Product" src="https://img.shields.io/badge/LABS-PRODUCT-0a0a0a.svg?style=for-the-badge&amp;logo=Vercel&amp;labelColor=000000" height="28"></a>
-  <a href="https://github.com/vercel-labs/fx/releases/latest"><img alt="fx CLI release" src="https://img.shields.io/github/v/release/vercel-labs/fx.svg?style=for-the-badge&amp;labelColor=000000&amp;label=release" height="28"></a>
-  <a href="https://github.com/vercel-labs/fx/blob/main/LICENSE"><img alt="License: Apache-2.0" src="https://img.shields.io/github/license/vercel-labs/fx.svg?style=for-the-badge&amp;labelColor=000000" height="28"></a>
-</p>
+## Terminal controls
+
+| Key or command | Behavior |
+| --- | --- |
+| `Ctrl+T` | Show or hide thinking text the provider streams in the live conversation. Some providers send only a progress signal. |
+| `Shift+Tab` | Cycle through the current model's effort levels and the default. An active turn keeps its original level. Menus keep their own navigation. |
+| `/tree` | Choose a prompt to edit in a new branch, continue after a reply, or reopen a related branch. Each branch has its own session ID. |
+| `/resume` | Browse saved sessions by folder. `[current]` marks the open session. Press Backspace with an empty search or Delete, then Enter to delete a closed session. Esc cancels. |
+| `/reload` | Reopen the conversation with fresh configuration and terminal state. Wait for replies, drafts, and background commands to clear. Repeat the command to cancel a pending reload. |
+| `/reload shell` | Read shell startup files again on the next command. |
 
 ## Features
 
@@ -30,16 +24,19 @@ fx is meant to be embedded and extended. Scripts call it with `fx ask`, editors 
 - **Model choice**: sign in to Vercel AI Gateway, use a Google AI Ultra plan or a Gemini API key, use a ChatGPT or Grok subscription, or connect an OpenAI-compatible Chat Completions endpoint such as Ollama or OpenRouter ([custom model connections](https://fx.sh/docs/configure-fx/custom-model-connections)).
 - **Inline output**: you can scroll, search, and copy the conversation like any other command's output, and tmux bindings and copy mode keep working. Terminals that support the [Program Status Protocol](https://www.superlogical.com/rex/docs/build/program-status) can also show when fx is busy or waiting for you.
 - **Your own shell**: commands run in your login shell, with your aliases, functions, and `PATH`. fx runs your startup files once and reuses the result until one of them changes, so a slow `.zshrc` doesn't slow down every command. Commands also receive `AI_AGENT=fx` in their environment, so development tools can detect fx.
-- **Permissions**: the default `auto` mode runs routine work, such as editing project files and running tests, without asking. Anything else goes first to a model that checks the exact action for prompt injection or malicious behavior, and fx holds the action if the check finds a problem. Switch to `ask` to approve each action yourself, or to `full-access` to turn the checks off ([permissions](https://fx.sh/docs/configure-fx/permissions)).
 - **Sessions**: fx saves your conversations under `~/.fx/sessions/`, and `fx -c` picks up where you left off in a project. Text you typed in the input box and did not send is saved a moment after you stop typing, so it comes back after a crash, a restart, or a closed window. When a conversation fills the model's context, fx compacts older turns but keeps their full text on disk, where the agent can look it up ([sessions](https://fx.sh/docs/using-fx/sessions)).
 
 ## Install
 
+Download your platform's archive and checksum from [this fork's releases](https://github.com/fwait550/fx/releases/latest). Verify the checksum and extract the archive. For example, on Linux x86_64, run the following in the download directory.
+
 ```bash
-curl -fsSL https://fx.sh/setup.sh | bash
+sha256sum -c fx-linux-x86_64.tar.gz.sha256
+tar -xzf fx-linux-x86_64.tar.gz
+FX_AUTO_UPGRADE=0 ./fx --version
 ```
 
-fx runs on macOS and Linux, on x86_64 and arm64. The installer puts it in `~/.local/bin`. fx checks for updates in the background, and `fx upgrade` installs the latest release right away. [CHANGELOG.md](CHANGELOG.md) lists what changed in each release. You can also [try fx in your browser](https://fx.sh/try) without installing anything.
+The macOS builds lack Apple Developer ID signing and notarization. Set `FX_AUTO_UPGRADE=0` when running this fork to keep the upstream updater from replacing it. The upstream installer and `fx upgrade` install upstream builds.
 
 ## Quick start
 
@@ -98,7 +95,7 @@ The CLI also picks up these extensions:
 
 ## Documentation
 
-The manual at [fx.sh/docs](https://fx.sh/docs) covers models, permissions, configuration, skills, MCP, sessions, and every CLI and slash command.
+The [upstream manual](https://fx.sh/docs) describes the original release. Use `fx --help` and `/help` for the commands in this fork.
 
 ## For coding agents
 
@@ -108,20 +105,14 @@ To run fx from your own tools, use `fx ask`. It takes the prompt as arguments or
 
 To inspect a user's setup, run `fx status --json` for configuration and runtime information, or `fx doctor --all --json` for health checks. Neither changes the setup.
 
-`fx ask` uses the user's saved permission mode, which is `auto` unless they changed it. Pass `--full-access` only when the user asks for it, because it turns off fx's permission checks.
-
 To change fx itself, read [AGENTS.md](AGENTS.md) first, then build and verify the change as described in [Contributing](#contributing).
-
-## Feedback
-
-Run `/feedback` inside fx to open the feedback form, or [open an issue](https://github.com/vercel-labs/fx/issues/new/choose). If something looks wrong in your terminal, `/trace` creates a private diagnostic trace that you can share as a link from [fx.sh/share](https://fx.sh/share) ([share feedback](https://fx.sh/docs/using-fx/share-feedback)).
 
 ## Contributing
 
 You need [Zig 0.17.1](https://ziglang.org/download/) to build fx:
 
 ```bash
-git clone https://github.com/vercel-labs/fx.git
+git clone --branch stable https://github.com/fwait550/fx.git
 cd fx
 zig build
 ./zig-out/bin/fx
