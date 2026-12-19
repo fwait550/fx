@@ -631,10 +631,8 @@ async function withWaitCardOverOpeningRow(
     await active.waitForText("WAIT_CARD_MAIN_DONE", TIMEOUT);
     await active.sendText("/resume");
     await active.waitForPane((pane) => pane.includes(NEWER) && pane.includes(OLDER), TIMEOUT);
-    if (query) {
-      await active.sendLiteral(query);
-      await active.waitForPane((pane) => pane.includes(NEWER) && !pane.includes(OLDER), TIMEOUT);
-    }
+    await active.sendLiteral(query || NEWER);
+    await active.waitForPane((pane) => pane.includes("Sessions 1") && pane.includes(NEWER) && !pane.includes(OLDER), TIMEOUT);
     await active.sendKeys("Enter");
     await waitForPath(`${finalizeHeld}.1`, TIMEOUT, 10);
     // The search box holds the query too, so look for the row itself.
@@ -2209,6 +2207,8 @@ test.skipIf(!tmuxAvailable())(
       await active.waitForPane((pane) => stripAnsi(pane).includes("enter resume"), TIMEOUT);
       await active.sendKeys("Tab");
       await active.waitForPane((pane) => stripAnsi(pane).includes("FOLDER_START"), TIMEOUT);
+      await active.sendLiteralText("FOLDER_START");
+      await active.waitForText("Sessions 1", TIMEOUT);
       await active.sendKeys("Enter");
       await active.waitForPane((pane) => stripAnsi(pane).includes(folderQuestion(fixture.first)), TIMEOUT);
       await active.sendKeys("Enter");

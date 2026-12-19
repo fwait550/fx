@@ -19,6 +19,39 @@ pub const LoadState = enum {
     failed,
 };
 
+pub const DeleteFeedback = enum {
+    confirm,
+    deleting,
+    current,
+    busy,
+    missing,
+    legacy,
+    changed,
+    failed,
+
+    pub fn fromError(err: anyerror) DeleteFeedback {
+        return switch (err) {
+            error.Busy => .busy,
+            error.NotFound => .missing,
+            error.UnsupportedVersion => .legacy,
+            else => .failed,
+        };
+    }
+
+    pub fn text(self: DeleteFeedback) []const u8 {
+        return switch (self) {
+            .confirm => "Delete this session? This cannot be undone.",
+            .deleting => "Deleting session…",
+            .current => "Cannot delete the current session.",
+            .busy => "Cannot delete a session that is open or responding.",
+            .missing => "This session no longer exists.",
+            .legacy => "Cannot delete a legacy session. Resume it first to convert it.",
+            .changed => "The selection changed. No session was deleted.",
+            .failed => "Unable to delete this session.",
+        };
+    }
+};
+
 pub const ResumeFailure = enum {
     open_elsewhere,
     being_updated,

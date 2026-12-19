@@ -813,6 +813,7 @@ pub fn CompletionRuntime(comptime App: type) type {
                 .window_start = picker.window_start,
                 .query = app.input_runtime.edit_state.input.items,
                 .selection_failure = picker.selection_failure,
+                .delete_feedback = picker.delete_feedback,
             };
             return resume_menu_presentation.visibleNavigationItemsForBudget(
                 projection,

@@ -716,6 +716,7 @@ pub fn Runtime(comptime App: type) type {
                     app.shell.render_requests.request(.footer);
                 },
                 .delete_backward => {
+                    if (app.input_runtime.edit_state.input.items.len == 0 and try requestSessionDelete(app, agent)) return;
                     if (app.input_runtime.edit_state.input.items.len > 0) {
                         const changed = app.input_runtime.deletionState(
                             &agent.pending_images,
@@ -2053,6 +2054,14 @@ pub fn Runtime(comptime App: type) type {
                 return .done;
             }
 
+            if (sessionDeleteHoldsKeys(agents.screenAgentOf(app)) and !modalPromptShows(app, agents.screenAgentOf(app)) and
+                resolved != .remapped_byte and resolved != .paste_start and resolved != .paste_end)
+            {
+                // Enter and Esc answer the question. The highlight, query,
+                // and scope stay fixed until it is answered.
+                return .done;
+            }
+
             // Ctrl+X opens the agent list whatever the composer holds. It
             // works while a prompt is open: the prompt belongs to the agent
             // on screen, and comes back with it. The open list takes the key
@@ -2198,6 +2207,7 @@ pub fn Runtime(comptime App: type) type {
                 }
             }
 
+            if (resolved == .delete_next and try requestSessionDelete(app, agents.screenAgentOf(app))) return .done;
             if (composer_shortcut) |action| {
                 try routeComposerShortcutAction(app, agents.screenAgentOf(app), action, max_input_len);
                 return .done;
@@ -2463,6 +2473,16 @@ pub fn Runtime(comptime App: type) type {
             }
             if (try routeMcpHostMenuByte(app, byte)) return true;
             if (try routeForkQuestionByte(app, agent, byte)) return true;
+            if (comptime runtime_profile.allows(App, .durable_sessions) and agents.hasAgentField(App, "session_persistence")) {
+                if (sessionDeleteHoldsKeys(agent) and !modalPromptShows(app, agent)) {
+                    if (byte == '\r' and composer_menus.keyMenu(app, agent) == .sessions and
+                        composerPickerSurfaceVisible(app, agent) and activeCompactCommandMenu(app) == null)
+                    {
+                        app_session_runtime.Runtime(App).confirmDeleteSession(app, agent);
+                    }
+                    if (byte != 3 and byte != ctrl_d_byte and byte != 12) return true;
+                }
+            }
             if (routeFolderQuestionByte(app, agent, byte)) return true;
             if (try routeBusyRowByte(app, agent, byte)) return true;
             if (activeCompactCommandMenu(app)) |menu| {
@@ -3171,6 +3191,12 @@ pub fn Runtime(comptime App: type) type {
         fn submitSessionPickerSelection(app: *App, agent: *AppAgent) !bool {
             if (comptime !agents.hasAgentField(App, "session_persistence")) return false;
             if (!agent.session_persistence.session_picker.active) return false;
+            if (agent.session_persistence.session_picker.delete_feedback == .changed) {
+                // An Enter intended for a vanished row must not open its replacement.
+                agent.session_persistence.session_picker.clearDelete(app.alloc);
+                app.shell.render_requests.request(.footer);
+                return true;
+            }
 
             if (app.loadMoreSessionPicker(agent) catch |err| {
                 const notice = try app.alloc.print(
@@ -3183,8 +3209,15 @@ pub fn Runtime(comptime App: type) type {
                 return true;
             }) return true;
 
-            if (agent.session_persistence.session_picker.selectedId(app.input_runtime.edit_state.input.items) == null) return true;
-
+            const selected = agent.session_persistence.session_picker.selectedId(app.input_runtime.edit_state.input.items) orelse return true;
+            if (agent.session_persistence.v2) |session| {
+                if (std.mem.eql(u8, selected, session.id()) and !sessionPickerOpening(agent)) {
+                    _ = app_commands.Handlers(App).closeComposerMenu(app, agent, .sessions, "current_session");
+                    app.shell.render_requests.request(.footer);
+                    return true;
+                }
+            }
+            agent.session_persistence.session_picker.clearDelete(app.alloc);
             _ = app.resumeSelectedSession(agent) catch |err| {
                 const picker = &agent.session_persistence.session_picker;
                 debug_trace.logf(
@@ -3748,12 +3781,25 @@ pub fn Runtime(comptime App: type) type {
             return app_session_runtime.Runtime(App).sessionPickerOffersFork(agent);
         }
 
-        /// Whether a row under the session picker's list waits for a key:
-        /// the folder question or the busy row. Neither takes text, so an
-        /// edit, a paste, or a press never changes the search, and with it
-        /// the row, that the key answers for.
+        fn requestSessionDelete(app: *App, agent: *AppAgent) !bool {
+            if (comptime !runtime_profile.allows(App, .durable_sessions)) return false;
+            if (comptime !agents.hasAgentField(App, "session_persistence")) return false;
+            if (composer_menus.keyMenu(app, agent) != .sessions or modalPromptShows(app, agent) or
+                !composerPickerSurfaceVisible(app, agent) or pickerRowAsks(agent) or activeCompactCommandMenu(app) != null) return false;
+            try app_session_runtime.Runtime(App).askDeleteSession(app, agent);
+            return true;
+        }
+
+        fn sessionDeleteHoldsKeys(agent: *AppAgent) bool {
+            if (comptime !runtime_profile.allows(App, .durable_sessions)) return false;
+            if (comptime !agents.hasAgentField(App, "session_persistence")) return false;
+            return agent.session_persistence.session_picker.deleteHoldsKeys();
+        }
+
+        /// An edit, a paste, or a press must not change the search behind
+        /// the row that waits for an answer.
         fn pickerRowAsks(agent: *AppAgent) bool {
-            return folderQuestionShows(agent) or busyRowShows(agent);
+            return folderQuestionShows(agent) or busyRowShows(agent) or sessionDeleteHoldsKeys(agent);
         }
 
         /// Whether `/monitor` is on `.detail`, where unhandled typing is
@@ -5186,6 +5232,16 @@ pub fn Runtime(comptime App: type) type {
                     _ = try answerWaitCard(app, .cancel);
                     _ = disarmEscapeClear(app);
                     _ = disarmEscapeInterrupt(app, "wait_card");
+                    return;
+                }
+            }
+            if (comptime agents.hasAgentField(App, "session_persistence")) {
+                if (!prompt_shows and sessionDeleteHoldsKeys(agent)) {
+                    const picker = &agent.session_persistence.session_picker;
+                    if (picker.delete_feedback == .confirm) picker.clearDelete(app.alloc);
+                    _ = disarmEscapeClear(app);
+                    _ = disarmEscapeInterrupt(app, "delete_session");
+                    app.shell.render_requests.request(.footer);
                     return;
                 }
             }
@@ -10138,6 +10194,41 @@ test "app_input_runtime session picker navigation clamps before prompt history" 
     // through to prompt history.
     try Runtime(RoutingFakeApp).routeComposerVertical(&app, (&app).agent(), .down, 1, false, false);
     try std.testing.expectEqual(@as(usize, 1), picker.selected);
+}
+
+test "app_input_runtime session delete holds the selected ID until Esc and never accepts edits or paste" {
+    const alloc = std.testing.allocator;
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+    const picker = &app.agent().session_persistence.session_picker;
+    picker.active = true;
+    picker.load_state = .ready;
+    for (0..2) |index| try appendRoutingSessionPickerSummary(alloc, picker, index);
+    try feedRoutingBytes(&app, "\x7f");
+    try std.testing.expectEqualStrings("session-0", picker.delete_target.?);
+    try feedRoutingBytes(&app, "\x1b[B\t\x1b[Zx\x7f\x1b[200~pasted\r\x1b[201~");
+    try std.testing.expectEqual(@as(usize, 0), picker.selected);
+    try std.testing.expectEqual(app_session_runtime.SessionPickerScope.current_workspace, picker.scope);
+    try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
+    try std.testing.expectEqual(session_catalog.DeleteFeedback.confirm, picker.delete_feedback.?);
+    try feedRoutingBytes(&app, "\x1b");
+    try Runtime(RoutingFakeApp).flushPendingEscape(&app, app.agent(), 0);
+    try std.testing.expect(picker.active and picker.delete_feedback == null and picker.delete_target == null);
+    try std.testing.expect(!app.agent().session_persistence.session_picker_open.busy());
+
+    try app.input_runtime.textReplacementState().replace(alloc, "session 1");
+    try feedRoutingBytes(&app, "\x1b[3~");
+    try std.testing.expectEqualStrings("session-1", picker.delete_target.?);
+    try std.testing.expectEqualStrings("session 1", app.input_runtime.edit_state.input.items);
+    // A changed row can never inherit the earlier confirmation.
+    picker.selected = 1;
+    try feedRoutingBytes(&app, "\r");
+    try std.testing.expectEqual(session_catalog.DeleteFeedback.changed, picker.delete_feedback.?);
+    try std.testing.expectEqual(@as(usize, 0), app.resume_selected_count);
+    try std.testing.expect(!app.agent().session_persistence.session_picker_open.busy());
+    try feedRoutingBytes(&app, "\x7f");
+    try std.testing.expectEqualStrings("session ", app.input_runtime.edit_state.input.items);
+    try std.testing.expect(picker.delete_target == null);
 }
 
 test "app_input_runtime Enter consumes an active session picker on target failure" {

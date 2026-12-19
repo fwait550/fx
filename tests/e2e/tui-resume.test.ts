@@ -5880,8 +5880,9 @@ test.skipIf(!tmuxAvailable())(
       await seedTransientDraft("STALE_SESSION_DRAFT_RESUME");
       await active.sendText("/resume");
       await waitForSessionPicker(active);
+      await active.sendLiteralText("transient input reset");
       await active.waitForPane((pane) =>
-        pane.includes("Save a session for transient input reset.") && SESSION_PICKER_META_RE.test(pane),
+        pane.includes("Sessions 1") && pane.includes("Save a session for transient input reset.") && SESSION_PICKER_META_RE.test(pane),
       TIMEOUT);
       await active.sendKeys("Enter");
       await waitForSessionPickerClosed(active);
@@ -16680,6 +16681,8 @@ test.skipIf(!tmuxAvailable())(
       // asks. The earlier Enter must not have answered that question.
       await active.sendText("/resume");
       await waitForSessionPicker(active);
+      await active.waitForPane((pane) => pane.includes("Sessions 2") && pane.includes("[current]"), TIMEOUT);
+      await active.sendKeys("Down");
       await active.sendKeys("Enter");
       await waitForCondition(() => crashSends === 3, "the resumed send");
       await active.waitForText("Out of credits. What should fx do?", TIMEOUT);

@@ -113,6 +113,9 @@ pub const SessionPicker = struct {
     window_start: usize = 0,
     scope: SessionPickerScope = .current_workspace,
     selection_failure: ?session_catalog.ResumeFailure = null,
+    delete_feedback: ?session_catalog.DeleteFeedback = null,
+    /// An owned copy survives a refresh that replaces or reorders the rows.
+    delete_target: ?[]u8 = null,
     /// The session a launch named, which works in another folder (D112):
     /// the listing that shows its row selects it, and the picker opens it
     /// there. Owned by the allocator `deinit` takes.
@@ -123,7 +126,33 @@ pub const SessionPicker = struct {
         self.summaries.deinit(alloc);
         if (self.continuation) |*continuation| continuation.deinit(alloc);
         if (self.launch_pick) |id| alloc.free(id);
+        self.clearDelete(alloc);
         self.* = .{};
+    }
+
+    pub fn clearDelete(self: *SessionPicker, alloc: Allocator) void {
+        if (self.delete_target) |id| alloc.free(id);
+        self.delete_target = null;
+        self.delete_feedback = null;
+    }
+
+    pub fn deleteHoldsKeys(self: *const SessionPicker) bool {
+        return self.active and (self.delete_feedback == .confirm or self.delete_feedback == .deleting);
+    }
+
+    pub fn askDelete(self: *SessionPicker, alloc: Allocator, query: []const u8, current: ?[]const u8, responding: bool) !void {
+        if (self.deleteHoldsKeys() or self.offersFork() or self.launch_pick != null) return;
+        const id = self.selectedId(query) orelse return;
+        self.selection_failure = null;
+        self.clearDelete(alloc);
+        if (optionalStringEql(current, id)) {
+            self.delete_feedback = .current;
+        } else if (responding) {
+            self.delete_feedback = .busy;
+        } else {
+            self.delete_target = try alloc.dupe(u8, id);
+            self.delete_feedback = .confirm;
+        }
     }
 
     pub fn appendSummary(
@@ -157,6 +186,8 @@ pub const SessionPicker = struct {
 
     /// The search changed, so the highlight goes back to the first match.
     pub fn resetForQuery(self: *SessionPicker) void {
+        if (self.deleteHoldsKeys()) return;
+        self.delete_feedback = null;
         self.selected = 0;
         self.window_start = 0;
         self.selection_failure = null;
@@ -176,6 +207,8 @@ pub const SessionPicker = struct {
     }
 
     pub fn moveVisibleItems(self: *SessionPicker, query: []const u8, delta: i32, visible_items: u16) bool {
+        if (self.deleteHoldsKeys()) return true;
+        self.delete_feedback = null;
         if (!self.active or self.load_state != .ready) return false;
         self.selection_failure = null;
         const count = self.navigationItemCount(query);
@@ -379,6 +412,17 @@ pub const SessionPickerCatalogCache = struct {
         return self.ready and optionalStringEql(self.active_id, active_id);
     }
 
+    /// A new conversation already had its ID when the picker last opened.
+    /// Its first saved turn can make it visible before the cache expires.
+    pub fn coversSavedSession(self: *const SessionPickerCatalogCache, saved_id: ?[]const u8) bool {
+        const id = saved_id orelse return true;
+        if (!self.complete) return true;
+        for (self.catalog.summaries.items) |summary| {
+            if (std.mem.eql(u8, summary.id, id)) return true;
+        }
+        return false;
+    }
+
     pub fn isFresh(self: *const SessionPickerCatalogCache) bool {
         const now_ns = io_mod.nanoTimestamp();
         return self.ready and self.complete and now_ns >= self.loaded_at_ns and
@@ -531,6 +575,12 @@ pub fn applySessionPickerCatalogPage(
             picker.filteredItemCount(query),
             picker.has_more,
         );
+    }
+    if (picker.delete_target) |target| {
+        if (!optionalStringEql(target, picker.selectedId(query))) {
+            picker.clearDelete(alloc);
+            picker.delete_feedback = .changed;
+        }
     }
 }
 
@@ -914,7 +964,7 @@ pub const SessionPickerLoad = struct {
             std.heap.c_allocator,
             page.workspace,
             page.limit,
-            task.request.active_id,
+            null,
         ) catch |err| {
             debug_trace.logf("core", "session picker first page not read err={s}", .{@errorName(err)});
             return;
@@ -964,7 +1014,7 @@ pub const SessionPickerLoad = struct {
         const summaries = session_adapter.listSummariesWith(
             task.store,
             std.heap.c_allocator,
-            task.request.active_id,
+            null,
             &task.cancel_requested,
             FirstPart{ .task = task },
         ) catch |err| {
@@ -996,10 +1046,16 @@ pub const SessionPickerOpen = struct {
         /// The person chose to open the session here though it works in
         /// another folder, so the read does not ask again.
         stay_here: bool = false,
-        /// Another fx has the session open, so the read forks it first,
-        /// without its lock (`session_adapter.forkSession`), and opens the
-        /// fork instead.
-        fork: bool = false,
+        /// A delete owns a snapshot of the current ID. The worker cannot
+        /// read the UI's session pointer, which may change as the picker closes.
+        action: union(enum) { open, fork, delete: ?[]u8 } = .open,
+
+        pub fn forDelete(session_id: []const u8, current: ?[]const u8) !Request {
+            var request = try init(session_id, "");
+            errdefer request.deinit();
+            request.action = .{ .delete = if (current) |id| try Task.alloc.dupe(u8, id) else null };
+            return request;
+        }
 
         pub fn init(session_id: []const u8, workspace_root: []const u8) !Request {
             const id = try Task.alloc.dupe(u8, session_id);
@@ -1010,6 +1066,9 @@ pub const SessionPickerOpen = struct {
         pub fn deinit(self: *Request) void {
             Task.alloc.free(self.session_id);
             Task.alloc.free(self.workspace_root);
+            if (self.action == .delete) {
+                if (self.action.delete) |id| Task.alloc.free(id);
+            }
             self.* = undefined;
         }
     };
@@ -1138,7 +1197,12 @@ pub const SessionPickerOpen = struct {
 
         fn read(self: *Task) !void {
             if (self.cancelled()) return error.Cancelled;
-            if (self.request.fork) {
+            if (self.request.action == .delete) {
+                if (optionalStringEql(self.request.action.delete, self.request.session_id)) return error.Busy;
+                try self.store.deleteSession(self.request.session_id);
+                return;
+            }
+            if (self.request.action == .fork) {
                 const forked = try session_adapter.forkSession(self.store, alloc, self.request.session_id);
                 alloc.free(forked.workspace_root);
                 self.forked_id = forked.id;
@@ -1345,9 +1409,9 @@ pub const SessionPickerOpen = struct {
 
     /// The session the picker shows as opening, or null.
     pub fn openingId(self: *const SessionPickerOpen) ?[]const u8 {
-        if (self.pending) |request| return request.session_id;
+        if (self.pending) |request| return if (request.action == .delete) null else request.session_id;
         const task = self.task orelse return null;
-        return if (task.abandoned) null else task.request.session_id;
+        return if (task.abandoned or task.request.action == .delete) null else task.request.session_id;
     }
 
     /// Whether anything of the open is left: work, or a question.
@@ -4151,6 +4215,25 @@ test "an open of a session another fx holds in another folder says it is busy, n
     try std.testing.expect(read.other_folder == null);
 }
 
+test "picker delete worker refuses the current ID and a session held by another writer" {
+    var home: OpenTestHome = undefined;
+    try home.init(1);
+    defer home.deinit();
+    var open: SessionPickerOpen = .{};
+    defer open.deinit();
+    try std.testing.expect(try open.enter(&home.store, try SessionPickerOpen.Request.forDelete(home.id, home.id)));
+    try std.testing.expect(open.openingId() == null);
+    try std.testing.expectEqual(error.Busy, (try waitForOpenStage(&open)).failure.?);
+    try open.finish();
+
+    const holder = try session_adapter.Session.resumeSessionWithoutWaiting(std.heap.c_allocator, &home.store, .{ .id = home.id }, "/w", .app);
+    defer holder.close();
+    try std.testing.expect(try open.enter(&home.store, try SessionPickerOpen.Request.forDelete(home.id, null)));
+    try std.testing.expectEqual(error.Busy, (try waitForOpenStage(&open)).failure.?);
+    try open.finish();
+    try std.testing.expect(!try home.lockFree());
+}
+
 test "a fork open of a session another fx holds opens a fork of it, and the holder keeps the session" {
     var home: OpenTestHome = undefined;
     try home.init(1);
@@ -4161,7 +4244,7 @@ test "a fork open of a session another fx holds opens a fork of it, and the hold
     defer open.deinit();
 
     var request = try home.request();
-    request.fork = true;
+    request.action = .fork;
     try std.testing.expect(try open.enter(&home.store, request));
     // The row that shows the open is the session the person chose.
     try std.testing.expectEqualStrings(home.id, open.openingId().?);
@@ -4191,7 +4274,7 @@ test "a fork open of a session another fx holds in another folder asks about the
     defer open.deinit();
 
     var request = try home.request();
-    request.fork = true;
+    request.action = .fork;
     try std.testing.expect(try open.enter(&home.store, request));
     const read = try waitForOpenStage(&open);
     try std.testing.expectEqual(SessionPickerOpen.DonePlan.ask, SessionPickerOpen.planDone(read.abandoned, read.stage, read.failure, read.other_folder != null));
@@ -4201,7 +4284,7 @@ test "a fork open of a session another fx holds in another folder asks about the
     try open.ask();
     const question = open.asking().?;
     try std.testing.expectEqualStrings(fork_id, question.request.session_id);
-    try std.testing.expect(!question.request.fork);
+    try std.testing.expect(question.request.action == .open);
     // The question holds nothing: no lock on the fork, and the holder keeps the session.
     try std.testing.expect(!home.store.sessionBusy(fork_id));
     try std.testing.expect(!try home.lockFree());

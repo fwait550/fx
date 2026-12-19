@@ -285,12 +285,13 @@ pub fn PasteEditRuntime(comptime App: type) type {
             return agent.session_persistence.fork_menu.asking();
         }
 
-        /// The session picker's folder question (D112) and its busy row take
-        /// no text, so a paste never reaches the search behind them.
+        /// The session picker's folder and deletion questions and its busy
+        /// row take no text, so a paste never reaches the search behind them.
         fn pickerRowAsks(agent: *const AppAgent) bool {
             if (comptime !runtime_profile.allows(App, .durable_sessions)) return false;
             if (comptime !agents.hasAgentField(App, "session_persistence")) return false;
             return agent.session_persistence.session_picker_open.question != null or
+                agent.session_persistence.session_picker.deleteHoldsKeys() or
                 agent.session_persistence.session_picker.offersFork();
         }
 

@@ -783,8 +783,9 @@ describe("@ file picker", () => {
       await active.waitForPane((pane) => pickerChoices(pane)[0] === "beta_edit.txt", TIMEOUT);
       await clearComposer(active);
 
-      // The picker leaves out the open chat, so the earlier one is its only row.
       await active.sendText("/resume");
+      await active.waitForPane((pane) => pane.includes("Sessions 2") && pane.includes("[current] make beta now please"), TIMEOUT);
+      await active.sendLiteralText("alpha");
       await active.waitForPane((pane) => pane.includes("Sessions 1") && pane.includes("make alpha now please"), TIMEOUT);
       await active.sendKeys("Enter");
       await active.waitForText("ALPHA_DONE", TIMEOUT);

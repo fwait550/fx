@@ -4447,7 +4447,8 @@ tmuxTest(
     const tokenPolls = () => oauth!.requests.filter((request) => request.grantType === "urn:ietf:params:oauth:grant-type:device_code").length;
     const pollsBefore = tokenPolls();
     await session.sendText("/resume");
-    await session.waitForPane((pane) => pane.includes("Sessions") && pane.includes("[Current workspace]"), TIMEOUT);
+    await session.waitForPane((pane) => pane.includes("Sessions 2") && pane.includes("[Current workspace]") && pane.includes("[current]"), TIMEOUT);
+    await session.sendKeys("Down");
     await session.sendKeys("Enter");
     await session.waitForPane((pane) => pane.includes("Sign-in expired · waiting") && pane.includes("TEST-CODE"), TIMEOUT);
     await session.waitForPane(() => tokenPolls() > pollsBefore, TIMEOUT);
@@ -9479,6 +9480,8 @@ tmuxTest(
     try {
       await session!.sendText("/resume");
       await session!.waitForPane((pane) => pane.includes("enter resume") && pane.includes("seed local session"), TIMEOUT);
+      await session!.sendLiteralText("seed local session");
+      await session!.waitForText("Sessions 1", TIMEOUT);
       await session!.sendKeys("Enter");
       await session!.waitForText("session resumed", TIMEOUT);
 
@@ -9607,6 +9610,8 @@ tmuxTest(
       await session!.waitForPane((pane) => pane.includes("enter resume"), TIMEOUT);
       await session!.sendKeys("Tab");
       await session!.waitForPane((pane) => pane.includes("seed folder session"), TIMEOUT);
+      await session!.sendLiteralText("seed folder session");
+      await session!.waitForText("Sessions 1", TIMEOUT);
       await session!.sendKeys("Enter");
       await session!.waitForPane((pane) => pane.includes("n open here"), TIMEOUT);
 

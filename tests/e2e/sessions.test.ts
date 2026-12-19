@@ -2795,6 +2795,61 @@ test.skipIf(!tmuxAvailable())("the picker lists v2 sessions, /rename sticks, and
   }
 }, TIMEOUT * 6);
 
+test.skipIf(!tmuxAvailable())("/resume marks the current session and deletes only a confirmed, closed session", async () => {
+  const fixture = createFixture("fx-picker-delete-");
+  const gateway = replyToLatest([["Keep this one.", "APP_KEEP"], ["Remove this one.", "APP_REMOVE"]]);
+  let picker: TmuxSession | undefined;
+  let owner: TmuxSession | undefined;
+  try {
+    const first = await startApp(fixture, gateway, []);
+    owner = first.session;
+    await owner.sendText("Remove this one.");
+    await owner.waitForReplyAndTurnEnd("APP_REMOVE", TIMEOUT);
+    const target = onlySessionId(fixture.home);
+    const otherStderr = join(fixture.root, "picker-stderr.log");
+    writeFileSync(otherStderr, "");
+    picker = await TmuxSession.create({ cwd: fixture.workspace, env: env(fixture, gateway), stderrPath: otherStderr });
+    await picker.waitForComposer(TIMEOUT);
+    await picker.sendText("Keep this one.");
+    await picker.waitForReplyAndTurnEnd("APP_KEEP", TIMEOUT);
+    const current = rootSessionIds(fixture.home).find((id) => id !== target)!;
+    await picker.sendText("/resume");
+    await picker.waitForPane((pane) => pane.includes("[current]") && pane.includes("Remove this one."), TIMEOUT);
+    await picker.sendKeys("BSpace");
+    await picker.waitForText("Cannot delete the current session", TIMEOUT);
+    await picker.sendKeys("Down");
+    const confirm = async () => {
+      await picker!.sendKeys("BSpace");
+      await picker!.waitForText("Delete this session?", TIMEOUT);
+    };
+    await confirm();
+    await picker.sendKeys("Enter");
+    await picker.waitForText("Cannot delete a session that is open", TIMEOUT);
+    expect(owner.isPaneAlive()).toBe(true);
+    await quitApp(first);
+    owner = undefined;
+    await confirm();
+    await picker.sendKeys("Escape");
+    await picker.waitForPane((pane) => pane.includes("enter resume") && !pane.includes("Delete this session?"), TIMEOUT);
+    expectWholeLog(fixture, target);
+    await confirm();
+    await picker.sendKeys("Enter");
+    await picker.waitForPane((pane) => pane.includes("[current]") && !pane.includes("Remove this one."), TIMEOUT);
+    expect(existsSync(sessionDir(fixture.home, target))).toBe(false);
+    expect(onlySessionId(fixture.home)).toBe(current);
+    await picker.sendKeys("Enter");
+    await picker.waitForPane((pane) => !pane.includes("[current]") && pane.includes("APP_KEEP"), TIMEOUT);
+    await quitApp({ session: picker, stderrPath: otherStderr });
+    picker = undefined;
+    expectWholeLog(fixture, current);
+  } finally {
+    await picker?.kill();
+    await owner?.kill();
+    gateway.stop();
+    rmSync(fixture.root, { recursive: true, force: true });
+  }
+}, TIMEOUT * 4);
+
 test.skipIf(!tmuxAvailable())("the picker shows a session open in another fx as busy at once, and opens it once the owner quits", async () => {
   const fixture = createFixture("fx-v2-app-picker-busy-");
   const gateway = replyToLatest([["Hold this session open.", "PICKER_BUSY_SAVED"]]);

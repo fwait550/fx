@@ -124,6 +124,8 @@ pub const SessionMenuProjection = struct {
     query: []const u8 = "",
     now_ms: i64 = 0,
     selection_failure: ?session_catalog.ResumeFailure = null,
+    current_id: ?[]const u8 = null,
+    delete_feedback: ?session_catalog.DeleteFeedback = null,
     /// The rows are a listing's first part; the rest still loads.
     rest_loading: bool = false,
     /// The session the picker opens, whose row shows it opening.
@@ -141,10 +143,12 @@ pub const SessionMenuProjection = struct {
         refused: bool = false,
     };
 
-    /// Whether a row under the list speaks for the selected session: why
-    /// its open failed, or the folder question.
     pub fn hasFeedback(self: SessionMenuProjection) bool {
-        return self.selection_failure != null or self.folder_question != null;
+        return self.selection_failure != null or self.folder_question != null or self.delete_feedback != null;
+    }
+
+    pub fn isCurrent(self: SessionMenuProjection, summary: session_store.SessionSummary) bool {
+        return std.mem.eql(u8, self.current_id orelse return false, summary.id);
     }
 
     pub fn filteredItemCount(self: SessionMenuProjection) usize {
@@ -161,6 +165,12 @@ pub const SessionMenuProjection = struct {
 
     pub fn itemAt(self: SessionMenuProjection, display_index: usize) ?*const session_store.SessionSummary {
         return session_catalog.summaryAt(self.summaries, self.query, display_index);
+    }
+
+    pub fn canDeleteSelection(self: SessionMenuProjection) bool {
+        if (self.load_state != .ready or self.opening_id != null) return false;
+        const selected = self.itemAt(self.selected_index) orelse return false;
+        return !self.isCurrent(selected.*);
     }
 
     pub fn isOpening(self: SessionMenuProjection, summary: session_store.SessionSummary) bool {

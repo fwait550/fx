@@ -1268,6 +1268,8 @@ pub fn Runtime(comptime App: type) type {
                     .query = app.input_runtime.edit_state.input.items,
                     .now_ms = now_ms,
                     .selection_failure = agent.session_persistence.session_picker.selection_failure,
+                    .current_id = if (agent.session_persistence.v2) |session| session.id() else null,
+                    .delete_feedback = agent.session_persistence.session_picker.delete_feedback,
                     .opening_id = agent.session_persistence.session_picker_open.openingId(),
                     .folder_question = if (agent.session_persistence.session_picker_open.question) |question| .{
                         .folder = question.folder,

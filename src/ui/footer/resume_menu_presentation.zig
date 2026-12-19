@@ -29,6 +29,32 @@ const item_gap_rows: u16 = 0;
 const compact_retry_text = " · retry";
 const compact_busy_text = " · busy, f fork";
 const compact_question_text = " · restart there?";
+const current_prefix = "[current] ";
+
+pub const delete_question_hint_variants = [_][]const u8{
+    "enter delete     esc cancel",
+    "enter delete  esc cancel",
+    "enter delete  esc",
+    "enter esc",
+};
+
+const search_delete_hints = deleteHintVariants("del");
+const list_delete_hints = deleteHintVariants("backspace");
+
+pub fn deleteHints(searching: bool) []const []const u8 {
+    return if (searching) &search_delete_hints else &list_delete_hints;
+}
+
+fn deleteHintVariants(comptime key: []const u8) [6][]const u8 {
+    return .{
+        "↑↓ navigate     tab scope     enter resume     " ++ key ++ " delete     esc close",
+        "↑↓ navigate  tab scope  enter resume  " ++ key ++ " delete  esc close",
+        "↑↓ move  tab scope  enter resume  del delete  esc",
+        "↑↓ move  tab scope  enter  esc",
+        "enter resume  esc close",
+        "enter esc",
+    };
+}
 
 /// The keys the busy row takes, widest first: the row of a session another
 /// fx has open.
@@ -238,7 +264,8 @@ pub fn composeSessionMenuRow(
     if (layout.show_header and row_index == 0) return composeHeaderRow(alloc, projection, width);
     if (layout.feedback_row == row_index) {
         if (projection.folder_question) |question| return composeFolderQuestionRow(alloc, question, width);
-        return composeSelectionFailureRow(alloc, projection.selection_failure.?, width);
+        if (projection.delete_feedback) |feedback| return composeFeedbackRow(alloc, feedback.text(), width);
+        return composeFeedbackRow(alloc, session_catalog.resumeFailureText(projection.selection_failure.?), width);
     }
     if (projection.load_state != .ready or layout.navigation_count == 0) {
         if (row_index < layout.row_count -| 1) return row;
@@ -264,7 +291,8 @@ pub fn composeSessionMenuRow(
 
     // item_stride is 1: every session is a single row.
     const columns = matchingColumns(projection);
-    if (layout.feedback_inline) {
+    const current = projection.isCurrent(summary.*);
+    if (layout.feedback_inline or (row_budget == 1 and projection.delete_feedback != null)) {
         return composeCompactFailureTitleRow(
             alloc,
             summary.*,
@@ -273,13 +301,24 @@ pub fn composeSessionMenuRow(
             columns,
             width,
             compactFeedbackText(projection),
+            current,
         );
     }
     const opening: ?OpeningMark = if (projection.isOpening(summary.*)) .{ .marker_phase = projection.marker_phase } else null;
-    return composeTitleRowOpening(alloc, summary.*, display_index == layout.selected, projection.now_ms, columns, width, opening);
+    return composeTitleRowOpening(alloc, summary.*, display_index == layout.selected, projection.now_ms, columns, width, opening, current);
 }
 
 fn compactFeedbackText(projection: SessionMenuProjection) []const u8 {
+    if (projection.delete_feedback) |feedback| return switch (feedback) {
+        .confirm => " · delete?",
+        .deleting => " · deleting…",
+        .current => " · current",
+        .busy => " · busy",
+        .missing => " · missing",
+        .legacy => " · legacy",
+        .changed => " · changed",
+        .failed => " · delete failed",
+    };
     if (projection.folder_question != null) return compact_question_text;
     if (projection.selection_failure == .open_elsewhere) return compact_busy_text;
     return compact_retry_text;
@@ -383,7 +422,8 @@ fn matchingColumns(projection: SessionMenuProjection) MetadataColumns {
         const age = session_catalog.relativeActivityAgeCompact(&age_buf, summary.updated_at_ms, projection.now_ms);
         var turns_buf: [32]u8 = undefined;
         const turns = sessionTurnsText(&turns_buf, summary.history_len);
-        cols.title = @max(cols.title, row_text.terminalSafeSingleLineWidth(session_catalog.displayTitle(summary)));
+        const prefix: usize = if (projection.isCurrent(summary)) current_prefix.len else 0;
+        cols.title = @max(cols.title, prefix + row_text.terminalSafeSingleLineWidth(session_catalog.displayTitle(summary)));
         cols.workspace = @max(cols.workspace, row_text.terminalSafeSingleLineWidth(sessionWorkspaceLabel(summary)));
         cols.age = @max(cols.age, display_width.visibleWidth(age));
         cols.turns = @max(cols.turns, display_width.visibleWidth(turns));
@@ -400,7 +440,7 @@ fn composeTitleRow(
     columns: MetadataColumns,
     width: u16,
 ) !std.ArrayList(u8) {
-    return composeTitleRowOpening(alloc, summary, selected, now_ms, columns, width, null);
+    return composeTitleRowOpening(alloc, summary, selected, now_ms, columns, width, null, false);
 }
 
 fn composeTitleRowOpening(
@@ -411,6 +451,7 @@ fn composeTitleRowOpening(
     columns: MetadataColumns,
     width: u16,
     opening: ?OpeningMark,
+    current: bool,
 ) !std.ArrayList(u8) {
     var row: std.ArrayList(u8) = .empty;
     errdefer row.deinit(alloc);
@@ -461,7 +502,9 @@ fn composeTitleRowOpening(
     // Selection is signaled by brightness: bold bright white when selected,
     // dim gray otherwise, so the two are clearly distinct. No marker glyph.
     try row.appendSlice(alloc, if (selected) ui_render.selected_completion_style else ui_render.dim_style);
-    try row_text.appendTerminalSafeSingleLine(alloc, &row, session_catalog.displayTitle(summary), title_budget);
+    if (current) try row_text.appendClipped(alloc, &row, current_prefix, @intCast(title_budget));
+    const remaining = if (current) title_budget -| current_prefix.len else title_budget;
+    try row_text.appendTerminalSafeSingleLine(alloc, &row, session_catalog.displayTitle(summary), remaining);
     try row.appendSlice(alloc, ui_render.reset_style);
 
     if (opening) |mark| {
@@ -530,9 +573,9 @@ fn composeStateRow(alloc: Allocator, projection: SessionMenuProjection, width: u
     return row;
 }
 
-fn composeSelectionFailureRow(
+fn composeFeedbackRow(
     alloc: Allocator,
-    failure: session_catalog.ResumeFailure,
+    message: []const u8,
     width: u16,
 ) !std.ArrayList(u8) {
     var row: std.ArrayList(u8) = .empty;
@@ -540,7 +583,6 @@ fn composeSelectionFailureRow(
     const indent_width: usize = if (width > 4) 2 else 0;
     if (indent_width > 0) try row.appendSlice(alloc, "  ");
     try row.appendSlice(alloc, ui_render.red_style);
-    const message = session_catalog.resumeFailureText(failure);
     try row_text.appendSingleLineEllipsized(
         alloc,
         &row,
@@ -585,16 +627,19 @@ fn composeCompactFailureTitleRow(
     columns: MetadataColumns,
     width: u16,
     retry_text: []const u8,
+    current: bool,
 ) !std.ArrayList(u8) {
     const retry_width: u16 = @intCast(display_width.visibleWidth(retry_text));
     const suffix_width = @min(width, retry_width);
-    var row = try composeTitleRow(
+    var row = try composeTitleRowOpening(
         alloc,
         summary,
         selected,
         now_ms,
         columns,
         width -| suffix_width,
+        null,
+        current,
     );
     errdefer row.deinit(alloc);
     try row.appendSlice(alloc, ui_render.red_style);
@@ -1123,6 +1168,38 @@ test "resume menu keeps the selected paginated action visible in two rows" {
     var selected_load_more = try composeSessionMenuRow(alloc, projection, 1, 80, 2);
     defer selected_load_more.deinit(alloc);
     try std.testing.expect(std.mem.find(u8, selected_load_more.items, "Load more") != null);
+}
+
+test "resume menu marks the current session independently of selection and shows delete feedback" {
+    const alloc = std.testing.allocator;
+    const summaries = [_]session_store.SessionSummary{
+        .{ .id = @constCast("one"), .title = @constCast("First session"), .created_at_ms = 1, .updated_at_ms = 1000, .conversation_language = .literal("en"), .history_len = 1 },
+        .{ .id = @constCast("two"), .title = @constCast("Second session"), .created_at_ms = 1, .updated_at_ms = 1000, .conversation_language = .literal("en"), .history_len = 2 },
+    };
+    var projection: SessionMenuProjection = .{
+        .active = true,
+        .load_state = .ready,
+        .summaries = &summaries,
+        .current_id = "one",
+    };
+    try std.testing.expect(!projection.canDeleteSelection());
+    projection.selected_index = 1;
+    try std.testing.expect(projection.canDeleteSelection());
+    projection.delete_feedback = .confirm;
+    const current = try menuRowText(alloc, projection, 2, 80);
+    defer alloc.free(current);
+    try std.testing.expect(std.mem.find(u8, current, "[current] First session") != null);
+    const target = try menuRowText(alloc, projection, 3, 80);
+    defer alloc.free(target);
+    try std.testing.expect(std.mem.find(u8, target, "Second session") != null);
+    try std.testing.expect(std.mem.find(u8, target, "[current]") == null);
+    const feedback = try menuRowText(alloc, projection, 1, 80);
+    defer alloc.free(feedback);
+    try std.testing.expect(std.mem.find(u8, feedback, "Delete this session?") != null);
+    var compact = try composeSessionMenuRow(alloc, projection, 1, 32, 2);
+    defer compact.deinit(alloc);
+    try std.testing.expect(std.mem.find(u8, compact.items, "delete?") != null);
+    try std.testing.expect(display_width.visibleWidthIgnoringAnsi(compact.items) <= 32);
 }
 
 test "resume menu shows the opening session's row as opening, in the column the cluster starts in" {

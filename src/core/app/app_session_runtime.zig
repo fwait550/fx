@@ -2746,7 +2746,9 @@ pub fn Runtime(comptime App: type) type {
         /// session row is selected.
         pub fn resumeSelectedSession(app: *App, agent: *AppAgent) !bool {
             const picker = &agent.session_persistence.session_picker;
+            if (picker.deleteHoldsKeys()) return true;
             const selected_id = picker.selectedId(app.input_runtime.edit_state.input.items) orelse return false;
+            if (optionalStringEql(selected_id, pickerActiveId(agent))) return true;
             const v2_store = agent.session_persistence.v2_store orelse return false;
             const open = &agent.session_persistence.session_picker_open;
             if (open.openingId() != null) {
@@ -2761,6 +2763,55 @@ pub fn Runtime(comptime App: type) type {
             _ = try open.enter(v2_store, request);
             requestPickerFrame(app);
             return true;
+        }
+
+        pub fn askDeleteSession(app: *App, agent: *AppAgent) !void {
+            const persistence = &agent.session_persistence;
+            if (persistence.session_picker_open.busy()) return;
+            try persistence.session_picker.askDelete(app.alloc, app.input_runtime.edit_state.input.items, pickerActiveId(agent), agent.stream.active);
+            requestPickerFrame(app);
+        }
+
+        /// Recheck the ID that was on screen when the question appeared. A
+        /// catalog refresh can replace the selected row before Enter arrives.
+        pub fn confirmDeleteSession(app: *App, agent: *AppAgent) void {
+            const picker = &agent.session_persistence.session_picker;
+            if (!picker.active or picker.delete_feedback != .confirm) return;
+            defer requestPickerFrame(app);
+            const target = picker.delete_target.?;
+            defer {
+                app.alloc.free(target);
+                picker.delete_target = null;
+            }
+            const selected = picker.selectedId(app.input_runtime.edit_state.input.items);
+            const active = pickerActiveId(agent);
+            const open = &agent.session_persistence.session_picker_open;
+            if (!optionalStringEql(selected, target)) {
+                picker.delete_feedback = .changed;
+            } else if (optionalStringEql(active, target)) {
+                picker.delete_feedback = .current;
+            } else if (agent.stream.active or open.busy()) {
+                picker.delete_feedback = .busy;
+            } else {
+                const store = agent.session_persistence.v2_store orelse {
+                    picker.delete_feedback = .failed;
+                    return;
+                };
+                const request = session_persistence.SessionPickerOpen.Request.forDelete(target, active) catch {
+                    picker.delete_feedback = .failed;
+                    return;
+                };
+                const started = open.enter(store, request) catch |err| {
+                    debug_trace.logf("session", "event=picker_delete_failed stage=start err={s}", .{@errorName(err)});
+                    picker.delete_feedback = .failed;
+                    return;
+                };
+                if (!started) {
+                    picker.delete_feedback = .busy;
+                    return;
+                }
+                picker.delete_feedback = .deleting;
+            }
         }
 
         /// Whether the picker shows the busy row, which `f` forks.
@@ -2781,7 +2832,7 @@ pub fn Runtime(comptime App: type) type {
             if (open.openingId() != null) return;
             picker.selection_failure = null;
             var request = try session_persistence.SessionPickerOpen.Request.init(selected_id, app.workspace_root);
-            request.fork = true;
+            request.action = .fork;
             noteConversationChoice(app);
             _ = try open.enter(v2_store, request);
             requestPickerFrame(app);
@@ -2915,6 +2966,33 @@ pub fn Runtime(comptime App: type) type {
                 return;
             }
             const task = open.completed() orelse return;
+            if (task.request.action == .delete) {
+                const picker = &agent.session_persistence.session_picker;
+                const current = !task.abandoned and picker.active and picker.delete_feedback == .deleting;
+                const failure = task.failure;
+                finishPickerOpen(app, agent);
+                if (!current) return;
+                if (failure) |err| {
+                    debug_trace.logf("session", "event=picker_delete_failed err={s}", .{@errorName(err)});
+                    const feedback = session_catalog.DeleteFeedback.fromError(err);
+                    if (feedback != .missing) {
+                        picker.delete_feedback = feedback;
+                        return;
+                    }
+                }
+                // Any earlier listing may still contain this ID. Preserve the
+                // search and scope and let the refreshed page clamp the index.
+                invalidateSessionPickerCaches(agent);
+                const selected = picker.selected;
+                try listSessionPicker(app, agent, picker.scope);
+                picker.selected = selected;
+                if (failure != null) try status_note.showOn(app, .{
+                    .topic = "session",
+                    .tone = .warning,
+                    .body = session_catalog.DeleteFeedback.missing.text(),
+                });
+                return;
+            }
             switch (session_persistence.SessionPickerOpen.planDone(task.abandoned, task.stage, task.failure, task.other_folder != null)) {
                 .drop => {
                     debug_trace.logf("session", "event=picker_open_dropped reason=cancelled stage={s} session={s}", .{ @tagName(task.stage), task.request.session_id });
@@ -4428,7 +4506,7 @@ pub fn Runtime(comptime App: type) type {
             return null;
         }
 
-        /// The open session, which the picker leaves out.
+        /// The session the picker marks as current and protects from deletion.
         fn pickerActiveId(agent: *AppAgent) ?[]const u8 {
             return if (agent.session_persistence.v2) |v2| v2.id() else null;
         }
@@ -4502,7 +4580,7 @@ pub fn Runtime(comptime App: type) type {
             // must reach every session.
             const cache_answers = cache.covers(page_workspace) and (query.len == 0 or !cache.holdsPageOnly());
             var cache_visible = false;
-            if (cache.matches(active_id) and cache_answers) {
+            if (cache.matches(active_id) and cache_answers and cache.coversSavedSession(savedSessionId(agent))) {
                 try applySessionPickerCatalogPage(
                     picker,
                     app.alloc,
@@ -4837,6 +4915,8 @@ pub fn Runtime(comptime App: type) type {
             const loader = &agent.session_persistence.session_picker_load;
             if (loader.task) |task| loader.cancelGeneration(task.request.generation);
             if (loader.pending) |pending| loader.cancelGeneration(pending.generation);
+            // A confirmed deletion may already have reached the store.
+            if (picker.delete_feedback == .deleting) agent.session_persistence.session_picker_cache.deinit();
             agent.session_persistence.session_picker_open.cancel("picker_closed");
             picker.deinit(app.alloc);
         }
@@ -16196,6 +16276,70 @@ test "appendHistoryTurn preserves canonical turns above the context limit" {
     try std.testing.expectEqualStrings("three", loaded.history[2].assistant.user.text);
 }
 
+test "session picker lists the current session and deletes only a confirmed inactive session" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const paths = try testPaths(alloc, &tmp);
+    defer alloc.free(paths.home);
+    defer alloc.free(paths.workspace);
+    const home = try TestHome.install(alloc, paths.home);
+    defer home.deinit();
+    var app = try TestApp.init(alloc, paths.workspace);
+    defer app.deinit();
+    const Rt = Runtime(TestApp);
+    const agent = app.agent();
+    try configureTestPreferences(&app);
+    try Rt.initializePersistence(&app, agent, true);
+    const turn: types.HistoryTurn = .{ .assistant = .{
+        .user = .{ .text = @constCast("saved conversation") },
+        .assistant = @constCast("saved answer"),
+    } };
+    const saved = try writeSessionFixture(&app, &.{turn});
+    defer alloc.free(saved);
+    try Rt.beginFresh(&app, agent, .later, null);
+    const current = agent.session_persistence.v2.?;
+    // Prime a fresh catalog before the current session's first saved turn.
+    try Rt.openSessionPicker(&app, agent);
+    try waitForSessionPickerPrewarm(&app);
+    try std.testing.expectEqualStrings(saved, agent.session_persistence.session_picker.selectedId("").?);
+    Rt.cancelSessionPicker(&app, agent);
+    try current.commitTurn(turn, session_runtime.ConversationLanguage.literal("en"));
+    try Rt.openSessionPicker(&app, agent);
+    try waitForSessionPickerPrewarm(&app);
+    const picker = &agent.session_persistence.session_picker;
+    try std.testing.expectEqual(@as(usize, 2), picker.summaries.items.len);
+    const current_index: usize = if (std.mem.eql(u8, picker.summaries.items[0].id, current.id())) 0 else 1;
+    picker.selected = current_index;
+    try std.testing.expectEqualStrings(current.id(), picker.selectedId("").?);
+    try Rt.askDeleteSession(&app, agent);
+    try std.testing.expectEqual(session_catalog.DeleteFeedback.current, picker.delete_feedback.?);
+    try std.testing.expect(!agent.session_persistence.session_picker_open.busy());
+
+    picker.selected = 1 - current_index;
+    try Rt.askDeleteSession(&app, agent);
+    try std.testing.expectEqualStrings(saved, picker.delete_target.?);
+    agent.stream.active = true;
+    Rt.confirmDeleteSession(&app, agent);
+    try std.testing.expectEqual(session_catalog.DeleteFeedback.busy, picker.delete_feedback.?);
+    try std.testing.expect(!agent.session_persistence.session_picker_open.busy());
+    agent.stream.active = false;
+
+    try Rt.askDeleteSession(&app, agent);
+    Rt.confirmDeleteSession(&app, agent);
+    Rt.confirmDeleteSession(&app, agent);
+    try std.testing.expectEqual(session_catalog.DeleteFeedback.deleting, picker.delete_feedback.?);
+    try std.testing.expect(agent.session_persistence.session_picker_open.pending == null);
+    try waitForSessionPickerOpen(&app);
+    try waitForSessionPickerPrewarm(&app);
+    try std.testing.expect(picker.active);
+    try std.testing.expect(picker.delete_feedback == null);
+    try std.testing.expectEqual(@as(usize, 1), picker.summaries.items.len);
+    try std.testing.expectEqualStrings(current.id(), picker.selectedId("").?);
+    try std.testing.expect(agent.session_persistence.v2 == current);
+    try std.testing.expectEqual(@as(usize, 0), app.live_resume_prepare_count);
+}
+
 test "session picker refuses activation while a response is active" {
     const alloc = std.testing.allocator;
     var app = try TestApp.init(alloc, "/workspace");
@@ -16308,6 +16452,7 @@ test "session picker refresh preserves selection and loaded pagination" {
     try applySessionPickerCatalogPage(&picker, alloc, &cache, "/workspace", "", picker.continuation.?.view(), 1, true);
     picker.selected = 1;
     try std.testing.expectEqualStrings("two", picker.selectedId("").?);
+    try picker.askDelete(alloc, "", null, false);
 
     var added = try session_summary_codec.cloneSessionSummary(alloc, .{
         .id = @constCast("new"),
@@ -16332,6 +16477,16 @@ test "session picker refresh preserves selection and loaded pagination" {
     try std.testing.expectEqualStrings("three", picker.summaries.items[3].id);
     try std.testing.expect(!picker.has_more);
     try std.testing.expectEqualStrings("two", picker.selectedId("").?);
+    try std.testing.expectEqualStrings("two", picker.delete_target.?);
+
+    // The catalog lost the target. A replacement row at that index must
+    // never inherit the confirmation, even when its title is identical.
+    var removed = cache.catalog.summaries.orderedRemove(picker.selected);
+    defer removed.deinit(alloc);
+    try applySessionPickerCatalogPage(&picker, alloc, &cache, "/workspace", "", null, 1, false);
+    try std.testing.expectEqualStrings("three", picker.selectedId("").?);
+    try std.testing.expect(picker.delete_target == null);
+    try std.testing.expectEqual(session_catalog.DeleteFeedback.changed, picker.delete_feedback.?);
 }
 
 test "session picker loads on demand and shares one catalog across workspace views" {
