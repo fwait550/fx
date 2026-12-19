@@ -1,0 +1,152 @@
+name: Release stable fork
+
+on:
+  push:
+    branches: [stable]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fork-release-stable
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    if: github.repository == 'fwait550/fx'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    outputs:
+      tag: ${{ steps.base.outputs.tag }}
+      upstream: ${{ steps.base.outputs.upstream }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check the upstream stable release and branch base
+        id: base
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag=$(gh api repos/vercel-labs/fx/releases/latest --jq .tag_name)
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          grep -Fx "pub const version = \"${tag#v}\";" src/version.zig
+          git fetch --no-tags https://github.com/vercel-labs/fx.git refs/heads/main:refs/remotes/upstream/main "refs/tags/$tag"
+          upstream=$(gh api "repos/vercel-labs/fx/commits/$tag" --jq .sha)
+          test "$(git merge-base HEAD upstream/main)" = "$upstream"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "upstream=$upstream" >> "$GITHUB_OUTPUT"
+      - uses: ./.github/actions/setup-zig
+        with:
+          version: '0.17.1'
+          cache-key: fork-tests
+      - run: zig fmt --check src/ && python3 -m scripts.check_cli_shape
+      - run: zig build test-session-manager --summary all
+      - name: Test keyboard routing, session selection and command registration
+        run: |
+          zig build test-fx -Dtest-filter='app_input_runtime' -Dtest-filter='thinking blocks' \
+            -Dtest-filter='shift+tab' -Dtest-filter='ctrl+t' -Dtest-filter='session picker' \
+            -Dtest-filter='picker delet' -Dtest-filter='session tree' -Dtest-filter='/tree' \
+            -Dtest-filter='command_specs' -Dtest-filter='command_router' --summary all
+
+  build:
+    if: github.repository == 'fwait550/fx'
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {runner: ubuntu-24.04, target: x86_64-linux, name: linux-x86_64}
+          - {runner: ubuntu-24.04-arm, target: aarch64-linux, name: linux-aarch64}
+          - {runner: macos-15, target: aarch64-macos, name: macos-aarch64}
+          - {runner: macos-15-intel, target: x86_64-macos, name: macos-x86_64}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-zig
+        with:
+          version: '0.17.1'
+          cache-key: fork-${{ matrix.name }}
+      - run: zig build -Doptimize=ReleaseSafe -Dtarget=${{ matrix.target }} -Dcpu=baseline
+      - name: Check the version and package the executable
+        run: |
+          version=$(./zig-out/bin/fx --version)
+          grep -Fx "pub const version = \"$version\";" src/version.zig
+          archive=fx-${{ matrix.name }}.tar.gz
+          tar -czf "$archive" LICENSE THIRD_PARTY_NOTICES.md -C zig-out/bin fx
+          shasum -a 256 "$archive" > "$archive.sha256"
+      - uses: oven-sh/setup-bun@v2
+        if: matrix.name == 'linux-x86_64'
+        with:
+          bun-version: '1.4.2'
+      - name: Exercise the shortcuts and session menus against a local gateway
+        if: matrix.name == 'linux-x86_64'
+        working-directory: tests/e2e
+        env:
+          FX_SOUND: '0'
+        run: |
+          if ! command -v tmux; then sudo apt-get update && sudo apt-get install -y tmux; fi
+          tmux -V
+          bun install --frozen-lockfile
+          bun test tui-effort-menu.test.ts -t 'Shift\+Tab'
+          bun test tui-gateway-stream-lifecycle.test.ts -t '/reload waits|Ctrl\+T shows|live token counter includes|the activity row says Working'
+          bun test tui-slash-menu.test.ts -t 'retired slash commands and aliases|/reload completes'
+          bun test yolo-permission-mode.test.ts
+          bun test sessions.test.ts -t '/resume marks the current|/tree branches before|/fork starts a session before'
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: fx-${{ matrix.name }}
+          path: fx-*.tar.gz*
+          if-no-files-found: error
+
+  publish:
+    needs: [verify, build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ needs.verify.outputs.tag }}
+      UPSTREAM: ${{ needs.verify.outputs.upstream }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: fx-*
+          merge-multiple: true
+          path: dist
+      - name: Verify the archives and publish only the tested stable head
+        run: |
+          cd dist
+          for target in linux-x86_64 linux-aarch64 macos-x86_64 macos-aarch64; do
+            sha256sum -c "fx-$target.tar.gz.sha256"
+          done
+          test "$(gh api repos/vercel-labs/fx/releases/latest --jq .tag_name)" = "$TAG"
+          test "$(gh api "repos/vercel-labs/fx/commits/$TAG" --jq .sha)" = "$UPSTREAM"
+          test "$(gh api "repos/$GITHUB_REPOSITORY/commits/stable" --jq .sha)" = "$GITHUB_SHA"
+          ref="refs/tags/$TAG"
+          old=$(git ls-remote --refs origin "$ref" | cut -f1)
+          if [[ -n "$old" && "$old" != "$UPSTREAM" ]]; then
+            git merge-base --is-ancestor "$UPSTREAM" "$old"
+            git merge-base --is-ancestor "$old" "$GITHUB_SHA"
+          fi
+          git push --force-with-lease="$ref:$old" origin "$GITHUB_SHA:$ref"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" --clobber fx-*.tar.gz*
+          else
+            gh release create "$TAG" --verify-tag --title "$TAG" --notes "Based on [vercel-labs/fx $TAG](https://github.com/vercel-labs/fx/releases/tag/$TAG).
+
+          **Security change**. Tools can run commands and change files outside the current folder with your OS account's access, without approval prompts. Run this fork only in an environment you trust.
+
+          Ctrl+T shows or hides provider thinking text. Shift+Tab cycles the model's reasoning effort. Use /reload to restart the session when idle, or /reload shell to refresh the shell environment for the next command.
+
+          /tree lets you revisit a prompt, continue after a reply, or switch branches. /resume marks the current session. Press Backspace on an empty search or Delete to request deletion, then Enter to confirm or Esc to cancel. Open sessions are protected.
+
+          These ReleaseSafe builds come from this fork. The macOS binaries lack Apple Developer ID signing and notarization." fx-*.tar.gz*
+          fi
