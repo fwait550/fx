@@ -9815,7 +9815,7 @@ test "long transcript picker filtering keeps footer anchored and close releases 
     try std.testing.expect(open_footer_top < idle_footer_top);
 
     input.inputResetState().clearCurrent(alloc);
-    try input.edit_state.input.appendSlice(alloc, "/fe");
+    try input.edit_state.input.appendSlice(alloc, "/tre");
     input.edit_state.cursor = input.edit_state.input.items.len;
     h.frame_redraw = true;
     try renderTestFooter(&h, &input, &approval, &h.frame_redraw);
@@ -9957,7 +9957,9 @@ test "slash main page renders title categories selection and a more row" {
     try expectGridNotContains(&h, "Commands ");
     try expectGridContains(&h, "commands");
     try expectGridNotContains(&h, "type to filter");
-    try expectGridContains(&h, "↓ 30 more");
+    const count = builtin_commands.slashCompletionCount("/");
+    var more: [48]u8 = undefined;
+    try expectGridContains(&h, try std.fmt.bufPrint(&more, "↓ {d} more", .{count - 5}));
     try expectGridContains(&h, "/help");
     try expectGridContains(&h, "General");
     try expectGridContains(&h, "↑↓ navigate     enter use     esc close");
@@ -9966,7 +9968,7 @@ test "slash main page renders title categories selection and a more row" {
     h.frame_redraw = true;
     try renderTestFooter(&h, &input, &approval, &h.frame_redraw);
     try h.flush();
-    try expectGridContains(&h, "↓ 28 more");
+    try expectGridContains(&h, try std.fmt.bufPrint(&more, "↓ {d} more", .{count - 7}));
 
     input.inputResetState().clearCurrent(alloc);
     try input.edit_state.input.appendSlice(alloc, "/sound ");
